@@ -75,7 +75,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import me.rerere.ui.toast.ToastType
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
@@ -480,16 +483,18 @@ private fun ChatPageContent(
 
     // 酒馆运行时接线：只在 COMPAT（华灯兼容）模式拉起离屏 WebView，NATIVE 纯原生不启动
     val tavernRuntimeEnabled = assistant.frontendCardMode == FrontendCardMode.COMPAT
-    DisposableEffect(tavernRuntimeEnabled) {
-        onDispose {
-            // 同样不置空 supplier：切换会话/助手时新 entry 的绑定先于旧 entry 的清理
+    val conversationReady by vm.conversationReady.collectAsStateWithLifecycle()
+    val pageState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val canBind = pageState == Lifecycle.State.RESUMED && conversationReady && !setting.init &&
+        assistant.id == setting.getAssistantOf(conversation).id
+    LaunchedEffect(vm, canBind, tavernRuntimeEnabled, conversation.id, assistant.id) {
+        if (!canBind) return@LaunchedEffect
+        if (!tavernRuntimeEnabled) {
+            TavernRuntimeManager.setActiveConversation(null)
+            return@LaunchedEffect
         }
-    }
-    LaunchedEffect(tavernRuntimeEnabled, conversation.id, assistant.id) {
-        if (!tavernRuntimeEnabled) return@LaunchedEffect
         val appContext = context.applicationContext
         TavernRuntimeManager.ensureStarted(appContext)
-        TavernRuntimeManager.setActiveAssistantId(assistant.id.toString())
         TavernRuntimeManager.activeAssistantSupplier = {
             vm.latestSettingsSnapshot().getAssistantOf(vm.conversation.value)
         }
@@ -570,7 +575,7 @@ private fun ChatPageContent(
             if (hadGeneration) vm.stopGeneration()
             hadGeneration
         }
-        if (!setting.init) TavernRuntimeManager.setActiveConversation(conversation.id.toString())
+        TavernRuntimeManager.setActiveConversation(conversation.id.toString(), assistant.id.toString())
         TavernRuntimeManager.appendLog(
             "info",
             "[route] tavern bound conv=" + conversation.id + " assistant=" + assistant.id,

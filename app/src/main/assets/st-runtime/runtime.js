@@ -9,7 +9,7 @@
  * 数据流：
  *  Kotlin (TavernVariableStore) ← @JavascriptInterface → 本页 state 工作副本
  *  本页 → blob iframe（MVU bundle）通过 window.__mvu_shims__ / SillyTavern 代理
- *  Kotlin → 本页事件：window.__rikkaEmit(name, payloadJson)
+ *  Kotlin → 本页事件：window.__rikkaEmit(name, payloadJson, generation)
  */
 import { eventSource, event_types } from './vendor/st/events.js';
 
@@ -2472,9 +2472,13 @@ function installPerIframeEventApi(w, makeApi, sharedTH) {
                 w.TavernHelper = copy;
                 th = copy;
             }
+            if (th._bind) th._bind = { ...th._bind };
             for (var j = 0; j < EVENT_API_BARE_GLOBALS.length; j++) {
                 var nm = EVENT_API_BARE_GLOBALS[j];
-                try { if (typeof api[nm] === 'function') th[nm] = api[nm]; } catch (_e) { /* noop */ }
+                try {
+                    th[nm] = api[nm];
+                    if (th._bind) th._bind['_' + nm] = api[nm];
+                } catch (_e) { /* noop */ }
             }
         }
     } catch (_e) { /* noop */ }
@@ -2523,20 +2527,6 @@ function pushRuntimeGlobals(w) {
 }
 
 // [v221] 注入守护（H1）：iframe 重建 / 导航会换掉子窗口 global，一次性 4 次注入不够 →
-// 短轮询补注，直到裸 eventOn 就位或超时（2.5s，与 host-verify 同一时刻）。
-function guardChildGlobals(w) {
-    let ticks = 0;
-    const timer = setInterval(() => {
-        ticks++;
-        let ok = false;
-        try { ok = !!(w && typeof w.eventOn === 'function'); } catch (_e) { ok = false; }
-        if (ok) { clearInterval(timer); return; }
-        pushRuntimeGlobals(w);
-        if (ticks >= 25) clearInterval(timer);
-    }, 100);
-    return timer;
-}
-
 // 全局库（供 iframe 拷贝 / MVU 使用）
 // 与 JSR 语义逐字对齐：globalThis.z = import * as zod（命名空间本体）。
 // 命名空间同时具备 z.object / z.string（卡脚本直接用法）与 z.z.ZodObject（mvu_zod.js 用法），
@@ -2959,30 +2949,24 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
     }
 };
 
-window.__rikkaEmit = function __rikkaEmit(name, payload) {
+window.__rikkaEmit = function __rikkaEmit(name, payload, generation) {
+    if (generation !== undefined && generation !== callBridge('getRuntimeGeneration')) return;
+    if (name === 'active_conversation_changed') {
+        let data = payload;
+        if (typeof data === 'string') {
+            try { data = JSON.parse(data); } catch (_e) { return; }
+        }
+        if (data?.conversation_id !== callBridge('getActiveConversationId')) return;
+        return bindChat();
+    }
+    if (generation !== undefined && name !== 'settings_updated' &&
+        (!extensionsReady || activeRun?.generation !== generation || !activeRun.ready)) return;
     window.__rikkaIncomingHostEvent = true;
     setTimeout(() => { window.__rikkaIncomingHostEvent = false; }, 0);
     try {
         if (['message_received', 'message_sent', 'message_updated', 'user_message_rendered',
-             'character_message_rendered', 'message_swiped', 'active_conversation_changed'].includes(name)) {
+             'character_message_rendered', 'message_swiped'].includes(name)) {
             refreshAll();
-        }
-        if (name === 'active_conversation_changed') {
-            // [v214] 会话切换：**强制**重装卡脚本（force=true）。
-            // 真机取证：会话数据（assistantId）可能晚于事件到达 → 签名比对误判「没变化」而跳过
-            // → 新卡的 MVU/脚本永不装载（面板 vars 恒空）。
-            // 随后按需重启 MVU（等旧脚本 iframe 的 pagehide 清理完 parent.Mvu 再判定）。
-            try {
-                Promise.resolve().then(async () => {
-                    try {
-                        await loadTavernScripts(true);
-                    } catch (e) { safeWarn('loadTavernScripts(force) failed', e); }
-                    setTimeout(() => {
-                        try { if (!window.Mvu) loadMvu(); } catch (_e) { /* noop */ }
-                    }, 700);
-                    setTimeout(notifyChatReady, 300);
-                });
-            } catch (_e) { /* noop */ }
         }
         if (name === 'settings_updated') {
             try {
@@ -3214,9 +3198,6 @@ window.__rikkaEvalMacrosBatch = async function __rikkaEvalMacrosBatch(seq, reque
 
 // ---------------------------------------------------------------- 卡脚本装载（TH-script iframe，JSR 兼容）
 const scriptIframes = new Map();      // scriptId → HTMLIFrameElement
-let lastScriptsSignature = '';
-let mvuFromScripts = false;           // 卡脚本自带 MVU 加载器（MVU-offline）时置 true
-
 function scriptEnabled(v) {
     if (v === undefined || v === null) return true;
     if (typeof v === 'boolean') return v;
@@ -3438,11 +3419,8 @@ function buildScriptIframeHtml(script) {
             configurable: true
         });
         // 4) Mvu 代理（MVU-offline / 卡 MVU 脚本挂到 parent）
-        Object.defineProperty(window, 'Mvu', {
-            get: function () { return p.Mvu; },
-            set: function (v) { p.Mvu = v; try { p.__rikkaMvuOwner = window.name; } catch (e) { /* noop */ } },
-            configurable: true
-        });
+        // Install private listeners in the final document, before any module can subscribe.
+        p.__rikkaInstallFrameApi(window);
         // 5) vue / pinia 标志（JSR predefine.js 同款）
         window.__VUE_PROD_DEVTOOLS__ = true;
         window.__VUE_OPTIONS_API__ = true;
@@ -3463,21 +3441,6 @@ function buildScriptIframeHtml(script) {
 <script src="${parentOrigin}/st-runtime/vendor/lib/lodash.min.js"><\/script>
 </head>
 <body>
-<script>
-(function () {
-    // [v218] 错误转发与 console 桥已提前到 <head>（predefine 之前）安装，此处不再重复。
-    // iframe 卸载清理（重建脚本时防止监听器 / Mvu 泄漏）
-    $(window).on('pagehide', function () {
-        try {
-            if (window.parent && window.parent.__rikkaMvuOwner === window.name) {
-                delete window.parent.Mvu;
-                delete window.parent.__rikkaMvuOwner;
-            }
-        } catch (e) { /* noop */ }
-        try { if (window.eventClearAll) window.eventClearAll(); } catch (e) { /* noop */ }
-    });
-})();
-<\/script>
 <script type="module">
 // [v218] 卡片脚本执行前最后一道自检：eventOn 缺失时立刻上报（而不是等卡自己抛「is not defined」）
 try { if (typeof window.__rikkaDiag === 'function') window.__rikkaDiag('module-start'); } catch (_e) { /* noop */ }
@@ -3504,7 +3467,8 @@ ${content}
 function teardownScriptIframe(frame) {
     if (!frame) return;
     try { if (frame.__rikkaHostVerifyTimer) clearTimeout(frame.__rikkaHostVerifyTimer); } catch (_e) { /* noop */ }
-    try { if (frame.__rikkaGuardTimer) clearInterval(frame.__rikkaGuardTimer); } catch (_e) { /* noop */ }
+    try { frame.contentWindow?.__rikkaEventApi?.dispose(); } catch (_e) { /* noop */ }
+    try { URL.revokeObjectURL(frame.src); } catch (_e) { /* noop */ }
     try { frame.remove(); } catch (_e) { /* noop */ }
 }
 
@@ -3530,12 +3494,9 @@ function mountScriptIframe(script) {
     // [v218.1]/[v221] 宿主侧兜底注入：**不依赖子窗口去读 window.parent**。
     // v221 真机根因：父窗口 TavernHelper 被 JSR 换成它那份（顶层无 eventOn）→
     // pushRuntimeGlobals 现在同时装顶层 key 与 _bind key，并用模块内建那份兜底。
-    const pushShims = () => pushRuntimeGlobals(iframe.contentWindow);
-    pushShims();
-    iframe.addEventListener('load', pushShims);
-    [50, 250, 800].forEach((ms) => setTimeout(pushShims, ms));
-    iframe.__rikkaGuardTimer = guardChildGlobals(iframe.contentWindow);
-    // [v245 BUGFIX F1] 定时器句柄挂在 iframe 上，拆除时由 teardownScriptIframe 取消。
+    iframe.addEventListener('load', () => {
+        if (iframe.isConnected) pushRuntimeGlobals(iframe.contentWindow);
+    });
     iframe.__rikkaHostVerifyTimer = setTimeout(() => {
         try {
             // 已从 DOM 摘掉（重建 / 切会话）→ 这不是失败，别刷假告警。
@@ -3553,48 +3514,14 @@ function mountScriptIframe(script) {
     }, 2500);
 
     scriptIframes.set(id, iframe);
-    console.log(`${LOG_PREFIX} script iframe mounted: ${iframe.id} (${script.name || ''})`);
+    return iframe;
 }
 
-let scriptsLoadGen = 0;
-
-async function loadTavernScripts(force) {
-    let raw = '';
-    try { raw = callBridge('getTavernScriptsJson') || '{}'; } catch (_e) { raw = '{}'; }
-    let helper = null;
-    try { helper = (JSON.parse(raw) || {}).tavern_helper || null; } catch (_e) { helper = null; }
-    const list = (helper && Array.isArray(helper.scripts)) ? helper.scripts : [];
-    const scripts = list.filter((s) => s && s.type === 'script' && scriptEnabled(s.enabled));
-    const signature = scripts.map((s) => `${String(s.id)}:${String(s.name)}`).join('|');
-    const convTag = String(state.chatId == null ? '' : state.chatId);
-    if (!force && signature === lastScriptsSignature) {
-        try { callBridge('log', 'debug', `[scripts] skip (same signature, conv=${convTag}, n=${scripts.length})`); } catch (_e) { /* noop */ }
-        return false;
-    }
-    const myGen = ++scriptsLoadGen;
-    // 集合变化：全部重建（pagehide 会自清理监听与 Mvu）
-    // [v245 BUGFIX F1] 走统一拆除入口：必须取消各自的 host-verify / guard 定时器，
-    // 否则被摘掉的 iframe 会在 2.5s 后误报 `host-verify FAILED … {"eventOn":"object"}`。
-    for (const [id, frame] of scriptIframes) {
-        teardownScriptIframe(frame);
-        scriptIframes.delete(id);
-    }
-    lastScriptsSignature = signature;
-    // [P0-1 根因1修复] 识别 MagVarUpdate（如大小姐 var_update 脚本），避免重复创建内置 mvuIframe 引发双份 MVU 冲突
-    mvuFromScripts = scripts.some((s) => /mvu_bundle_full|MVU-offline|MagVarUpdate/i.test(String(s.content || '')));
-    // [P0-1 根因1修复] 串行分帧挂载脚本 iframe（每两个重型 iframe 之间让出主线程 80ms），
-    // 避免 6 个 blob: iframe 在同一毫秒并发初始化冲击共享的 CrRendererMain 造成渲染线程死锁。
-    for (let i = 0; i < scripts.length; i++) {
-        if (myGen !== scriptsLoadGen) return false;
-        mountScriptIframe(scripts[i]);
-        if (i + 1 < scripts.length) {
-            await new Promise((r) => setTimeout(r, 80));
-        }
-    }
-    if (myGen !== scriptsLoadGen) return false;
-    try { callBridge('log', 'info', `[scripts] loaded ${scripts.length}${scripts.length ? ': ' + scripts.map((s) => s.name).join(', ') : ''}, mvu_from_scripts=${mvuFromScripts} (conv=${convTag}, force=${!!force})`); } catch (_e) { /* noop */ }
-    emitToHost('scripts_loaded', { count: scripts.length, mvu_from_scripts: mvuFromScripts });
-    return true;
+function readCardScripts() {
+    const raw = callBridge('getTavernScriptsJson');
+    let scripts;
+    try { scripts = JSON.parse(raw)?.tavern_helper?.scripts; } catch (_e) { /* no scripts */ }
+    return Array.isArray(scripts) ? scripts.filter(s => s && s.type === 'script' && scriptEnabled(s.enabled)) : [];
 }
 
 // ---------------------------------------------------------------- 第三方扩展（ST third-party loader）
@@ -3829,64 +3756,10 @@ function ensureTavernHelperDom(scriptIds) {
     return holders.length;
 }
 
-// v206：JSR 的容器可能在任何时刻被创建/被 Vue 重渲染清空 → 短期内轮询补齐（比全文档 MutationObserver 便宜）
-function keepTavernHelperDom(scriptIds, ms = 20000) {
-    const deadline = Date.now() + ms;
-    const t = setInterval(() => {
-        if (Date.now() > deadline) { clearInterval(t); return; }
-        try { ensureTavernHelperDom(scriptIds); } catch (_e) { /* noop */ }
-    }, 500);
-    return t;
-}
-
-// v206：把「首选 MVU 实现」重新广播一次，逼 MVU bundle 内的 listenPreferenceState 回调重算 should_enable。
-// 背景：bundle 的 should_enable 只在 listenPreferenceState 回调里赋值一次（= 取 DOM 里排最后的那个实现），
-// 那个时刻如果 DOM 还不正确，它就永远停在 false。事件总线是同一个（我方 shims 的 eventEmit/eventOn）。
-// [v218.1] 从脚本 iframe 里「认领」卡片自带 MVU。
-// 背景（v218 真机 diag 实证）：魔法少女卡的 MVU-offline bundle 在**脚本 iframe 自己的 window** 上
-// 建立 Mvu —— 我们的 predefine 把 `Mvu` 定义成 proxy（set → p.Mvu），但 bundle 若用
-// Object.defineProperty 重建 'Mvu' 就会绕过 setter，父窗口永远看不到；宿主只能 6s 后回退内置 MVU
-// （面板「vars wait timeout」那一族就是这么来的）。
-// 父→子读是同源的，直接把子窗口那份取过来即可（不依赖子窗口的 setter）。
-function adoptScriptIframeMvu() {
-    const pick = (w) => {
-        if (!w) return null;
-        let cand = null;
-        try { cand = w.Mvu; } catch (_e) { return null; }
-        if (!cand) return null;
-        if (typeof cand !== 'object' && typeof cand !== 'function') return null;
-        return cand;
-    };
-    // [v235 I4] 认领时登记 owner：卸载清理只允许「自己发布的」Mvu 被删，
-    // 否则旧 iframe 的 pagehide 会把新卡刚认领的 Mvu 一起删掉（面板 vars 恒空）。
-    const claim = (w, cand) => {
-        try { window.__rikkaMvuOwner = (w && w.name) || ''; } catch (_e) { /* noop */ }
-        return cand;
-    };
-    try {
-        for (const [, frame] of scriptIframes) {
-            const w = frame && frame.contentWindow;
-            const got = pick(w);
-            if (got) return claim(w, got);
-        }
-    } catch (_e) { /* noop */ }
-    try { const w = mvuIframe && mvuIframe.contentWindow; return claim(w, pick(w)); } catch (_e) { return null; }
-}
-
-function forceMvuPreference(scriptId = 'mvu-standalone', label = 'MVU变量框架') {
-    try {
-        shimEvent.eventEmit(`th_unique_check.${label}`, scriptId);
-        console.log(`${LOG_PREFIX} re-emit ${`th_unique_check.${label}`} = ${scriptId}`);
-    } catch (_e) { /* noop */ }
-}
-
 // ---------------------------------------------------------------- MVU iframe（blob 宿主）
 const MVU_BUNDLE_URL = 'https://appassets.androidplatform.net/st-runtime/mvu/bundle.js';
 let mvuIframe = null;
 let mvuReady = false;
-let mvuPollTimer = null;
-let mvuAutoRetries = 0;
-
 function buildMvuIframeHtml() {
     const shimNames = Object.keys(window.__mvu_shims__ || {});
     const shimCopyCode = shimNames
@@ -4032,16 +3905,10 @@ function buildMvuIframeHtml() {
             configurable: true
         });
         // 6) Mvu 代理（MVU 设置后暴露到 parent）
-        Object.defineProperty(window, 'Mvu', {
-            get: function () { return p.Mvu; },
-            set: function (v) { p.Mvu = v; try { p.__rikkaMvuOwner = window.name; } catch (e) { /* noop */ } },
-            configurable: true
-        });
+        // Install private listeners in the final document, before any module can subscribe.
+        p.__rikkaInstallFrameApi(window);
         // 7) iframe 名称（对齐 JS-Slash-Runner 的 script iframe 命名 → getScriptId 解析）
         window.name = 'TH-script--MVU变量框架--mvu-standalone';
-        window.addEventListener('pagehide', function () {
-            try { if (p.__rikkaMvuOwner === window.name) { delete p.Mvu; delete p.__rikkaMvuOwner; } } catch (e) {}
-        });
         console.log('[MVU-Iframe] shim globals injected');
     } catch (err) {
         console.error('[MVU-Iframe] bootstrap failed', err);
@@ -4075,12 +3942,6 @@ try {
 }
 
 function createMvuIframe() {
-    if (mvuIframe) {
-        // [v245 BUGFIX F1] 同款收口：清掉上一个 MVU iframe 的 guard 定时器再摘除。
-        try { if (mvuIframe.__rikkaGuardTimer) clearInterval(mvuIframe.__rikkaGuardTimer); } catch (_e) { /* noop */ }
-        try { mvuIframe.remove(); } catch (_e) { /* noop */ }
-        mvuIframe = null;
-    }
     const html = buildMvuIframeHtml();
     const blob = new Blob([html], { type: 'text/html' });
     const blobUrl = URL.createObjectURL(blob);
@@ -4094,186 +3955,197 @@ function createMvuIframe() {
         console.log(`${LOG_PREFIX} MVU iframe loaded`);
     });
     // [v218] 同款宿主侧兜底注入：MVU bundle 顶层也裸调 eventOn(...)，不能只靠 iframe 内 self-copy。
-    const pushMvuShims = () => pushRuntimeGlobals(iframe.contentWindow);
-    pushMvuShims();
-    iframe.addEventListener('load', pushMvuShims);
-    [50, 250, 800].forEach((ms) => setTimeout(pushMvuShims, ms));
-    iframe.__rikkaGuardTimer = guardChildGlobals(iframe.contentWindow);
-
+    iframe.addEventListener('load', () => {
+        if (iframe.isConnected) pushRuntimeGlobals(iframe.contentWindow);
+    });
     mvuIframe = iframe;
     return iframe;
 }
 
-// MVU/脚本语义：会话就绪通知（chat_changed / chat_id_changed）。
-// 注意：chat_completion_settings_ready 是「生成前由宿主填充 messages」的语义，
-// 不能在 chat ready 时无参 emit；旧的无参 emit 会让 ST-Prompt-Template 的 handler 取 data.messages 直接崩。
-function notifyChatReady() {
-    // [batch17] ST 里 CHAT_CHANGED 的常量值是 'chat_id_changed'（见 shims/constants.js:21），
-    // 以前这里只发 'chat_changed' 且载荷只有 chatId（可能还是 undefined）→ 两边的名字都对不上。
-    // 现在两个名字都发，并带上 { chatId, messages }，监听方拿到的至少是个对象。
-    const chatChangedPayload = { chatId: String(state.chatId == null ? '' : state.chatId), messages: Array.isArray(state.chat) ? state.chat : [] };
-    try { eventSource.emit('chat_changed', chatChangedPayload); } catch (_e) { /* noop */ }
-    try { eventSource.emit('chat_id_changed', chatChangedPayload); } catch (_e) { /* noop */ }
+// One run owns both kinds of iframe. A fresh run also distinguishes explicit
+// reloads of the same host binding. DOM readiness alone cannot start a run.
+let extensionsReady = false;
+let activeRun = null;
+
+window.__rikkaInstallFrameApi = w => {
+    const api = installPerIframeEventApi(w, () => shimEvent.createEventApi(true), window.TavernHelper);
+    const frame = w.frameElement;
+    const run = activeRun;
+    w.addEventListener('pagehide', () => api?.dispose(), { once: true });
+    // The card and bundled documents can share a name across runs. Check
+    // the actual frame before allowing late writes through the Mvu proxy.
+    Object.defineProperty(w, 'Mvu', {
+        configurable: true,
+        get: () => window.Mvu,
+        set(value) {
+            if (!frame?.isConnected || !run || !isCurrent(run)) return;
+            window.Mvu = value;
+            frame.dispatchEvent(new Event('rikka-mvu-published'));
+        },
+    });
+    // Do not use the parent shim's persistent global cache/waiters for Mvu.
+    const wait = w.waitGlobalInitialized || shimUtil.waitGlobalInitialized;
+    const init = w.initializeGlobal || shimUtil.initializeGlobal;
+    w.waitGlobalInitialized = w.TavernHelper.waitGlobalInitialized = name => {
+        if (name !== 'Mvu') return wait(name);
+        if (window.Mvu) return Promise.resolve(window.Mvu);
+        return new Promise(resolve => api.eventOnce('global_Mvu_initialized', () => resolve(window.Mvu)));
+    };
+    w.initializeGlobal = w.TavernHelper.initializeGlobal = (name, value) => {
+        if (name !== 'Mvu') return init(name, value);
+        if (!frame?.isConnected || !run || !isCurrent(run)) return;
+        w.Mvu = value;
+        api.eventEmit('global_Mvu_initialized');
+    };
+};
+
+function isCurrent(run) {
+    return run === activeRun && run.generation === callBridge('getRuntimeGeneration');
 }
 
-function waitForMvu(timeoutMs = 30000) {
-    return new Promise((resolve, reject) => {
-        if (window.Mvu) { resolve(window.Mvu); return; }
-        const started = Date.now();
-        let earlyError = null;
-        // 移植自 mvu-sillytavern-extension：监听 MVU iframe 的加载/错误消息，
-        // 让「bundle 加载失败」立即可见（而不是静默等超时）。
-        const onMessage = (ev) => {
-            const d = ev && ev.data;
-            if (!d || typeof d !== 'object') return;
-            if (d.type === 'mvu-iframe-log') {
-                // [v205] MVU iframe 的 console/未捕获错误 → 宿主日志（此前完全不可见）
-                try { callBridge('log', String(d.level || 'debug'), `[MVU-iframe] ${String(d.text || '')}`); } catch (_e) { /* noop */ }
-                return;
+function releaseChat() {
+    if (!activeRun) return;
+    const previous = activeRun;
+    activeRun = null;
+    previous.controller.abort();
+    for (const frame of scriptIframes.values()) teardownScriptIframe(frame);
+    scriptIframes.clear();
+    teardownScriptIframe(mvuIframe);
+    mvuIframe = null;
+    mvuReady = false;
+    // Both the bundled module and external loaders can write directly to parent.Mvu.
+    if (!previous.existingMvu && window.Mvu && (!previous.ready || previous.mvu === window.Mvu)) {
+        if (!Reflect.deleteProperty(window, 'Mvu')) Reflect.set(window, 'Mvu', undefined);
+    }
+}
+
+// Settle on actual publication/load, error or cancellation. Timeouts only
+// bound failed loads (including external loaders that need the bundled fallback).
+function waitForFrame(run, frame, mvu, timeout) {
+    return new Promise(resolve => {
+        const signal = run.controller.signal;
+        const finish = ok => {
+            clearTimeout(deadline);
+            signal.removeEventListener('abort', fail);
+            frame.removeEventListener('load', loaded);
+            frame.removeEventListener('error', fail);
+            if (mvu) {
+                frame.removeEventListener('rikka-mvu-published', published);
+                window.removeEventListener('message', message);
+                eventSource.removeListener('global_Mvu_initialized', published);
             }
-            if (d.type === 'mvu-standalone-loaded') {
-                console.log(`${LOG_PREFIX} MVU iframe reported loaded, waiting for window.Mvu ...`);
-                try { ensureTavernHelperDom(['mvu-standalone']); } catch (_e) { /* noop */ }
-                forceMvuPreference();
-                // [v205] 快速自检：bundle 加载后 3s 若仍无 window.Mvu，立刻上报中间量（不等 30s 超时）
-                setTimeout(() => {
-                    if (window.Mvu) return;
-                    try {
-                        const diag = mvuIframe && mvuIframe.contentWindow && mvuIframe.contentWindow.__rikkaMvuSelfCheck
-                            ? mvuIframe.contentWindow.__rikkaMvuSelfCheck() : 'no-selfcheck';
-                        console.warn(`${LOG_PREFIX} MVU selfcheck (no window.Mvu 3s after bundle loaded): ${diag}`);
-                    } catch (e) { console.warn(`${LOG_PREFIX} MVU selfcheck failed: ${(e && e.message) || e}`); }
-                }, 3000);
-            } else if (d.type === 'mvu-standalone-error') {
-                earlyError = new Error(String(d.error || 'mvu-standalone-error'));
-            }
+            resolve(ok);
         };
-        window.addEventListener('message', onMessage);
-        const cleanup = () => {
-            window.removeEventListener('message', onMessage);
-            if (mvuPollTimer) { clearInterval(mvuPollTimer); mvuPollTimer = null; }
-        };
-        mvuPollTimer = setInterval(() => {
-            if (window.Mvu) {
-                cleanup();
-                mvuReady = true;
-                resolve(window.Mvu);
-                return;
-            }
-            // [v218.1] 卡片自带 MVU 的采纳路径（见 adoptScriptIframeMvu 注释）。
-            // 只在父窗口还看不到 Mvu 时才走，避免抢掉正常路径。
-            try {
-                const adopted = adoptScriptIframeMvu();
-                if (adopted) {
-                    window.Mvu = adopted;
-                    cleanup();
-                    mvuReady = true;
-                    console.log(`${LOG_PREFIX} MVU adopted from script iframe (version=${String(adopted && adopted.version || '')})`);
-                    emitToHost('mvu_ready', { source: 'script-adopted', version: String(adopted && adopted.version || '') });
-                    resolve(window.Mvu);
-                    return;
+        const fail = () => finish(false);
+        const published = () => {
+            if (!isCurrent(run)) return fail();
+            // Some card scripts define their own Mvu property instead of using the proxy.
+            if (!window.Mvu) {
+                for (const child of scriptIframes.values()) {
+                    if (!child.isConnected) continue;
+                    const candidate = child.contentWindow?.Mvu;
+                    if (candidate) { window.Mvu = candidate; break; }
                 }
-            } catch (_e) { /* noop */ }
-            if (earlyError) {
-                cleanup();
-                reject(earlyError);
-                return;
             }
-            if (Date.now() - started > timeoutMs) {
-                cleanup();
-                // [v205] 超时不再只有一句话：把 iframe 自检结果一起带出来
-                let diag = 'n/a';
-                try {
-                    diag = (mvuIframe && mvuIframe.contentWindow && mvuIframe.contentWindow.__rikkaMvuSelfCheck)
-                        ? mvuIframe.contentWindow.__rikkaMvuSelfCheck() : 'no-selfcheck';
-                } catch (e) { diag = 'ERR ' + ((e && e.message) || e); }
-                reject(new Error(`MVU init timeout after ${timeoutMs}ms (window.Mvu not found; iframe=${mvuIframe ? 'created' : 'none'}; diag=${diag})`));
-            }
-        }, 80);
+            if (window.Mvu) finish(true);
+        };
+        const loaded = () => mvu ? published() : finish(true);
+        const message = ev => {
+            if (ev.source !== frame.contentWindow || !isCurrent(run)) return;
+            const d = ev.data;
+            if (d?.type === 'mvu-standalone-error') fail();
+            if (d?.type === 'mvu-standalone-loaded') published();
+            if (d?.type === 'mvu-iframe-log') callBridge('log', d.level, d.text);
+        };
+        const deadline = setTimeout(fail, timeout);
+        signal.addEventListener('abort', fail, { once: true });
+        frame.addEventListener('error', fail, { once: true });
+        frame.addEventListener('load', loaded, { once: true });
+        if (mvu) {
+            frame.addEventListener('rikka-mvu-published', published);
+            window.addEventListener('message', message);
+            eventSource.on('global_Mvu_initialized', published);
+            published();
+        }
     });
 }
 
-let mvuLoading = false;
-let mvuReloadQueued = false;
-async function loadMvu() {
-    if (mvuLoading) {
-        // [v235 I4] 旧实现直接 return：会话切换时若上一次装载仍在飞，新卡这一路会被彻底丢掉。
-        // 改为记一个补跑标记，等 in-flight 结束后再跑一次。
-        mvuReloadQueued = true;
-        console.log(`${LOG_PREFIX} loadMvu queued (already in flight)`);
-        return;
-    }
-    mvuLoading = true;
-    try {
-    mvuReady = false;
-    if (window.Mvu) {
-        mvuReady = true;
-        console.log(`${LOG_PREFIX} MVU already available (provided by card scripts)`);
-        emitToHost('mvu_ready', { source: 'script', version: String(window.Mvu?.version || '') });
-        setTimeout(() => notifyChatReady(), 150);
-        return;
-    }
-    if (mvuFromScripts) {
-        console.log(`${LOG_PREFIX} waiting MVU from card scripts ...`);
-        // [v218.1] 先试一次认领：卡片 bundle 可能已经建好，只是没走我们的 setter
-        try {
-            const pre = adoptScriptIframeMvu();
-            if (pre) {
-                window.Mvu = pre;
-                mvuReady = true;
-                console.log(`${LOG_PREFIX} MVU adopted from script iframe (early, version=${String(pre.version || '')})`);
-                emitToHost('mvu_ready', { source: 'script-adopted', version: String(pre.version || '') });
-                setTimeout(() => notifyChatReady(), 150);
-                return;
-            }
-        } catch (_e) { /* noop */ }
-        try {
-            await waitForMvu(2500);
-            mvuReady = true;
-            console.log(`${LOG_PREFIX} MVU ready (card scripts)`);
-            emitToHost('mvu_ready', { source: 'script', version: String(window.Mvu?.version || '') });
-        setTimeout(() => notifyChatReady(), 150);
-            return;
-        } catch (e) {
-            console.warn(`${LOG_PREFIX} card-script MVU not ready (${(e && e.message) || e}), fallback to bundled MVU`);
-        }
-    }
-    console.log(`${LOG_PREFIX} loading bundled MVU bundle ...`);
-    // v206：身份 div 必须在 bundle 初始化 store 之前就位（它只在那一次读 DOM 决定 should_enable）
-    try { ensureTavernHelperDom(['mvu-standalone']); } catch (_e) { /* noop */ }
-    createMvuIframe();
-    // v206：再加一道保险——把首选实现广播几次（覆盖 store 晚建 / 容器被重建的情况）
-    for (const d of [600, 1500, 3000, 6000, 12000]) setTimeout(() => forceMvuPreference(), d);
-    try {
-        await waitForMvu();
-        mvuReady = true;
-        console.log(`${LOG_PREFIX} MVU ready (bundled)`);
-        emitToHost('mvu_ready', { source: 'bundle', version: String(window.Mvu?.version || '') });
-        setTimeout(() => notifyChatReady(), 150);
-    } catch (e) {
-        console.warn(`${LOG_PREFIX} bundled MVU not ready:`, e);
-        emitToHost('mvu_error', {
-            error: String((e && e.message) || e || 'unknown'),
-            hasIframe: !!mvuIframe,
-            hasMvu: !!window.Mvu,
-        });
-        // 瞬态失败自愈：自动重试一次（再失败则等待用户手动 __rikkaMvuReload）
-        if (mvuAutoRetries < 1) {
-            mvuAutoRetries += 1;
-            console.log(`${LOG_PREFIX} scheduling MVU auto-retry #${mvuAutoRetries} in 8s ...`);
-            setTimeout(() => { if (!window.Mvu) loadMvu(); }, 4000);
-        }
-    }
-    } finally {
-        mvuLoading = false;
-        if (mvuReloadQueued) {
-            mvuReloadQueued = false;
-            if (!window.Mvu) setTimeout(() => { try { loadMvu(); } catch (_e) { /* noop */ } }, 300);
-        }
+async function loadBundle(run) {
+    ensureTavernHelperDom(['mvu-standalone']);
+    const ok = await waitForFrame(run, createMvuIframe(), true, 30000);
+    if (!isCurrent(run)) return;
+    if (!ok) {
+        teardownScriptIframe(mvuIframe);
+        mvuIframe = null;
+        emitToHost('mvu_error', { error: 'MVU bundle failed to initialize', generation: run.generation });
     }
 }
 
-window.__rikkaMvuReload = () => { mvuAutoRetries = 0; return loadMvu(); };
+async function initializeChat(run) {
+    const scripts = readCardScripts();
+    if (!isCurrent(run)) return;
+    const external = scripts.find(s => /mvu_bundle_full|MVU-offline|MagVarUpdate/i.test(String(s.content || '')));
+    if (!external && !window.Mvu) await loadBundle(run);
+    if (!isCurrent(run)) return;
+
+    const loads = [];
+    let loader;
+    for (const script of scripts) {
+        if (!isCurrent(run)) return;
+        const frame = mountScriptIframe(script);
+        if (script === external) loader = frame;
+        loads.push(waitForFrame(run, frame, false, 30000).then(ok => {
+            if (!ok && isCurrent(run)) {
+                teardownScriptIframe(frame);
+                safeWarn('card script failed to load', frame.id);
+            }
+        }));
+        // Preserve staggered mounting for heavy cards. Only load events indicate readiness.
+        if (script !== scripts[scripts.length - 1]) await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    await Promise.all(loads);
+    if (!isCurrent(run)) return;
+    emitToHost('scripts_loaded', { count: scripts.length, mvu_from_scripts: !!external });
+    if (loader && (!loader.isConnected || !(await waitForFrame(run, loader, true, 2500)))) {
+        if (!isCurrent(run)) return;
+        teardownScriptIframe(loader);
+        if (!window.Mvu) await loadBundle(run);
+    }
+    if (!isCurrent(run) || state.chatId !== run.id) return;
+    run.mvu = window.Mvu;
+    mvuReady = !!run.mvu;
+    if (mvuReady) emitToHost('mvu_ready', {
+        source: mvuIframe ? 'bundle' : 'script',
+        version: String(window.Mvu.version || ''),
+        generation: run.generation,
+    });
+    run.ready = true;
+    // Ordinary cards still receive their chat even if the optional bundle failed.
+    eventSource.emit('chat_changed', { chatId: run.id, messages: Array.isArray(state.chat) ? state.chat : [] });
+    if (isCurrent(run)) eventSource.emit(event_types.CHAT_CHANGED, run.id);
+}
+
+function bindChat(reload = false) {
+    if (!extensionsReady) return;
+    const generation = callBridge('getRuntimeGeneration');
+    if (!generation) return;
+    if (!reload && activeRun?.generation === generation) return activeRun.done;
+    releaseChat();
+    refreshAll();
+    if (!state.chatId || state.chatId !== callBridge('getActiveConversationId') ||
+        generation !== callBridge('getRuntimeGeneration')) return;
+    const run = { generation, id: state.chatId, existingMvu: window.Mvu, controller: new AbortController() };
+    activeRun = run;
+    if (!reload) eventSource.emit('active_conversation_changed', { conversation_id: run.id });
+    run.done = initializeChat(run).catch(error => {
+        if (isCurrent(run)) safeWarn('chat initialization failed', error);
+    });
+    return run.done;
+}
+
+window.__rikkaMvuReload = generation => {
+    if (generation === undefined || generation === callBridge('getRuntimeGeneration')) return bindChat(true);
+};
 window.__rikkaMvuStatus = () => ({ ready: mvuReady, hasIframe: !!mvuIframe, hasMvu: !!window.Mvu });
 
 // ---------------------------------------------------------------- Panel 模式（C4：消息内嵌渲染宿主）
@@ -6672,8 +6544,6 @@ function installUniversalFloatingAndTtsBridge() {
         safeWarn('jQuery missing! shims may break.');
     }
     ensureTavernHelperDom(['mvu-standalone']);
-    // v206：JSR 会在 ready 回调里另建一个同名容器（文档序在我方之前）→ 短期轮询把身份 div 补进去
-    keepTavernHelperDom(['mvu-standalone'], 30000);
     refreshAll();
     installUniversalFloatingAndTtsBridge();
     emitToHost('script_ready', { version: '1.1.0' });
@@ -6695,34 +6565,20 @@ function installUniversalFloatingAndTtsBridge() {
     } catch (_e) { /* noop */ }
     console.log(`${LOG_PREFIX} third-party extension phase done in ${Date.now() - extT0}ms (window.Mvu=${!!window.Mvu})`);
 
-    // 2) 探测当前角色卡脚本是否自带 MVU（含 MagVarUpdate）：若不自带，则先启动内置 MVU，保证卡脚本启动时 window.Mvu 已就绪
-    let preHasScriptMvu = false;
-    try {
-        const rawScripts = callBridge('getTavernScriptsJson') || '{}';
-        const helper = (JSON.parse(rawScripts) || {}).tavern_helper || null;
-        const list = (helper && Array.isArray(helper.scripts)) ? helper.scripts : [];
-        preHasScriptMvu = list.some(
-            (s) => s && s.type === 'script' && scriptEnabled(s.enabled) &&
-                /mvu_bundle_full|MVU-offline|MagVarUpdate/i.test(String(s.content || ''))
-        );
-    } catch (_e) { preHasScriptMvu = false; }
-    if (!preHasScriptMvu && !window.Mvu) {
-        try { await loadMvu(); } catch (_e) { /* noop */ }
-    }
-
-    // 3) 在 TavernHelper 与 MVU 已就绪的环境下，按 80ms 间隔串行分帧挂载卡脚本 iframe
-    try { await loadTavernScripts(); } catch (_e) { /* noop */ }
-    console.log(`${LOG_PREFIX} card scripts mounted: mvuFromScripts=${mvuFromScripts}, window.Mvu=${!!window.Mvu}`);
-
-    // 4) 若卡脚本自带 MVU（如大小姐 MagVarUpdate）或 MVU 仍未就绪，走 loadMvu() 认领/兜底流程
-    if (!window.Mvu || !mvuReady) {
-        setTimeout(() => { loadMvu(); }, 300);
-    }
+    // Cold boot and renderer recovery both read the latest binding here.
+    extensionsReady = true;
+    let bootRun;
+    do {
+        const ready = bindChat();
+        bootRun = activeRun;
+        await ready;
+    } while (extensionsReady && activeRun !== bootRun);
+    if (!extensionsReady) return;
     emitToHost('boot_complete', { extMs: Date.now() - extT0, mvuReady: !!window.Mvu });
 })();
 
 // 页面卸载前冲刷变量
-window.addEventListener('pagehide', () => { try { flushAll(); } catch (_e) { /* noop */ } });
+window.addEventListener('pagehide', () => { extensionsReady = false; releaseChat(); try { flushAll(); } catch (_e) { /* noop */ } });
 
 
 // JS SlashCommandParser 自定义命令回退执行桥（供宿主 StSlashExecutor 调用）

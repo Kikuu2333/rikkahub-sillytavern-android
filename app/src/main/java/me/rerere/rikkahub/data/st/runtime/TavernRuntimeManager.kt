@@ -572,18 +572,18 @@ object TavernRuntimeManager {
             "error",
             "[webview] renderer gone (panel key=$messageKey) didCrash=$didCrash priority=$priority",
         )
+        val hostWv = webView ?: return
         mainHandler.post {
-            val hostWv = webView ?: return@post
+            if (hostWv !== webView) return@post
             runCatching {
                 hostWv.evaluateJavascript("1") { res ->
-                    if (res == null) {
+                    if (res == null && webView === hostWv) {
                         appendLog("warn", "[webview] host runtime unresponsive after panel renderer gone -> recovering host")
                         val gen = bumpRendererGeneration()
-                        if (webView === hostWv) {
-                            webView = null
-                            pageReady = false
-                            isMvuActive = false
-                        }
+                        webView = null
+                        pageReady = false
+                        isMvuActive = false
+                        _isBootReadyFlow.value = false
                         runCatching {
                             hostWv.stopLoading()
                             hostWv.destroy()
@@ -713,23 +713,18 @@ object TavernRuntimeManager {
     @Volatile private var pageReady = false
 
     /** 当前焦点会话（由聊天页面/生成流程更新）。 */
-    @Volatile var activeConversationId: String? = null
-        private set
+    @Volatile private var binding = RuntimeBinding()
+    val activeConversationId: String? get() = binding.chatId
 
     /** 当前焦点会话所属的助手 ID（用于立绘/CG 资源解析与 Node 伴生服务会话隔离）。 */
-    @Volatile var activeAssistantId: String? = null
-        get() = field ?: activeAssistant?.id?.toString()
-        private set
+    val activeAssistantId: String?
+        get() = binding.assistantId ?: activeAssistant?.id?.toString()
 
     /** 由 UI 层注入：当前焦点会话的 Assistant 实例提供器。 */
     @Volatile var activeAssistantSupplier: (() -> Assistant?)? = null
 
     val activeAssistant: Assistant?
         get() = runCatching { activeAssistantSupplier?.invoke() }.getOrNull()
-
-    fun setActiveAssistantId(assistantId: String?) {
-        activeAssistantId = assistantId?.takeIf { it.isNotBlank() }
-    }
 
     /** [R9] 开发者模式：开启后 [fireEvent] 额外把事件写入 tavern-runtime.log。 */
     @Volatile var developerMode: Boolean = false
@@ -1531,6 +1526,8 @@ object TavernRuntimeManager {
         appContext = context
         webviewCreateAtMs = System.currentTimeMillis()
         _isBootReadyFlow.value = false
+        pageReady = false
+        isMvuActive = false
         val wv = WebView(context)
         // [P1-2] 离屏主运行时 WebView 永不需要输入焦点，禁止其抢夺软键盘焦点
         wv.isFocusable = false
@@ -1551,26 +1548,21 @@ object TavernRuntimeManager {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (view !== webView) return
                 pageReady = true
                 pageFinishedAtMs = System.currentTimeMillis()
                 recordWebViewBootStage("host-runtime", "main", "dom_content_loaded", "url=$url (onPageFinished != runtime_ready)")
                 appendLog("info", "运行时页面 DOM 就绪 (等待 ESM boot_complete): $url")
                 flushPendingFloatingAttachment()
-                fireEvent("app_ready", "{}")
-                // 若是渲染器崩溃后的自愈重建，补发一次 active_conversation_changed 恢复当前会话脚本与 MVU
-                val activeConv = activeConversationId
-                if (_rendererGeneration.value > 0 && !activeConv.isNullOrBlank()) {
-                    fireEvent(
-                        "active_conversation_changed",
-                        buildJsonObject { put("conversation_id", activeConv) }.toString(),
-                    )
-                }
+                // ESM emits APP_READY and reads the latest binding after extensions load,
+                // including on renderer recovery. DOM completion may race either step.
             }
 
             override fun onRenderProcessGone(
                 view: WebView,
                 detail: android.webkit.RenderProcessGoneDetail?,
             ): Boolean {
+                if (webView !== view) return true
                 val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     detail?.didCrash() == true
                 } else false
@@ -1587,6 +1579,7 @@ object TavernRuntimeManager {
                         webView = null
                         pageReady = false
                         isMvuActive = false
+                        _isBootReadyFlow.value = false
                     }
                     runCatching {
                         view.stopLoading()
@@ -1603,7 +1596,7 @@ object TavernRuntimeManager {
             }
         }
         wv.webChromeClient = RikkaWebChromeClient(context, sourceTag = "host-runtime")
-        wv.addJavascriptInterface(TavernJsBridge(), "RikkaBridge")
+        wv.addJavascriptInterface(TavernJsBridge(wv), "RikkaBridge")
         webView = wv
         recordWebViewBootStage("host-runtime", "main", "webview_create", "created offscreen host WebView")
         flushPendingFloatingAttachment()
@@ -2138,16 +2131,30 @@ object TavernRuntimeManager {
         developerMode: Boolean? = null,
     ) {
         if (developerMode != null) setDeveloperMode(developerMode)
-        val active = activeConversationId
-        if (conversationId != null && active != null && conversationId != active) return
-        fireEvent(name, payloadJson)
+        val snapshot = binding
+        if (!snapshot.matches(conversationId)) return
+        postEvent(snapshot, name, payloadJson)
     }
 
     /** Kotlin → JS 事件。 */
     fun fireEvent(name: String, payloadJson: String = "{}", onResult: ((String) -> Unit)? = null) {
-        if (developerMode) appendLog("debug", "[event] $name $payloadJson")
-        val script = "window.__rikkaEmit && window.__rikkaEmit(${JSONObject.quote(name)}, $payloadJson);"
-        if (onResult != null) eval(script, onResult) else eval(script)
+        postEvent(binding, name, payloadJson, onResult)
+    }
+
+    private fun postEvent(snapshot: RuntimeBinding, name: String, payload: String, result: ((String) -> Unit)? = null) {
+        if (developerMode) appendLog("debug", "[event] $name $payload")
+        val script = "window.__rikkaEmit && window.__rikkaEmit(${JSONObject.quote(name)}, $payload, '${snapshot.generation}');"
+        postBound(snapshot, script, result)
+    }
+
+    private fun postBound(snapshot: RuntimeBinding, script: String, result: ((String) -> Unit)? = null) {
+        val target = webView ?: return
+        mainHandler.post {
+            if (!snapshot.accepts(binding, target, webView)) return@post
+            target.evaluateJavascript(script) { value ->
+                if (result != null && snapshot.accepts(binding, target, webView)) result(value ?: "null")
+            }
+        }
     }
 
     /** 在运行时（WebView）中执行一段 JS 脚本（/js 命令）。结果经 emitEvent("js_result") 异步回传。 */
@@ -2157,7 +2164,9 @@ object TavernRuntimeManager {
 
     /** 手动重载 MVU（v182 C2：错误 toast / 命令入口调用），复用 JS 侧 __rikkaMvuReload。 */
     fun reloadMvu() {
-        eval("window.__rikkaMvuReload && window.__rikkaMvuReload();")
+        isMvuActive = false
+        val snapshot = binding
+        postBound(snapshot, "window.__rikkaMvuReload && window.__rikkaMvuReload('${snapshot.generation}');")
     }
 
     /** 脚本按钮点击派发（UI → JS）：经 __rikkaButtonHub.fire 触发脚本侧按钮事件。 */
@@ -2302,9 +2311,13 @@ object TavernRuntimeManager {
         }
     }
 
-    fun setActiveConversation(conversationId: String?) {
-        val previous = activeConversationId
-        activeConversationId = conversationId
+    fun setActiveConversation(conversationId: String?, assistantId: String? = null) {
+        val old = binding
+        val next = old.bind(conversationId, assistantId)
+        if (old === next) return
+        binding = next
+        isMvuActive = false
+        val previous = old.chatId
         if (previous != null && previous != conversationId) {
             runCatching {
                 me.rerere.rikkahub.ui.components.richtext.TavernPanelLoadScheduler.resetForTest()
@@ -2312,7 +2325,8 @@ object TavernRuntimeManager {
                 me.rerere.rikkahub.ui.components.richtext.DetachedPanelWebViewCache.clearAll()
             }
         }
-        fireEvent(
+        postEvent(
+            next,
             "active_conversation_changed",
             buildJsonObject { put("conversation_id", conversationId ?: "") }.toString(),
         )
@@ -3082,7 +3096,11 @@ object TavernRuntimeManager {
      * 对内存态变量存储进行同步读写。
      */
     @Keep
-    class TavernJsBridge {
+    class TavernJsBridge(private val host: WebView? = null) {
+        @JavascriptInterface
+        fun getRuntimeGeneration(): String =
+            if (host != null && host === webView) binding.generation.toString() else ""
+
         @JavascriptInterface
         fun getVersion(): String = TAVERN_ST_COMPAT_VERSION
 
@@ -3538,6 +3556,11 @@ object TavernRuntimeManager {
         /** JS 侧事件上抛（script_ready / variable_updated / mvu_ready…）。 */
         @JavascriptInterface
         fun emitEvent(name: String, payloadJson: String) {
+            if (host != null && host !== webView) return
+            if (name == "mvu_ready" || name == "mvu_error") {
+                val generation = runCatching { JSONObject(payloadJson).optString("generation") }.getOrNull()
+                if (host == null || generation != binding.generation.toString()) return
+            }
             if (name == "macros_updated") {
                 try {
                     val obj = org.json.JSONObject(payloadJson)

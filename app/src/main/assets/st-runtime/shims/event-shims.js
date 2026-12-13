@@ -66,6 +66,16 @@ function createWrapper(eventType, listener) {
  * @param {boolean} perIframe 标记位（供回归测试断言"这不是父 realm 那份共享实例"）
  */
 export function createEventApi(perIframe) {
+    // The ST emitter snapshots its listeners before awaiting them. Removing a
+    // listener alone cannot cancel a callback already in that snapshot.
+    let disposed = false;
+    function ownedWrapper(eventType, listener) {
+        const invoke = createWrapper(eventType, listener);
+        return function (...args) {
+            if (!disposed) return invoke.apply(this, args);
+        };
+    }
+
     // listener -> Map<eventType, wrapperFn>
     const listenerWrapperMap = new WeakMap();
     // 所有已注册的 wrapper，用于 eventClearAll
@@ -95,6 +105,7 @@ export function createEventApi(perIframe) {
     }
 
     function eventOn(eventType, listener) {
+        if (disposed) return { stop() {} };
         const es = getEventSource();
         const wrapperMap = getOrCreateWrapperMap(listener);
 
@@ -103,7 +114,7 @@ export function createEventApi(perIframe) {
             return { stop: () => eventRemoveListener(eventType, listener) };
         }
 
-        const wrapper = createWrapper(eventType, listener);
+        const wrapper = ownedWrapper(eventType, listener);
         wrapperMap.set(eventType, wrapper);
         allRegistrations.push({ eventType, listener, wrapper });
 
@@ -113,9 +124,13 @@ export function createEventApi(perIframe) {
     }
 
     function eventOnce(eventType, listener) {
+        if (disposed) return { stop() {} };
         const es = getEventSource();
-        const wrapper = createWrapper(eventType, listener);
+        const wrapper = ownedWrapper(eventType, listener);
 
+        if (getOrCreateWrapperMap(listener).has(eventType)) {
+            return { stop: () => eventRemoveListener(eventType, listener) };
+        }
         const onceWrapper = function (...args) {
             eventRemoveListener(eventType, listener);
             return wrapper.apply(this, args);
@@ -132,21 +147,24 @@ export function createEventApi(perIframe) {
 
     async function eventEmit(eventType, ...data) {
         const es = getEventSource();
+        if (disposed) return;
         return es.emit(eventType, ...data);
     }
 
     function eventEmitAndWait(eventType, ...data) {
         const es = getEventSource();
+        if (disposed) return;
         return es.emitAndWait(eventType, ...data);
     }
 
     function eventMakeLast(eventType, listener) {
+        if (disposed) return { stop() {} };
         const es = getEventSource();
         const wrapperMap = getOrCreateWrapperMap(listener);
 
         let wrapper = wrapperMap.get(eventType);
         if (!wrapper) {
-            wrapper = createWrapper(eventType, listener);
+            wrapper = ownedWrapper(eventType, listener);
             wrapperMap.set(eventType, wrapper);
             allRegistrations.push({ eventType, listener, wrapper });
         }
@@ -156,12 +174,13 @@ export function createEventApi(perIframe) {
     }
 
     function eventMakeFirst(eventType, listener) {
+        if (disposed) return { stop() {} };
         const es = getEventSource();
         const wrapperMap = getOrCreateWrapperMap(listener);
 
         let wrapper = wrapperMap.get(eventType);
         if (!wrapper) {
-            wrapper = createWrapper(eventType, listener);
+            wrapper = ownedWrapper(eventType, listener);
             wrapperMap.set(eventType, wrapper);
             allRegistrations.push({ eventType, listener, wrapper });
         }
@@ -216,6 +235,10 @@ export function createEventApi(perIframe) {
     const api = {
         eventOn, eventOnce, eventEmit, eventEmitAndWait, eventRemoveListener,
         eventMakeLast, eventMakeFirst, eventClearEvent, eventClearListener, eventClearAll,
+        dispose() {
+            disposed = true;
+            eventClearAll();
+        },
         __perIframe: !!perIframe,
         // 供回归/诊断读取（只读快照）
         __registrySize: () => allRegistrations.length,
