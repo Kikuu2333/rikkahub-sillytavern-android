@@ -1,0 +1,265 @@
+# 华灯 MVU 兼容层修复开发记录
+
+## 交接摘要
+
+截至 **2026-12-13 · HD-0.1 Git 交接**，源码审查和开发记录已通过人工验收。开发分支为 Fork 的 `fix/mvu-compat`。**下一个任务为 HD-1A（F01）。** 项目修复和修复后测试均未执行。APK 编译和 Android 真机验收的前置条件见第 5 节。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
+
+## 1. 背景、基线与范围
+
+- 上游为 `MiaoWuNYA/rikkahub-sillytavern-android`，开发 Fork 为 `Kikuu2333/rikkahub-sillytavern-android`。Issue #31 收录华灯 **3.3.1 / Android 15** 的实验报告和最小角色卡。临时诊断干预及其结果属于历史证据。 [上游][branch] · [Fork][fork] · [Issue #31][issue] · [实验报告][labReport]
+- HD-0 审查基线为官方 `huadeng` 的 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158`，源码 **3.3.2 / versionCode 254**。HD-0.1 创建文档前，GitHub 读取到 Fork 的 `huadeng` 同样指向该提交。3.3.1 正式发布标签 `v3.3.1-huadeng` 对应 `2b93fe6ce1899b3ae83a304a367bf4dc08c3e219`，距该基线 20 个提交。 [基线提交][head] · [版本声明][buildVersion] · [版本差异][compare]
+- 项目目标是修复宿主的 MVU、SillyTavern 与酒馆助手兼容路径，通过自动化和 Android 真机回归，再向上游提交小范围 PR。范围限 F01–F10。MVU 算法、bundle、无关功能重构和新增依赖不在开发范围内。
+- Android 主链路为 `ChatVM → ChatService → GenerationLoop → Provider`，Room 持久化消息节点和 Swipe，DataStore 保存设置。离屏运行时、逐条卡片与整页 WebView 有不同的事件与数据入口。阅读源码时分别核对 `COMPAT`、`CONVERSATION` 和 `NATIVE`。 [生成链][complete] · [渲染模式][modes] · [整页事件][webEvents]
+
+## 2. 问题追踪
+
+**证据口径**　「历史」指 3.3.1 真机观察，包括临时诊断；「源码」指对固定 3.3.2 基线的静态核查；「Node」指使用基线 ESM 和模拟桥的隔离探针。源码确认只覆盖能定位的行为。历史症状的完整归因、尚未实测的推断及修复后的验收各自记录。截至 HD-0.1，F01–F10 的项目修复后验收统一为 **未执行**。源码链接固定于该次审查基线，供后续任务复核。
+
+| 编号 | 核查状态 | 关键依赖 |
+| --- | --- | --- |
+| F01 | 缺 `comment` 已确认，待修 | 与 F02、F03 联合验收初始化 |
+| F02 | 事件参数已确认，再次掉监听待复现 | 为 F04 提供会话就绪约定 |
+| F03 | Swipe 读写缺口已确认，待修 | F04 自动更新依赖可靠写回 |
+| F04 | 普通生成未接离屏事件，待修 | F02、F03 |
+| F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
+| F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
+| F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
+| F08 | 总开关已修，层级行为待修 | F10 需确认规则的执行层 |
+| F09 | 首步命名宏门控错误已确认，旧语法症状待复现 | F07 |
+| F10 | 源码中存在时序风险，旧真机根因待复现 | F07–F09 |
+
+### F01 · 世界书 comment 字段兼容
+
+- **历史**　旧世界书条目仅有 `name` 时 MVU 跳过 `[initvar]`。临时补充 `comment` 后解析成功。
+- **源码及状态**　**已确认，待修。** `TavernScripts.kt::entryToStJson` 输出 `comment`，`lorebook-shims.js::toLorebookEntry/getLorebookEntries` 将它投影成 `name`。bundle 通过 `comment` 找 `[initvar]`，JSR 旧接口也声明该字段。Node 确认输出缺字段。 [Kotlin 导出][loreKotlin] · [shim L75][loreShim] · [JSR 契约][jsrLore] · [bundle L2][bundle]
+- **依赖与拟修**　独立于 F02、F03 实现，可优先提交。将兼容字段补在旧 API 边界，保留现有 `name` 消费者与结构化世界书行为。F01–F03 联合负责完整初始化。
+- **验收**　内嵌/外置世界书、普通和空注释、过滤/禁用与既有 `name` 读取均符合约定。使用 F02、F03 的修复后，再验证第 0 楼初始化值与 Schema 确实保存。
+
+### F02 · 会话事件参数及生命周期
+
+- **历史**　补发字符串 ID 后监听数由 `[0,1,0]` 恢复到 `[2,3,1]`，正常游玩中后来再次失效。
+- **源码及状态**　**参数已确认，待修。** `ChatPage` 绑定 supplier，`setActiveConversation` 发切换事件，`__rikkaEmit` 刷新后强制重装脚本，MVU 还有冷启动、重载及 WebView 恢复入口。`runtime.js::notifyChatReady` 给两个事件均传对象，Node 已验证。官方 `chat_id_changed` 传会话 ID，bundle 严格比较 ID 以保留或清理订阅。DOM 消费者可回读聊天，现有定时通知和投递时的会话变化仍可能影响订阅。再次掉监听的完整原因待真机验证。 [会话绑定][pageBind] · [切换][runtimeActive] · [宿主恢复][runtimeRestart] · [JS 切换][jsEmit] · [事件 L4110][chatReady] · [ST 契约][stChat] · [iframe 清理][scriptTeardown] · [bundle][bundle]
+- **依赖与拟修**　F04 复用会话绑定与就绪机制。令标准事件携带字符串 ID，保留本地 `chat_changed` 对象。由实际就绪触发，并使过期通知、卸载回调及重载与目标会话绑定。
+- **验收**　冷启、A→B→A、同卡双会话、显式重载和渲染器恢复后，每个活跃订阅只有一份，旧会话监听已清理。核对本地消费者和第三方扩展对载荷的要求。
+
+### F03 · 消息变量及 Swipe 读写
+
+- **历史**　第 0 楼初始化变量和 Schema 已计算，`setChatMessages` 未持久化。单 Swipe 临时改用 `Mvu.replaceMvuData` 后保存成功。
+- **源码及状态**　**已确认，待修。** `runtime.js::pullChat` 已把宿主数组叠到 `raw.variables`，`chat-shims.js::toJsrChatMessage` 却依赖未装配的 getter，补入 getter 也只投影选中 Swipe。`setChatMessages` 对 `swipes_data` 只告警，`data` 所需 setter 也未装配。Node 确认两条变量写路径未入桥。直接变量 API 写选中 Swipe 后以整数组去抖保存到 `st_runtime/vars.json`；可见卡片的 `UIMessage.mvuData` 是按消息 UUID 保存的另一条路径。 [消息形状][chatJson] · [读 L76][chatShimRead] · [写 L231][chatShimWrite] · [Kotlin 消息补丁][chatPatch] · [变量 API][varShim] · [桥][bridgeVars] · [落盘][diskVars] · [面板快照][panelMvu]
+- **依赖与拟修**　F04 自动更新需可靠变量写回。按来源会话及稳定节点/分支身份处理定向补丁，兼容旧数组和第 0 楼备选开场白投影，区分省略与清空。涵盖原生和脚本的增删、重新生成、索引复用与去抖写入。
+- **验收**　单/多 Swipe 独立读写，选中与未选中项、切换/重启、编辑删除和重生成后变量匹配。两个会话或多个 WebView 并发写入时无错位与覆盖。
+
+### F04 · 原生消息事件分发
+
+- **历史**　正常生成时 `message_sent`、`message_received`、`mag_variable_update_ended` 均为 0。手动补发 `message_received` 后 MVU 更新成功。世界书事件可达。
+- **源码及状态**　**已确认，待修。** `ChatService.sendQueuedMessage` 保存用户消息后进入生成，`GenerationLoop` 的流式 chunk 合并进会话，成功后保存。整页 `ChatPage.webEvents → WebChatSurface` 只发给可见页面，且由列表与 Job 推断。原生正常发送/结束缺少离屏事件分发。编辑/移除/Swipe 与世界书已有 `fireConversationEvent` 出口。 [发送][send] · [生成与保存][complete] · [流式与终态][loopOutput] · [整页产出][pageEvents] · [整页消费][webEvents] · [现有离屏出口][vmEvents] · [世界书对照][promptWorld]
+- **依赖与拟修**　使用 F02 的就绪与会话标识，配合 F03 的定向写回。由真实的用户消息保存和助手结果提交边界产生事件，按会话与运行时版本拒绝旧投递，从相应快照映射楼层。定义取消、错误、工具中间步与终态。
+- **验收**　普通发送、流式/非流式、重新生成、取消、失败、工具恢复与跨会话切换均有正确的事件/消息身份。MVU 对成功回复只更新一次，无需手动补发。
+
+### F05 · 生成前 Hook
+
+- **历史**　离屏监听器未收到 `chat_completion_settings_ready`。
+- **源码及状态**　**已确认，待修。** `TavernRuntimeManager.runGenerationHooks`、JS 回调及默认 15 秒超时均存在，普通 `GenerationLoop` 未调用，也未消费返回。JS `sendOpenAIRequest` 另有事件链，事件收到它实际发送的 `generate_data`。现有宿主 Hook 回传的扁平文本形状不能完整表达原生多模态/工具消息。 [Kotlin 桥 L2251][hookKotlin] · [JS Hook L2769][hookJS] · [原生最终请求][loopInput] · [JS OpenAI][jsOpenAI]
+- **依赖与拟修**　复用 F02 的就绪及会话校验。置于最终请求发送前，保持工具和非文本 parts，明确等待、低开销直通、返回改写与取消语义。可与 F06 分开验证。
+- **验收**　捕获请求，确认事件改写被 Provider 消费。验证无监听、错误、超时、迟到回调、取消、工具多步及非文本内容。
+
+### F06 · 动态提示词注入
+
+- **历史**　`injectPrompts()` 和 `/inject` 的校验码均未被模型复述。旧请求与实际宿主登记结果无记录。
+- **源码及状态**　**普通生成消费缺口已确认，待修。** 两个入口均能登记到按会话内存隔离的 `InjectedPromptStore`，Node 验证了 JS 侧桥载荷。列表能读 `snapshot`，生成没有该读取，`evaluateActiveInjectFilters` 和 `consumeOnce` 无实际调用者。`PromptInjectionTransformer` 的模式和世界书收集未纳入动态条目。 [JS 登记][injectJS] · [桥][injectBridge] · [原生登记][injectHost] · [存储][injectStore] · [原生收集][promptCollect]
+- **依赖与拟修**　动态扫描在 F05 最终请求 Hook 之前。按会话读取动态快照，将 scan 输入及请求插入分开处理。对齐 `chat`/`in_chat`/`none` 和深度、角色，明确 filter 与一次性条目在重试、停止、同 ID 覆盖时的生命周期。
+- **验收**　确定性 Provider 记录插入深度和角色，scan-only 不直接进请求，filter/覆盖/移除正常，一次性条目符合约定，跨会话无泄漏。 [JSR once 语义][jsrInject]
+
+### F07 · 会话宏变量同步
+
+- **历史**　JSR 写会话变量后原生 `/getvar` 未取到预期值，旧实验中桥 JSON 偶尔也为空。
+- **源码及状态**　**存储分裂已确认，待修。** JSR 的 `replaceChatVariables` 和完整 STscript 的 `ChatSlashHost.varOp` 用 `TavernVariableStore`。输入框内置命令及请求宏 `SettingsMacroVars` 读写 DataStore 持久设置。应用启动时会补入缺键，运行中的 JSR 写入也有去抖。旧实验中桥 JSON 为空的直接原因仍未确认。 [JSR 与桥][bridgeVars] · [脚本命令][slashHostVars] · [输入框][pageVar] · [请求宏][promptVars] · [迁移][varMigration]
+- **依赖与拟修**　F09/F10 复用同作用域契约。为 chat/global 接入统一的读写适配和迁移，保留消息/Swipe、脚本、预设、角色等独立作用域，保留 JSON、缺省和删除语义。
+- **验收**　JSR、输入框命令、脚本命令及请求宏的同作用域双向可见。覆盖去抖、重启、旧数据、删除后不复活、同名不同 scope 以及跨会话。
+
+### F08 · 正则作用范围
+
+- **历史**　「仅提示词」疑似未按预期生效，旧案例的具体规则来源待复现。
+- **源码及状态**　**总开关及导入预设默认关闭已由上游修复，阶段问题待修。** `9ca20af048da12f9ce095babafa989ffc81e08b7` 修复了开关范围。导入映射分别保留 `visualOnly`/`promptOnly`，原始脚本保留 `markdownOnly`/`promptOnly`。`AssistantRegex` 的 prompt-only 可经入库前预处理或输出转换污染保存文本，原始 `RegexScript` 在普通生成缺真正的 prompt 阶段。显示层与入库层的深度和宏展开亦不同。 [上游修订][regexCommit] · [导入][importRegex] · [规则合并][regexSources] · [用户预处理][preprocess] · [输出转换][regexOutput] · [显示][regexRender] · [ST 参考][stRegex]
+- **依赖与拟修**　F10 依赖识别实际规则执行面。分别定义入库、显示副本与请求副本，保留现有总开关，避免套用规则两次，保持持久化历史向后兼容。
+- **验收**　分别比较 Room、屏幕和 Provider 请求。覆盖全局/预设/角色、导入与重启、深度、编辑、宏、非幂等规则和流式/非流式输出。
+
+### F09 · 宏变量定义与读取
+
+- **历史**　部分定义语法无预期结果，`{{.A=1}}` 可用。失败语法和执行入口未完整记录。
+- **源码及状态**　**命名宏首步门控错误已确认，待修。** `PlaceholderTransformer` 以 `reusedFrozen` 直接设置 `allowVarMutations`，首步为 false，复用为 true。命名 `setvar` 等在首步被跳过，简写走另一分支。简写键大小写、斜杠命令与请求宏解析也有入口差异，不能据此归因所有旧写法。 [快照][macroFreeze] · [门控][macroGate] · [命名宏][macroNamed] · [简写][macroShorthand] · [斜杠解析][slashParse]
+- **依赖与拟修**　先明确 F07 同作用域适配。独立修复命名与简写在首步/复用时的副作用契约，只调整有标准依据与复现用例的语法差异。
+- **验收**　`setvar/getvar`、简写、会话与全局、大小写、嵌套、空值和引号。首步写入后可读，重复展开和工具多步时副作用按约定执行。
+
+### F10 · 变量更新滞后一轮
+
+- **历史**　正则改变量后，最新消息前的模式注入显示上一轮的值。
+- **源码及状态**　**时序风险已确认，真机根因待复现。** 普通链路先预处理用户消息，再做模式注入/世界书扫描，随后按消息顺序展开宏。前置注入若排在写变量的消息前，本轮先读后写。显示写入与请求读取还可能走不同存储，且宏缓存不以变量版本失效。旧规则命中哪条路径、为何恰好迟一轮，均待验证。 [转换器顺序][transformers] · [注入位置][injectPosition] · [宏展开/缓存][macroRender] · [请求宏存储][promptVars]
+- **依赖与拟修**　先验证 F07–F09 的真实触发面。让该轮所需的一次性变量写入有可验证的执行时机，令扫描/注入读取对应会话状态，按实际依赖缩小失效范围。只在定位到独立根因后开独立修复。
+- **验收**　以递增值捕获本轮和次轮的实际请求，对照 USER、上轮 AI、显示正则与模式注入的写读顺序。覆盖相同 USER 重生成、工具多步与 A/B 隔离。
+
+## 3. 开发阶段与依赖
+
+阶段编号与范围按 HD-0.1 最终检查采用的人工指定顺序。单项修改附对应回归，具体提交与 PR 边界在最终审查时确认。
+
+| 阶段 | 范围 | 阶段退出条件 |
+| --- | --- | --- |
+| HD-0 / HD-0.1 | 固定基线、审查源码、整理开发记录 | 文档和工作树已核对，人工验收通过，开发分支已创建 |
+| HD-1A | F01 世界书 `comment` 字段兼容 | 旧接口输出字段符合约定，现有 `name` 消费者与结构化世界书行为稳定 |
+| HD-1B | F02 会话事件参数及生命周期 | 冷启、切换、重载后事件载荷正确，监听无重复或跨会话遗留 |
+| HD-2A | F03 消息变量及 Swipe 读写 | 第 0 楼及各 Swipe 独立读写并持久化，联合验证 F01/F02 初始化 |
+| HD-2B | F04 原生消息事件分发 | 复用 F02 就绪机制与 F03 写回，正常生成自动更新且只触发一次 |
+| HD-3A | F05 生成前 Hook | 捕获 Provider 请求，验证 Hook 结果实际被消费及异常退路 |
+| HD-3B | F06 动态提示词注入 | 分别验证世界书扫描与最终请求。运行时扫描阶段仍早于 F05 的最终请求 Hook |
+| HD-4A | F07 会话宏变量同步 | 同作用域双向读写、迁移、重启与隔离通过 |
+| HD-4B | F09 宏变量定义与读取 | 命名与简写的语法、副作用及工具多步回归通过 |
+| HD-4C | F08 正则作用范围 | 入库、显示、请求分层通过，保留已修复的总开关行为 |
+| HD-4D | F10 变量更新滞后一轮 | 在 F07–F09 后复核。证实独立根因再修复，否则在对应阶段保留场景回归 |
+| HD-5 | 综合测试、编译及真机验收 | 汇总自动化结果，构建 APK，执行 Android 真机验收并记录实测 |
+| HD-6 | 最终审查与上游 PR | 人工确认提交边界和内部记录的处理，审查通过后向上游提交 PR |
+
+## 4. 开发约束
+
+- 修改现有宿主兼容层，保留 MVU bundle 和核心算法。
+- 正式修复使用真实宿主事件和既有持久化入口。持续轮询、人工补发事件、硬编码变量仅属于历史诊断证据。
+- 避免无关重构和不必要依赖。保持普通非 MVU 角色卡与既有 ST、JSR 接口兼容。
+- 以活跃会话状态及稳定的消息/Swipe 身份验证异步写回，覆盖并发、去抖、失败后的数据一致性及长会话性能。
+- 遵循仓库指南，保持 PR 聚焦、关联 Issue 并说明验证情况。F08–F10 是否沿用 #31 由维护者确认。 [仓库指南][agents] · [贡献指南][contrib]
+
+## 5. 测试与验收记录
+
+| 执行层 | 已有记录 | 后续执行 |
+| --- | --- | --- |
+| 隔离 Node | **HD-0 已执行。** 5 个 Runtime/shim 文件通过 `node --check`。模拟浏览器桥的探针观察到 F01 缺字段、F02 发对象、F03 读写缺口及 F06 的 JS 登记载荷。覆盖范围为源码探针。 | **未执行。** 每次改动对应的 ESM 契约回归，加入事件注销、过期回调、Swipe 写回与注入载荷断言。 |
+| JVM | **未执行。** 可沿用 `MacroEngineTest`、`MacroVarSlashOpsTest`、`CardMvuPerFloorTest`、`RegexDisplayLayerTest`、`RegexStreamingTailTest` 和 `PromptInjectionTransformerTest`。 | 先运行受影响用例，再执行全量 JVM 单测与相关迁移校验。 |
+| 构建与 Android 仪器测试 | **未执行。** HD-0 的 wrapper 工具探测在下载步骤失败，未编译 APK。 | 先构建 Debug APK，再用 Android WebView 验证生命周期、会话隔离及进程重启。确定性 OpenAI 兼容测试 Provider 捕获最终请求，不依赖模型自行复述校验码。 |
+| Android 15 真机 | **历史 3.3.1 已有实验。3.3.2 与修复后验收均未执行。** | 记录 APK 提交、版本号、模式、系统及 Android System WebView 版本，再按各问题验收条件逐项记录。 |
+
+HD-0 云端有 OpenJDK **运行时** 21.0.13、Node 24.22.3、npm 11.19.1、pnpm 11.25.0。缺 `javac`、Gradle 下载缓存、Android SDK、ADB、模拟器和 `/dev/kvm`。普通沙箱中 `./gradlew --version` 下载被拒，另外的只读探测中 Gradle 镜像与 SDK 索引返回 HTTP 200。项目固定 Gradle 9.6.0、AGP 9.4.0、`compileSdk/targetSdk=37`、`minSdk=26`、NDK 28.2.13676358、CMake 3.22.1，CI 使用完整 JDK 21。后续任务需复核自己的工具链与设备。 [Wrapper][wrapper] · [版本目录][versions] · [Android 配置][buildVersion] · [构建 CI][ci]
+
+仓库命令及本轮状态如下。核心 Runtime 为 ESM，HD-0 未发现其独立项目测试脚本。`tools/trace` 使用 Bun，当前无 Bun，该套件与 MVU 宿主回归分开。 [构建与测试指南][agents] · [Runtime 包][runtimePackage] · [Trace 测试][tracePackage]
+
+| 命令 | 状态 |
+| --- | --- |
+| `node --check app/src/main/assets/st-runtime/runtime.js`，以及对 chat、lorebook、variable、inject shims 分别执行 `node --check` | HD-0 已执行。HD-0.1 只核验文档。 |
+| `./gradlew test` | 未执行 |
+| `./gradlew :app:assembleDebug` | 未执行 |
+| `./gradlew lint`、`./gradlew spotlessCheck` | 未执行 |
+| `python3 tools/generate_db_schema.py --check`、`python3 tools/verify_db_migrations.py` | 未执行 |
+
+最小复现卡是 #31 的 `HuaDeng-MVU-Lab.json`，卡内世界书的 `[initvar] 测试变量` 声明 `计数器: 0`、`好感度: 50`、`事件发生: false`，原卡没有备选开场白。以下均为 **计划，未执行**。 [最小角色卡][labCard] · [实验报告][labReport]
+
+1. 在 `COMPAT` 冷启导入卡，确认第 0 楼初始数据及 Schema，重开 App 后仍可读。另造多开场白夹具验证各 Swipe 独立持久化。
+2. 正常发送一轮符合卡契约的 JSONPatch 响应，核对目标消息只更新一次。覆盖流式与非流式、重生成、工具恢复、中止、错误、后台切换及 A/B 会话。
+3. 用确定性 Provider 记录 F05/F06 的最终请求，按 F08/F10 验收核对正则、宏和变量写入次序。同时检查模型附件与工具内容、消息原文和持久化状态。
+4. 用普通非 MVU 卡在三种渲染模式作对照，核对常规发送、长会话桥调用、请求延迟和重启后历史。
+
+后续测试记录应包含日期、基线或构建 SHA、设备和模式、执行命令/用例、实际结果、日志位置及复现条件。失败、跳过和未执行分开标记。
+
+## 6. 技术决策记录
+
+「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
+
+| 议题 | 状态与选择 | 理由及替代方案 |
+| --- | --- | --- |
+| 兼容边界 | 用户已明确，优先在宿主适配，保留 bundle | 修改 bundle 或常态化补发事件会增加上游审查和卡片兼容成本。保留在历史诊断中。 |
+| 事件来源与载荷 | 待确认，建议从实际保存/生成边界产生事件，保留本地对象事件并使用标准字符串 ID | 仅观察 UI 重组或流式文本无法可靠表达并发、取消、终态与跨会话身份。 |
+| Swipe 写回 | 待确认，建议按会话和稳定身份更新目标分支，兼容既有数组 | 全量替换易覆盖其他分支。消息与独立会话变量保留现有作用域。 |
+| 同作用域变量 | 待确认，建议用现有存储适配及兼容迁移 | 直接合并所有作用域会使同名变量冲突，且可能改变已保存数据的含义。 |
+| 生成 Hook 与注入 | 待确认，建议分别在扫描前和请求发送前接线 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
+| PR 与内部文档 | 用户已明确，阶段变更保持便于审查，由人工决定文档是否进入上游 PR | 避免在业务修复 PR 默认带入内部交接记录。 |
+
+## 7. 开发日志
+
+日志按日期追加。每阶段记录实际修改、文件、提交 SHA、测试、遗留问题与下一步。阶段发现新证据时同步更新问题条目，并在日志保留旧结论及更改依据。
+
+| 日期与阶段 | 实际工作与涉及文件 | 提交及验证 | 遗留与下一步 |
+| --- | --- | --- | --- |
+| 2026-12-13 · HD-0 | 审查固定基线、历史差异与 F01–F10 调用链，生成独立工作区的 `HD-0-源码审查报告.md` | 无项目提交。执行 Node 语法检查与有限探针，探测 Java/Gradle/SDK。JVM、APK、Android 回归未执行。 | 等待人工核阅，建议建立开发记录后优先 F01。 |
+| 2026-12-13 · HD-0.1 | 根据原始 HD-0 报告创建 `docs/MVU_COMPAT_REPAIR.md`。原报告保留在工作区。 | 文档工作树新增，未提交。核对 10 项条目、源码锚点及单文件差异。未执行修复测试。 | 等待人工审查文档与范围，开发尚未启动。 |
+| 2026-12-13 · HD-0.1 最终检查 | 核对 Fork 根目录、remote、分支、完整 HEAD 和原报告，按人工指定顺序更新阶段与续接说明。仅更新本文件。 | 未提交。基线、工作树和文档已核验。本次未执行业务测试。 | HD-1A 技术条件具备，等待人工确认。 |
+
+| 2026-12-13 · HD-0.1 Git 交接 | 人工验收通过。从 Fork 的 `huadeng` 创建 `fix/mvu-compat`，更新并独立提交本文件。 | 提交 SHA 以分支上的文档提交为准。本轮只核验文档与 Git 状态。 | 从开发分支续接 HD-1A。 |
+
+## 8. 维护与续接
+
+- 后续每次开发、代码审查、编译、自动化测试或真机验收后，更新对应 F 编号、验证记录和开发日志。原实验与新测试记录分别注明版本。
+- 结论变化时保留理由、源码位置、提交 SHA 或实测记录。源链接指向具体提交，沿用原编号。
+- 新任务先读本文件、对应源码与仓库指南。若基线已变，核对上游是否已修及受影响范围，再继续获得授权的阶段。
+- 下一次 Codex 任务选择仓库 `Kikuu2333/rikkahub-sillytavern-android`，分支 `fix/mvu-compat`。在新检出中读取 `docs/MVU_COMPAT_REPAIR.md`，核对 `git status --short --branch` 和 `git rev-parse HEAD`，然后按任务授权开始 HD-1A。开发分支从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。 [开发分支][devBranch]
+- 复用现有云端时，Fork 检出在 `/workspace/huadeng-fork`。原始报告在 `/workspace/HD-0-源码审查报告.md`，官方审查副本在 `/workspace/scratch/hd0-upstream`。全新检出可直接读取已提交到开发分支的本记录，原报告如需使用应单独交接。
+- 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
+- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-0.1。
+
+[branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
+[devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
+[fork]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/huadeng
+[issue]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/issues/31
+[labReport]: https://github.com/user-attachments/files/36180054/writing-block.md
+[head]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/commit/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158
+[buildVersion]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/build.gradle.kts#L190-L203
+[compare]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/compare/v3.3.1-huadeng...dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158
+[complete]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/service/ChatService.kt#L1642-L1748
+[modes]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/model/Assistant.kt#L24-L43
+[webEvents]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/WebChatSurface.kt#L553-L576
+[loreKotlin]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernScripts.kt#L1011-L1032
+[loreShim]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/shims/lorebook-shims.js#L75-L153
+[jsrLore]: https://github.com/N0VI028/JS-Slash-Runner/blob/49d19ce4d63118a8dc77de104063bc6ccd83ae05/@types/function/lorebook_entry.d.ts#L1-L47
+[bundle]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/mvu/bundle.js#L2
+[pageBind]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt#L481-L576
+[runtimeActive]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernRuntimeManager.kt#L2305-L2319
+[runtimeRestart]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernRuntimeManager.kt#L1553-L1607
+[jsEmit]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/runtime.js#L2962-L3030
+[chatReady]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/runtime.js#L4107-L4117
+[stChat]: https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/script.js#L1707-L1724
+[scriptTeardown]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/runtime.js#L3470-L3509
+[chatJson]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernChatJson.kt#L78-L128
+[chatShimRead]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/shims/chat-shims.js#L76-L120
+[chatShimWrite]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/shims/chat-shims.js#L231-L275
+[chatPatch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernChatJson.kt#L194-L318
+[varShim]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/shims/variable-shims.js#L75-L209
+[bridgeVars]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernRuntimeManager.kt#L3134-L3168
+[diskVars]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernVariableStore.kt#L333-L375
+[panelMvu]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatVM.kt#L289-L305
+[send]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/service/ChatService.kt#L687-L787
+[loopOutput]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt#L383-L464
+[pageEvents]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt#L665-L706
+[vmEvents]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatVM.kt#L578-L593
+[promptWorld]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PromptInjectionTransformer.kt#L151-L161
+[hookKotlin]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernRuntimeManager.kt#L2243-L2295
+[hookJS]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/runtime.js#L2766-L2958
+[loopInput]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt#L988-L1028
+[jsOpenAI]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/st-compat/openai.js#L257-L283
+[injectJS]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/shims/inject-shims.js#L44-L154
+[injectBridge]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/TavernRuntimeManager.kt#L3297-L3365
+[injectHost]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatSlashHost.kt#L588-L645
+[injectStore]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/runtime/InjectedPromptStore.kt#L41-L95
+[promptCollect]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PromptInjectionTransformer.kt#L547-L623
+[jsrInject]: https://github.com/N0VI028/JS-Slash-Runner/blob/49d19ce4d63118a8dc77de104063bc6ccd83ae05/src/function/inject.ts#L13-L50
+[slashHostVars]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatSlashHost.kt#L127-L151
+[pageVar]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt#L956-L969
+[promptVars]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PlaceholderTransformer.kt#L583-L685
+[varMigration]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/RikkaHubApp.kt#L202-L214
+[regexCommit]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/commit/9ca20af048da12f9ce095babafa989ffc81e08b7
+[importRegex]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/export/ExportSerializer.kt#L491-L550
+[regexSources]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/regex/RegexScriptSources.kt#L16-L205
+[preprocess]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/service/ChatService.kt#L1087-L1119
+[regexOutput]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/RegexOutputTransformer.kt#L17-L86
+[regexRender]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/StRegexedText.kt#L554-L641
+[stRegex]: https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/scripts/extensions/regex/engine.js#L334-L378
+[macroFreeze]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PlaceholderTransformer.kt#L427-L461
+[macroGate]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PlaceholderTransformer.kt#L545-L568
+[macroNamed]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/MacroEngine.kt#L790-L825
+[macroShorthand]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/MacroEngine.kt#L404-L500
+[slashParse]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/st/script/StSlashExecutor.kt#L419-L453
+[transformers]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/service/ChatService.kt#L239-L259
+[injectPosition]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PromptInjectionTransformer.kt#L1202-L1247
+[macroRender]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PlaceholderTransformer.kt#L463-L512
+[agents]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/AGENTS.md
+[contrib]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/CONTRIBUTING.md
+[wrapper]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/gradle/wrapper/gradle-wrapper.properties
+[versions]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/gradle/libs.versions.toml#L1-L10
+[ci]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/.github/workflows/build.yml
+[runtimePackage]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/app/src/main/assets/st-runtime/package.json
+[tracePackage]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/blob/dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158/tools/trace/package.json
+[labCard]: https://github.com/user-attachments/files/36180063/HuaDeng-MVU-Lab.json
