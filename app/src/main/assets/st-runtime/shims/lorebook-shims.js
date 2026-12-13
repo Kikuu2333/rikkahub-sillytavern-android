@@ -132,9 +132,11 @@ export async function getLorebookEntries(lorebook, option = {}) {
         const data = await ctx.loadWorldInfo(lorebook);
         if (!data || !data.entries) return [];
 
-        let entries = Object.entries(data.entries).map(([uid, entry]) =>
-            toLorebookEntry(Number(uid), entry)
-        );
+        let entries = Object.entries(data.entries).map(([uid, entry]) => {
+            const projected = toLorebookEntry(Number(uid), entry);
+            // 旧接口的 comment 与现有 name 均来自宿主 comment；JSR 要求 comment 为字符串。
+            return { ...projected, comment: typeof projected.name === 'string' ? projected.name : '' };
+        });
 
         // 过滤
         if (option.filter && option.filter !== 'none') {
