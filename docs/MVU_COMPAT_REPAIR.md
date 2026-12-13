@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-截至 **2026-12-13 · HD-1B**，F01 已通过人工代码审查。F02 修复和测试已在 Fork 的 `fix/mvu-compat` 本地提交，待人工审查，尚未推送。Node 与独立 Kotlin 回归通过。Android 工程编译、WebView 和真机验收未完成。F03 尚未开始，MVU 自动初始化及第 0 楼变量持久化仍待联合验收。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
+截至 **2026-12-13 · HD-1B.1**，F01 已通过人工代码审查。F02 的 HD-1B 初版通过初步报告验收，独立代码审查提出 R01–R07，暂缓推送。本轮修订已在 Fork 的 `fix/mvu-compat` 本地提交，等待第二次独立审查。Node 和独立 Kotlin 回归通过。完整 Android 工程、WebView 及真机验收仍待执行。F03 尚未开始。
 
 ## 1. 背景、基线与范围
 
@@ -18,7 +18,7 @@
 | 编号 | 核查状态 | 关键依赖 |
 | --- | --- | --- |
 | F01 | 旧读取接口已补 `comment`，Node 回归和人工代码审查通过 | 与 F02、F03 联合验收初始化 |
-| F02 | 已修复载荷和生命周期，待人工审查与真机复核 | 为 F04 提供会话就绪约定 |
+| F02 | 已修订 R01–R07，待第二次独立审查与真机复核 | 为 F04 提供会话就绪约定 |
 | F03 | Swipe 读写缺口已确认，待修 | F04 自动更新依赖可靠写回 |
 | F04 | 普通生成未接离屏事件，待修 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
@@ -41,9 +41,26 @@
 - **HD-0 源码证据**　 `ChatPage` 绑定 supplier，`setActiveConversation` 发切换事件，`__rikkaEmit` 刷新后强制重装脚本，MVU 还有冷启动、重载及 WebView 恢复入口。`runtime.js::notifyChatReady` 给两个事件均传对象，Node 已验证。官方 `chat_id_changed` 传会话 ID，bundle 严格比较 ID 以保留或清理订阅。DOM 消费者可回读聊天，现有定时通知和投递时的会话变化仍可能影响订阅。再次掉监听的完整原因待真机验证。 [会话绑定][pageBind] · [切换][runtimeActive] · [宿主恢复][runtimeRestart] · [JS 切换][jsEmit] · [事件 L4110][chatReady] · [ST 契约][stChat] · [iframe 清理][scriptTeardown] · [bundle][bundle]
 - **HD-1B 根因**　bundle 的 `CHAT_CHANGED` 处理器收到与当前 ID 不同的对象时，会进入重初始化、清理旧订阅，再因 `getCurrentChatId() !== 参数` 退出。另有几条独立竞争路径。DOM 完成与 ESM 冷启分别发就绪，多个定时通知读取执行时的全局状态，宿主排队后才查 WebView，卡脚本自己的代次无法覆盖 MVU 等待与恢复。iframe 内联引导曾在父窗口补注前暴露共享事件 API，同名窗口卸载也可能清掉其他实例的 Mvu。上述机制能解释风险，历史真机后续失效的完整触发顺序仍未证实。
 - **契约和消费者**　主运行时每次有效初始化只向 `chat_changed` 发送一次 `{chatId, messages}`，向 `event_types.CHAT_CHANGED`（`chat_id_changed`）发送一次字符串 ID。`chat-dom.js` 可用对象消息或回读聊天，状态宏只订阅变化。扩展设置独立页面原本就发送字符串，整页 webui 使用自己的总线。未修改 bundle。
-- **绑定与恢复**　ChatVM 在 `initializeConversation` 返回后标记就绪。ChatPage 等前台页面恢复、设置和会话加载完成、助手一致后绑定 COMPAT supplier，其他模式解除离屏绑定。宿主按会话和助手变更产生不可变快照，主线程投递、结果回调检查快照及 WebView 身份，JS 再核对桥代次。冷启和重建均由扩展就绪后读取最新绑定，DOM 完成不再补发。无会话时不生成默认 ID。未就绪的会话切换由启动读取最新值合并，普通会话事件不缓存回放。
-- **去重和清理**　同一绑定复用挂载任务。真实切换和显式重载重建卡与内置 MVU iframe，取消旧等待，按实例检查回调和消息来源。内联引导在模块执行前安装私有事件 API，卸载时只释放该实例，已被事件总线复制的回调及旧 API 后续注册也受保护。使用脚本 load、MVU 发布信号及外部卡自有属性决定就绪。保留重卡分帧挂载间隔，超时只处理失败与外部回退，取消轮询认领、定时偏好广播和延迟聊天通知。
+- **HD-1B 初版绑定与恢复**　ChatVM 在 `initializeConversation` 返回后标记就绪。ChatPage 等前台页面恢复、设置和会话加载完成、助手一致后绑定 COMPAT supplier，其他模式解除离屏绑定。宿主按会话和助手变更产生不可变快照，主线程投递、结果回调检查快照及 WebView 身份，JS 再核对桥代次。冷启和重建均由扩展就绪后读取最新绑定，DOM 完成不再补发。无会话时不生成默认 ID。未就绪的会话切换由启动读取最新值合并，普通会话事件不缓存回放。
+- **HD-1B 初版去重和清理**　同一绑定复用挂载任务。真实切换和显式重载重建卡与内置 MVU iframe，取消旧等待，按实例检查回调和消息来源。内联引导在模块执行前安装私有事件 API，卸载时只释放该实例，已被事件总线复制的回调及旧 API 后续注册也受保护。使用脚本 load、MVU 发布信号及外部卡自有属性决定就绪。保留重卡分帧挂载间隔，超时只处理失败与外部回退，取消轮询认领、定时偏好广播和延迟聊天通知。
 - **待验收**　核对冷启、同卡双会话、不同角色、快速往返、显式重载、渲染器恢复及非 MVU 卡。观察订阅行为和归属，不以历史数量作固定断言。尤其检查重建成本、外部加载器超时、第三方直接操作父窗口或绕过 shim 的监听器，以及已开始执行的第三方异步任务。F04 仍待单独接线。
+
+#### HD-1B.1 独立审查修订
+
+下列实现位于 `app/src/main/assets/st-runtime/runtime.js`，除非另注明。回归使用真实运行时片段和 ST 事件总线，WebView、DOM、计时与 bridge 数据由夹具模拟。
+
+| 项目 | 确认的问题与修订 | 回归及限制 |
+| --- | --- | --- |
+| R01 | `waitForMvu` 先检查信号和已发布属性，再于单次加载窗口每 100ms 探测候选 iframe 和父窗口。内置候选也可以通过 iframe 自有属性认领。外部窗口为 2.5 秒，内置窗口为 30 秒，命中、失败、拆除或换代时停止。bundle 当前路径是写 `parent.Mvu` 并发 `global_Mvu_initialized`。 | 静默写父窗口、`defineProperty` 静默发布、内置自有属性均通过 Node 用例。超过认领窗口的第三方静默发布仍无法归属。 |
+| R02 | `guardChildGlobals` 保留内联优先、load 补注和最多 25 次短窗检查，替换事件 API 或 `_bind` 时补齐，合并取消旧的多组延迟注入。| 模拟 API 被替换并在卸载后清理定时器，通过。内联初始注入、load 补注与短窗修复在实际 WebView 导航中的时机待验。 |
+| R02 | `keepBundleIdentity` 用 30 秒内可取消的 DOM 观察修补替换后的 `#tavern_helper`。`announceBundlePreference` 在身份实际修复或内置模块加载后仍无发布时重发偏好。bundle 的 `listenPreferenceState` 注册时也主动计算并发出当前偏好。加载失败保留一次同绑定延迟恢复，详见 R06。 | DOM 替换、偏好重发、模块加载信号和释放后断开观察均通过。未恢复旧的多个固定延迟偏好广播。 |
+| R03 | `initializeChat` 先启动候选外部及其认领等待，再挂载普通脚本。外部回退与普通 iframe `load` 解耦，区分 load、error、仍挂起及取消。普通脚本达到等待期限仍保持挂载。扩展启动以 30 秒为限，`APP_READY` 先开始分发，聊天初始化不等待其回调完成。 | 普通脚本未完成时外部认领、普通超时不拆除、`APP_READY` 反向等待聊天及取消用例通过。浏览器对顶层 await、模块内部异常和窗口销毁的实际行为仍待验。 |
+| R04 | `claimMvu` 只接受当前任务中首个有效实例，宿主管理的发布必须来自仍连接的候选。所有识别候选超时后先拆除再回退，已知所有者胜出后拆除其它识别候选。私有 waiter 同时覆盖裸函数、`TavernHelper` 和 `_bind`，发布唤醒一次，卸载或最终不可用时以 `undefined` 结算。释放只清理仍等于本任务认领值的父实例，保留既有合法父实例和后续替换。 | 多候选、重复通知、回退期间旧 setter、已销毁 waiter 和外部父实例保留用例通过。直接写父窗口无法可靠识别来源，可能在窗口内被认领，也可能晚到覆盖裸父属性。未知加载器和绕过 shim 的全局操作仍需真机复核。 |
+| R05 | `TavernRuntimeManager.postEvent` 区分全局与会话事件，两者都核对 WebView。设置、预设、世界书设置和扩展变更按全局投递。会话启动中的消息编辑、删除、更新和 Swipe 通知按代次暂存，最多 64 条、保留 30 秒、按序尽力交付，相同载荷可以来自不同操作。实时、生成和扫描通知不回放。刷新最新聊天快照后依次等待本地和标准事件，每次等待至多 5 秒，再用最多 5 秒处理已暂存通知。 | 顺序、容量、过期、同载荷、旧代次、旧渲染器及全局投递用例通过。队列从 JS 入口安装后生效，不提供冷启动前的持久交付。旧楼层索引可能因后续结构变更失效，队列不能替代稳定消息身份。监听超时后底层第三方 Promise 仍可能继续。 |
+| R06 | `bindChat` 区分加载中、成功、降级、失败与取消。失败清理当前资源，允许重新绑定，且每条自动恢复链最多重试一次。取消时清理加载等待、短窗探测和计时器。显式重载始终创建新任务，JS 入口已安装但扩展未就绪时按绑定保留一个重载请求。 | 同代次异常后恢复、降级后单次恢复、显式重载、换代取消测试通过。真实 Android 页面销毁和重建仍待验。 |
+| R07 | `event-shims.js` 取消 HD-1B 的 `eventOnce` 注册去重，各次注册的包装和停止句柄独立，实例释放和分发快照校验继续有效。旧华灯和 ST 总线均允许再次注册。固定 JSR 的公开声明规定一次触发和 `stop`，其内部包装缓存不作为华灯的重复注册契约。全仓核对 Kotlin 调用后恢复旧单参数 `setActiveConversation` 和 `setActiveAssistantId` 入口，双参数原子绑定及桥的无参辅助视图入口仍可用。 | 重复 once 与原有监听器归属用例通过。独立 Kotlin 核对了全局和会话投递守卫，Android 调用方编译待验。 [JSR 事件声明](https://github.com/N0VI028/JS-Slash-Runner/blob/49d19ce4d63118a8dc77de104063bc6ccd83ae05/@types/iframe/event.d.ts#L80) |
+
+现有风险不妨碍在第二次审查通过后独立设计 F03 的按会话、消息和 Swipe 定向持久化，但阻塞 F02/F03 联合真机验收。R05 的有界通知是 F02 兼容层，F04 的正常生成事件仍需在真实持久化边界接线并定义稳定身份。RikkaST 分支的复杂卡、悬浮窗和 MVUbeta 现象未作为华灯证据。
 
 ### F03 · 消息变量及 Swipe 读写
 
@@ -171,6 +188,14 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 
 - `git diff --cached --check` 通过。对基线与工作区 `app/src/main/assets/st-runtime/mvu/bundle.js` 执行 `sha256sum` 均为 `14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3`。
 
+### HD-1B.1 验证记录
+
+- 基线 `12a3e87dfa5286066f262edcfc25a9eac044663c`，原 HD-1B 业务提交 `7ec48a3603d55a200cfbd04b0b250194ac95d597` 已核验。先加入 4 项回归，执行 `node --test --test-isolation=none tools/st-runtime/*.test.mjs`，基线 15 通过、4 失败。复现普通脚本阻塞静默认领、内置自有属性无法认领、通知交付顺序以及重复 once 注册丢失。
+- 同一命令最终 **31/31 通过**，包括 F01 5 项及 F02 26 项。在三个修改的 JS 文件分别执行 `node --check` 通过。保留 HD-1B 测试与断言，WebView 替换夹具显式重置模拟全局对象。
+- 独立 Kotlin **3/3 通过**。编译器、JAR 和源码路径沿用 HD-1B 命令，输出目录改为 `/tmp/hd1b1-classes`。新增测试核对全局投递可跨会话绑定但不能跨渲染器。
+- `GRADLE_USER_HOME=/tmp/hd1b-gradle ./gradlew :app:testDebugUnitTest --tests '*RuntimeBindingTest' --offline` 在沙箱内因文件锁服务无法取得通配 IP 失败，放行重试后停在 `build-logic/build.gradle.kts:1`，缺 Kotlin DSL 插件 6.6.4，未执行到用例。完整 Android 工程编译、WebView、APK、仪器及真机测试均未执行。
+- `git diff --check` 通过。bundle 的 SHA-256 仍为 `14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3`。构建校验、签名、CI 和 F03–F10 保持原状。
+
 **当前构建限制**　`app/build.gradle.kts` 在 Gradle 配置阶段检查 `local.properties` 中 `keyPassword`（缺省时取 `storePassword`）派生出的因子是否匹配 `HD_GUARD_EXPECTED_FACTOR`。该检查也适用于 `assembleDebug`。只读核对确认缺省值和现有工作流公开的 `android` 回退值均无法通过。AGP 默认 Debug 签名仍需满足这项独立校验。现有华灯构建工作流受上游仓库条件限制，无法在 Fork 的 `fix/mvu-compat` 直接产出 Debug APK。Android 编译和真机验收仍为 **未执行**。 [Gradle 配置](../app/build.gradle.kts#L204-L238) · [构建工作流](../.github/workflows/build.yml#L3-L20)
 
 最小复现卡是 #31 的 `HuaDeng-MVU-Lab.json`，卡内世界书的 `[initvar] 测试变量` 声明 `计数器: 0`、`好感度: 50`、`事件发生: false`，原卡没有备选开场白。以下均为 **计划，未执行**。 [最小角色卡][labCard] · [实验报告][labReport]
@@ -208,6 +233,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 2026-12-13 · HD-1A | 从干净的 `fix/mvu-compat` 检出 `8831368bef2669757f9980f9a37542eeb9b95482` 续接，Fork 与上游 `huadeng` 均对应 HD-0 基线。在 `lorebook-shims.js` 恢复旧读接口的 `comment`，新增 `tools/st-runtime/lorebook-shims.test.mjs`。 | 修复与回归提交 `1836f7c474467b196a8e182e8aeac46dd4250c42`。旧缺陷已复现，修复后 5 项 Node 回归及 4 个文件的语法检查通过。开发记录单独提交。 | APK、仪器和真机测试未执行，F02、F03 及后续阶段仍待处理。本轮停在 HD-1A，等待人工审查。 |
 | 2026-12-13 · HD-1A 人工审查 | 人工代码审查通过，授权将 `1836f7c`、`f0ddd57` 和本次文档补记推送到 Fork 的 `fix/mvu-compat`。 | 本次仅补记审查结论和 `HD_GUARD_EXPECTED_FACTOR` 构建限制。 | Android 编译、仪器测试和真机验收未执行。交接点停在 HD-1A。 |
 | 2026-12-13 · HD-1B | 基线 `71b266d06b5a7e2632a32f71116c023af1d9050b`，工作树干净，Fork 和上游 huadeng 仍为 HD-0 基线。修改 runtime.js、event-shims.js、ChatPage.kt、ChatVM.kt、TavernRuntimeManager.kt，新增 RuntimeBinding.kt、RuntimeBindingTest.kt 和 chat-lifecycle.test.mjs。 | 业务及回归 `7ec48a3603d55a200cfbd04b0b250194ac95d597`，开发记录单独提交。Node 15 项、独立 JVM 2 项通过，详见第 5 节。 | 待人工代码审查。Android 编译、仪器及真机验收未完成。未推送、未提 PR，未进入 HD-2A。 |
+| 2026-12-13 · HD-1B.1 | 按独立审查 R01–R07 修订 F02，保留 HD-1B 历史。修改 runtime.js、event-shims.js、RuntimeBinding.kt、TavernRuntimeManager.kt 及两套回归测试。 | 业务及测试 `e21df4b7faa46f9230a4cd2db7a44e9900ed51e7`，开发记录独立提交。Node 31 项和独立 Kotlin 3 项通过。 | 待第二次独立审查。Android 相关验证未执行，未推送、未创建 PR，未进入 HD-2A。 |
 
 ## 8. 维护与续接
 
@@ -217,7 +243,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1B，等待人工代码审查，Android 验收仍待执行。
+- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1B.1，等待第二次独立代码审查，Android 验收仍待执行。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
