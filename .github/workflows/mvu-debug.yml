@@ -1,0 +1,22 @@
+name: MVU Debug APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Test stage (for example, HD-G1A or HD-2A)
+        type: string
+        required: true
+        default: HD-G1A
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch-entry:
+    if: github.ref == 'refs/heads/test/mvu-debug'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::mvu-debug.yml on test/mvu-debug must contain the Debug build workflow."
+          exit 1
