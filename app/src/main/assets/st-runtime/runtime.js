@@ -2950,7 +2950,9 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
 };
 
 window.__rikkaEmit = function __rikkaEmit(name, payload, generation) {
-    if (generation !== undefined && generation !== callBridge('getRuntimeGeneration')) return;
+    const current = callBridge('getRuntimeGeneration');
+    if (generation === null && !current) return; // Global host event for this WebView.
+    if (generation != null && generation !== current) return;
     if (name === 'active_conversation_changed') {
         let data = payload;
         if (typeof data === 'string') {
@@ -2959,12 +2961,21 @@ window.__rikkaEmit = function __rikkaEmit(name, payload, generation) {
         if (data?.conversation_id !== callBridge('getActiveConversationId')) return;
         return bindChat();
     }
-    if (generation !== undefined && name !== 'settings_updated' &&
-        (!extensionsReady || activeRun?.generation !== generation || !activeRun.ready)) return;
+    if (generation != null &&
+        (activeRun?.generation !== generation || !activeRun.ready)) {
+        if (persistedHostEvents.has(name) && callBridge('getActiveConversationId')) {
+            queueHostEvent(generation, name, payload);
+        }
+        return;
+    }
+    return deliverHostEvent(name, payload);
+};
+
+function deliverHostEvent(name, payload) {
     window.__rikkaIncomingHostEvent = true;
     setTimeout(() => { window.__rikkaIncomingHostEvent = false; }, 0);
     try {
-        if (['message_received', 'message_sent', 'message_updated', 'user_message_rendered',
+        if (['message_edited', 'message_deleted', 'message_swipe_deleted', 'message_received', 'message_sent', 'message_updated', 'user_message_rendered',
              'character_message_rendered', 'message_swiped'].includes(name)) {
             refreshAll();
         }
@@ -3011,7 +3022,7 @@ window.__rikkaEmit = function __rikkaEmit(name, payload, generation) {
     } catch (e) {
         safeWarn('__rikkaEmit failed', name, e);
     }
-};
+}
 
 // JS 侧事件上抛（script_ready / js_result / mvu_ready …）
 function emitToHost(name, payload) {
@@ -3465,11 +3476,48 @@ ${content}
 //   日志里只有孤零零一个 eventOn 键 → 必然走的是 null 回退分支。
 // 修法：拆除时统一清定时器；host-verify 自己再区分「iframe 还在 DOM 但窗口为空」与「已拆除」。
 function teardownScriptIframe(frame) {
-    if (!frame) return;
+    if (!frame || frame.__rikkaDisposed) return;
+    frame.__rikkaDisposed = true;
+    frame.__rikkaCancelLoad?.();
+    frame.__rikkaStopRepair?.();
+    frame.__rikkaStopIdentityRepair?.();
+    try { frame.contentWindow?.__rikkaReleaseMvuWaiters?.(); } catch (_e) { /* noop */ }
     try { if (frame.__rikkaHostVerifyTimer) clearTimeout(frame.__rikkaHostVerifyTimer); } catch (_e) { /* noop */ }
     try { frame.contentWindow?.__rikkaEventApi?.dispose(); } catch (_e) { /* noop */ }
     try { URL.revokeObjectURL(frame.src); } catch (_e) { /* noop */ }
     try { frame.remove(); } catch (_e) { /* noop */ }
+}
+
+// v218/v221. The inline bootstrap owns the initial API. A short repair
+// window also covers replaced globals and navigation before load.
+function guardChildGlobals(run, frame) {
+    let timer;
+    let ticks = 0;
+    const repair = () => {
+        if (!run || !isCurrent(run) || !frame.isConnected || frame.__rikkaDisposed) return false;
+        try {
+            const w = frame.contentWindow;
+            if (w && (w.eventOn !== w.__rikkaEventApi?.eventOn || !w.__rikkaEventApi ||
+                w.TavernHelper?.eventOn !== w.__rikkaEventApi.eventOn)) {
+                pushRuntimeGlobals(w);
+            }
+            w?.__rikkaRestoreMvuAliases?.();
+        } catch (_e) { /* navigation may temporarily hide the window */ }
+        return true;
+    };
+    const tick = () => {
+        if (repair() && ++ticks < 25) timer = setTimeout(tick, 100);
+    };
+    const stop = () => {
+        clearTimeout(timer);
+        frame.removeEventListener('load', repair);
+        run?.controller.signal.removeEventListener('abort', stop);
+    };
+    frame.__rikkaStopProbe = () => clearTimeout(timer);
+    frame.__rikkaStopRepair = stop;
+    frame.addEventListener('load', repair);
+    run?.controller.signal.addEventListener('abort', stop, { once: true });
+    timer = setTimeout(tick, 100);
 }
 
 function mountScriptIframe(script) {
@@ -3494,9 +3542,7 @@ function mountScriptIframe(script) {
     // [v218.1]/[v221] 宿主侧兜底注入：**不依赖子窗口去读 window.parent**。
     // v221 真机根因：父窗口 TavernHelper 被 JSR 换成它那份（顶层无 eventOn）→
     // pushRuntimeGlobals 现在同时装顶层 key 与 _bind key，并用模块内建那份兜底。
-    iframe.addEventListener('load', () => {
-        if (iframe.isConnected) pushRuntimeGlobals(iframe.contentWindow);
-    });
+    guardChildGlobals(activeRun, iframe);
     iframe.__rikkaHostVerifyTimer = setTimeout(() => {
         try {
             // 已从 DOM 摘掉（重建 / 切会话）→ 这不是失败，别刷假告警。
@@ -3735,7 +3781,7 @@ window.__rikkaReloadThirdPartyExtensions = () => loadThirdPartyExtensions(true);
 //   **window.Mvu 永不发布** → 真机 30s 后 `MVU init timeout`（红字），卡内脚本同时报
 //   「未检测到MVU框架，核心引擎无法启动！」。
 // 修法：**每一个** #tavern_helper 容器里都要有我方脚本身份 div（不碰 JSR 容器的可见性/内容）。
-function ensureTavernHelperDom(scriptIds) {
+function ensureTavernHelperDom(scriptIds, onRepair) {
     let holders = Array.from(document.querySelectorAll('#tavern_helper'));
     if (holders.length === 0) {
         const created = document.createElement('div');
@@ -3750,6 +3796,7 @@ function ensureTavernHelperDom(scriptIds) {
                 const d = document.createElement('div');
                 d.setAttribute('data-script-id', sid);
                 holder.appendChild(d);
+                onRepair?.();
             }
         }
     }
@@ -3955,9 +4002,7 @@ function createMvuIframe() {
         console.log(`${LOG_PREFIX} MVU iframe loaded`);
     });
     // [v218] 同款宿主侧兜底注入：MVU bundle 顶层也裸调 eventOn(...)，不能只靠 iframe 内 self-copy。
-    iframe.addEventListener('load', () => {
-        if (iframe.isConnected) pushRuntimeGlobals(iframe.contentWindow);
-    });
+    guardChildGlobals(activeRun, iframe);
     mvuIframe = iframe;
     return iframe;
 }
@@ -3966,185 +4011,438 @@ function createMvuIframe() {
 // reloads of the same host binding. DOM readiness alone cannot start a run.
 let extensionsReady = false;
 let activeRun = null;
+let appReadyStarted;
 
 window.__rikkaInstallFrameApi = w => {
     const api = installPerIframeEventApi(w, () => shimEvent.createEventApi(true), window.TavernHelper);
     const frame = w.frameElement;
     const run = activeRun;
+    let released = false;
     w.addEventListener('pagehide', () => api?.dispose(), { once: true });
-    // The card and bundled documents can share a name across runs. Check
-    // the actual frame before allowing late writes through the Mvu proxy.
+    const publish = value => {
+        if (released || !frame || !run || !claimMvu(run, value, frame)) return;
+        frame.dispatchEvent(new Event('rikka-mvu-published'));
+        void api.eventEmit('global_Mvu_initialized');
+    };
     Object.defineProperty(w, 'Mvu', {
         configurable: true,
-        get: () => window.Mvu,
-        set(value) {
-            if (!frame?.isConnected || !run || !isCurrent(run)) return;
-            window.Mvu = value;
-            frame.dispatchEvent(new Event('rikka-mvu-published'));
+        get: () => {
+            if (!run) return window.Mvu;
+            return isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed ? run.mvu : undefined;
         },
+        set: publish,
     });
     // Do not use the parent shim's persistent global cache/waiters for Mvu.
     const wait = w.waitGlobalInitialized || shimUtil.waitGlobalInitialized;
     const init = w.initializeGlobal || shimUtil.initializeGlobal;
-    w.waitGlobalInitialized = w.TavernHelper.waitGlobalInitialized = name => {
+    const waiters = new Set();
+    const settle = value => {
+        for (const resolve of waiters) resolve(value);
+        waiters.clear();
+    };
+    if (run) run.mvuWaiters.add(settle);
+    const release = () => {
+        released = true;
+        run?.mvuWaiters.delete(settle);
+        settle(undefined);
+    };
+    w.__rikkaReleaseMvuWaiters = release;
+    w.addEventListener('pagehide', release, { once: true });
+    const waitForGlobal = name => {
         if (name !== 'Mvu') return wait(name);
-        if (window.Mvu) return Promise.resolve(window.Mvu);
-        return new Promise(resolve => api.eventOnce('global_Mvu_initialized', () => resolve(window.Mvu)));
+        if (released || !run || !isCurrent(run) || !frame?.isConnected || frame.__rikkaDisposed) return Promise.resolve(undefined);
+        if (run.mvu || run.mvuSettled) return Promise.resolve(run.mvu);
+        return new Promise(resolve => waiters.add(resolve));
     };
-    w.initializeGlobal = w.TavernHelper.initializeGlobal = (name, value) => {
+    const initGlobal = (name, value) => {
         if (name !== 'Mvu') return init(name, value);
-        if (!frame?.isConnected || !run || !isCurrent(run)) return;
-        w.Mvu = value;
-        api.eventEmit('global_Mvu_initialized');
+        publish(value);
     };
+    w.__rikkaRestoreMvuAliases = () => {
+        const th = w.TavernHelper;
+        if (!th) return;
+        w.waitGlobalInitialized = th.waitGlobalInitialized = waitForGlobal;
+        w.initializeGlobal = th.initializeGlobal = initGlobal;
+        if (th._bind?._waitGlobalInitialized === waitForGlobal) return;
+        th._bind = { ...th._bind, _waitGlobalInitialized: waitForGlobal, _initializeGlobal: initGlobal };
+    };
+    w.__rikkaRestoreMvuAliases();
 };
 
-function isCurrent(run) {
+function claimMvu(run, value, frame) {
+    if (!isCurrent(run) || run.mvuSettled || run.mvu || !value ||
+        (typeof value !== 'object' && typeof value !== 'function')) return false;
+    if (frame && (!frame.isConnected || frame.__rikkaDisposed || !run.publishers.has(frame))) return false;
+    if (window.Mvu && window.Mvu !== value) return false;
+    window.Mvu = value;
+    run.mvu = value;
+    run.mvuOwner = frame;
+    for (const settle of run.mvuWaiters) settle(value);
+    return true;
+}
+
+function hasCurrentBinding(run) {
     return run === activeRun && run.generation === callBridge('getRuntimeGeneration');
+}
+
+function isCurrent(run) {
+    return hasCurrentBinding(run) && !run.controller.signal.aborted;
 }
 
 function releaseChat() {
     if (!activeRun) return;
     const previous = activeRun;
     activeRun = null;
-    previous.controller.abort();
+    previous.status = 'cancelled';
+    disposeChatFrames(previous);
+}
+
+function disposeChatFrames(run) {
+    clearTimeout(run.retryTimer);
+    run.controller.abort();
     for (const frame of scriptIframes.values()) teardownScriptIframe(frame);
     scriptIframes.clear();
     teardownScriptIframe(mvuIframe);
     mvuIframe = null;
     mvuReady = false;
-    // Both the bundled module and external loaders can write directly to parent.Mvu.
-    if (!previous.existingMvu && window.Mvu && (!previous.ready || previous.mvu === window.Mvu)) {
+    // Clear only the instance claimed by this run. A pre-existing global and
+    // a later replacement may belong to an extension outside the card frames.
+    if (run.mvu && !run.existingMvu && window.Mvu === run.mvu) {
         if (!Reflect.deleteProperty(window, 'Mvu')) Reflect.set(window, 'Mvu', undefined);
     }
 }
 
-// Settle on actual publication/load, error or cancellation. Timeouts only
-// bound failed loads (including external loaders that need the bundled fallback).
-function waitForFrame(run, frame, mvu, timeout) {
+const persistedHostEvents = new Set([
+    'message_edited', 'message_deleted', 'message_updated', 'message_swiped', 'message_swipe_deleted',
+]);
+const hostEventLifetime = 30000;
+let pendingHostEvents = [];
+let pendingReload = null;
+
+function queueHostEvent(generation, name, payload) {
+    const now = Date.now();
+    pendingHostEvents = pendingHostEvents.filter(event =>
+        event.generation === generation && event.expires > now);
+    // Preserve mutation order. The existing host protocol has no event IDs
+    // and equal payloads can describe distinct edits to the same floor.
+    if (pendingHostEvents.length >= 64) pendingHostEvents.shift();
+    pendingHostEvents.push({ generation, name, payload, expires: now + hostEventLifetime });
+}
+
+function withDeadline(promise, ms, signal, label) {
+    return new Promise(resolve => {
+        if (signal?.aborted) { resolve(false); return; }
+        const finish = result => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', cancel);
+            resolve(result);
+        };
+        const cancel = () => finish(false);
+        const timer = setTimeout(() => {
+            if (label) safeWarn(label + ' timed out');
+            finish(false);
+        }, ms);
+        signal?.addEventListener('abort', cancel, { once: true });
+        Promise.resolve(promise).then(() => finish(true), error => {
+            if (!signal?.aborted) safeWarn(label, error);
+            finish(false);
+        });
+    });
+}
+
+async function announceExtensionReadiness(signal) {
+    // Dispatch APP_READY before chat notifications. Its callbacks can await
+    // the chat, so the boot path only waits for dispatch to begin.
+    await withDeadline(eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED),
+        5000, signal, 'extension settings listener');
+    if (!signal?.aborted) {
+        void eventSource.emit(event_types.APP_READY).catch(error => safeWarn('APP_READY listener failed', error));
+    }
+}
+
+function waitForCardFrame(run, frame) {
     return new Promise(resolve => {
         const signal = run.controller.signal;
-        const finish = ok => {
-            clearTimeout(deadline);
-            signal.removeEventListener('abort', fail);
+        const finish = status => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', cancel);
             frame.removeEventListener('load', loaded);
-            frame.removeEventListener('error', fail);
-            if (mvu) {
+            frame.removeEventListener('error', failed);
+            delete frame.__rikkaCancelLoad;
+            resolve(status);
+        };
+        const cancel = () => finish('cancelled');
+        const loaded = () => finish('loaded');
+        const failed = () => finish('error');
+        // A slow top-level dependency can keep load pending on a viable card.
+        const timer = setTimeout(() => finish('pending'), 30000);
+        frame.__rikkaCancelLoad = cancel;
+        signal.addEventListener('abort', cancel, { once: true });
+        frame.addEventListener('load', loaded, { once: true });
+        frame.addEventListener('error', failed, { once: true });
+    });
+}
+
+function waitForMvu(run, frames, timeout) {
+    return new Promise(resolve => {
+        const signal = run.controller.signal;
+        let probe;
+        let settled = false;
+        const finish = ok => {
+            settled = true;
+            clearTimeout(deadline);
+            clearTimeout(probe);
+            signal.removeEventListener('abort', fail);
+            window.removeEventListener('message', message);
+            eventSource.removeListener('global_Mvu_initialized', published);
+            for (const frame of frames) {
+                frame.removeEventListener('load', published);
                 frame.removeEventListener('rikka-mvu-published', published);
-                window.removeEventListener('message', message);
-                eventSource.removeListener('global_Mvu_initialized', published);
+                frame.removeEventListener('error', frameFailed);
             }
             resolve(ok);
+            return ok;
         };
         const fail = () => finish(false);
         const published = () => {
             if (!isCurrent(run)) return fail();
-            // Some card scripts define their own Mvu property instead of using the proxy.
-            if (!window.Mvu) {
-                for (const child of scriptIframes.values()) {
-                    if (!child.isConnected) continue;
-                    const candidate = child.contentWindow?.Mvu;
-                    if (candidate) { window.Mvu = candidate; break; }
+            if (!run.mvu) {
+                for (const frame of frames) {
+                    if (!frame.isConnected || frame.__rikkaDisposed) continue;
+                    try {
+                        if (claimMvu(run, frame.contentWindow?.Mvu, frame)) break;
+                    } catch (_e) { /* iframe navigation can temporarily hide its global */ }
                 }
+                // Direct parent writes provide no trustworthy writer identity.
+                if (!run.mvu) claimMvu(run, window.Mvu, null);
             }
-            if (window.Mvu) finish(true);
+            return run.mvu ? finish(true) : false;
         };
-        const loaded = () => mvu ? published() : finish(true);
+        const frameFailed = event => {
+            const frame = event.currentTarget;
+            if (!isCurrent(run)) { fail(); return; }
+            teardownScriptIframe(frame);
+            if (frames.every(candidate => candidate.__rikkaDisposed)) fail();
+        };
         const message = ev => {
-            if (ev.source !== frame.contentWindow || !isCurrent(run)) return;
+            if (!isCurrent(run)) return;
+            const frame = frames.find(candidate => !candidate.__rikkaDisposed && candidate.contentWindow === ev.source);
+            if (!frame) return;
             const d = ev.data;
-            if (d?.type === 'mvu-standalone-error') fail();
-            if (d?.type === 'mvu-standalone-loaded') published();
+            if (frame === mvuIframe && d?.type === 'mvu-standalone-error') {
+                frameFailed({ currentTarget: frame });
+            }
+            if (d?.type === 'mvu-standalone-loaded' && frame === mvuIframe && !published()) {
+                // The bundle can install its preference listener late (v206).
+                ensureTavernHelperDom(['mvu-standalone']);
+                announceBundlePreference();
+            }
             if (d?.type === 'mvu-iframe-log') callBridge('log', d.level, d.text);
         };
-        const deadline = setTimeout(fail, timeout);
+        const tick = () => {
+            if (!settled) published();
+            if (!settled && isCurrent(run)) probe = setTimeout(tick, 100);
+        };
+        const deadline = setTimeout(() => { if (!published()) fail(); }, timeout);
         signal.addEventListener('abort', fail, { once: true });
-        frame.addEventListener('error', fail, { once: true });
-        frame.addEventListener('load', loaded, { once: true });
-        if (mvu) {
+        window.addEventListener('message', message);
+        eventSource.on('global_Mvu_initialized', published);
+        for (const frame of frames) {
+            frame.addEventListener('load', published);
             frame.addEventListener('rikka-mvu-published', published);
-            window.addEventListener('message', message);
-            eventSource.on('global_Mvu_initialized', published);
-            published();
+            frame.addEventListener('error', frameFailed);
         }
+        // Limited to this attempt. Legacy external scripts and older bundle
+        // variants may assign the parent or replace a child property silently.
+        tick();
     });
+}
+
+function announceBundlePreference() {
+    void eventSource.emit('th_unique_check.MVU变量框架', 'mvu-standalone');
+}
+
+function keepBundleIdentity(run, frame) {
+    // JSR can replace the whole container after extension startup (v206).
+    if (typeof MutationObserver !== 'function') return () => {};
+    const repair = () => {
+        if (!isCurrent(run) || !frame.isConnected || frame.__rikkaDisposed) return;
+        let changed = false;
+        ensureTavernHelperDom(['mvu-standalone'], () => { changed = true; });
+        if (changed) announceBundlePreference();
+    };
+    const observer = new MutationObserver(repair);
+    observer.observe(document.body, { childList: true, subtree: true });
+    const stop = () => {
+        observer.disconnect();
+        clearTimeout(timer);
+        run.controller.signal.removeEventListener('abort', stop);
+    };
+    const timer = setTimeout(stop, 30000);
+    run.controller.signal.addEventListener('abort', stop, { once: true });
+    return stop;
 }
 
 async function loadBundle(run) {
     ensureTavernHelperDom(['mvu-standalone']);
-    const ok = await waitForFrame(run, createMvuIframe(), true, 30000);
-    if (!isCurrent(run)) return;
-    if (!ok) {
-        teardownScriptIframe(mvuIframe);
-        mvuIframe = null;
-        emitToHost('mvu_error', { error: 'MVU bundle failed to initialize', generation: run.generation });
-    }
+    const frame = createMvuIframe();
+    run.publishers.add(frame);
+    frame.__rikkaStopIdentityRepair = keepBundleIdentity(run, frame);
+    const ok = await waitForMvu(run, [frame], 30000);
+    if (!isCurrent(run) || ok) return;
+    teardownScriptIframe(frame);
+    mvuIframe = null;
+    emitToHost('mvu_error', { error: 'MVU bundle failed to initialize', generation: run.generation });
+}
+
+function delayCardMount(signal) {
+    return new Promise(resolve => {
+        const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            resolve();
+        };
+        const timer = setTimeout(finish, 80);
+        signal.addEventListener('abort', finish, { once: true });
+    });
+}
+
+function mountCard(run, script, publisher) {
+    const frame = mountScriptIframe(script);
+    if (publisher) run.publishers.add(frame);
+    return { frame, loaded: waitForCardFrame(run, frame).then(status => {
+        if (status === 'error' && isCurrent(run)) {
+            teardownScriptIframe(frame);
+            safeWarn('card script failed to load', frame.id);
+        }
+        return status;
+    }) };
 }
 
 async function initializeChat(run) {
     const scripts = readCardScripts();
     if (!isCurrent(run)) return;
-    const external = scripts.find(s => /mvu_bundle_full|MVU-offline|MagVarUpdate/i.test(String(s.content || '')));
-    if (!external && !window.Mvu) await loadBundle(run);
+    const external = scripts.filter(s => /mvu_bundle_full|MVU-offline|MagVarUpdate/i.test(String(s.content || '')));
+    // Start MVU discovery before waiting for consumers that may themselves
+    // await MVU during top-level module evaluation.
+    const loaders = external.map(script => mountCard(run, script, true));
+    if (!loaders.length && !run.mvu) await loadBundle(run);
     if (!isCurrent(run)) return;
+    const mvu = loaders.length && !run.mvu
+        ? waitForMvu(run, loaders.map(loader => loader.frame), 2500)
+        : Promise.resolve(!!run.mvu);
 
     const loads = [];
-    let loader;
-    for (const script of scripts) {
+    const ordinary = scripts.filter(script => !external.includes(script));
+    for (const [index, script] of ordinary.entries()) {
         if (!isCurrent(run)) return;
-        const frame = mountScriptIframe(script);
-        if (script === external) loader = frame;
-        loads.push(waitForFrame(run, frame, false, 30000).then(ok => {
-            if (!ok && isCurrent(run)) {
-                teardownScriptIframe(frame);
-                safeWarn('card script failed to load', frame.id);
-            }
-        }));
-        // Preserve staggered mounting for heavy cards. Only load events indicate readiness.
-        if (script !== scripts[scripts.length - 1]) await new Promise(resolve => setTimeout(resolve, 80));
+        loads.push(mountCard(run, script, false).loaded);
+        if (index + 1 < ordinary.length) {
+            await delayCardMount(run.controller.signal);
+        }
     }
-    await Promise.all(loads);
     if (!isCurrent(run)) return;
-    emitToHost('scripts_loaded', { count: scripts.length, mvu_from_scripts: !!external });
-    if (loader && (!loader.isConnected || !(await waitForFrame(run, loader, true, 2500)))) {
-        if (!isCurrent(run)) return;
-        teardownScriptIframe(loader);
-        if (!window.Mvu) await loadBundle(run);
+    emitToHost('scripts_loaded', { count: scripts.length, mvu_from_scripts: !!loaders.length });
+    const externalReady = await mvu;
+    if (!isCurrent(run)) return;
+    if (loaders.length) {
+        // First publication wins through the managed API. A direct parent write
+        // has unknown provenance, so keep the candidates if it is accepted.
+        for (const { frame } of loaders) {
+            if (!externalReady || (run.mvuOwner && run.mvuOwner !== frame)) teardownScriptIframe(frame);
+        }
+        if (!externalReady) await loadBundle(run);
     }
-    if (!isCurrent(run) || state.chatId !== run.id) return;
-    run.mvu = window.Mvu;
-    mvuReady = !!run.mvu;
-    if (mvuReady) emitToHost('mvu_ready', {
+    if (!isCurrent(run)) return;
+    run.mvuSettled = true;
+    for (const settle of run.mvuWaiters) settle(run.mvu);
+    if (run.mvu) emitToHost('mvu_ready', {
         source: mvuIframe ? 'bundle' : 'script',
-        version: String(window.Mvu.version || ''),
+        version: String(run.mvu.version || ''),
         generation: run.generation,
     });
+    await Promise.all([...loads, ...loaders.filter(({ frame }) => !frame.__rikkaDisposed).map(({ loaded }) => loaded)]);
+    if (!isCurrent(run) || state.chatId !== run.id) return;
+    for (const frame of scriptIframes.values()) frame.__rikkaStopProbe?.();
+    mvuIframe?.__rikkaStopProbe?.();
+    mvuReady = !!run.mvu;
+    if (appReadyStarted) await appReadyStarted;
+    if (!isCurrent(run)) return;
+    // Apply the latest persisted state before notifying subscribers that
+    // may have missed changes while the frame modules were loading.
+    refreshAll();
+    if (!isCurrent(run) || state.chatId !== run.id) return;
+    const signal = run.controller.signal;
+    await withDeadline(eventSource.emit('chat_changed', { chatId: run.id, messages: Array.isArray(state.chat) ? state.chat : [] }),
+        5000, signal, 'chat_changed listener');
+    if (!isCurrent(run)) return;
+    await withDeadline(eventSource.emit(event_types.CHAT_CHANGED, run.id), 5000, signal, 'chat_id_changed listener');
+    if (!isCurrent(run)) return;
+    await drainHostEvents(run);
+    if (!isCurrent(run)) return;
     run.ready = true;
-    // Ordinary cards still receive their chat even if the optional bundle failed.
-    eventSource.emit('chat_changed', { chatId: run.id, messages: Array.isArray(state.chat) ? state.chat : [] });
-    if (isCurrent(run)) eventSource.emit(event_types.CHAT_CHANGED, run.id);
+    run.status = run.mvu ? 'ready' : 'degraded';
 }
 
-function bindChat(reload = false) {
-    if (!extensionsReady) return;
+async function drainHostEvents(run) {
+    const end = Date.now() + 5000;
+    // Keep replay bounded even if a listener produces more mutations.
+    for (let remaining = 64; remaining > 0 && pendingHostEvents.length; remaining--) {
+        if (!isCurrent(run)) return;
+        const event = pendingHostEvents.shift();
+        if (event.generation !== run.generation || event.expires <= Date.now()) continue;
+        const budget = end - Date.now();
+        if (budget <= 0) break;
+        await withDeadline(deliverHostEvent(event.name, event.payload), budget,
+            run.controller.signal, event.name + ' listener');
+    }
+    if (isCurrent(run)) pendingHostEvents = pendingHostEvents.filter(event => event.generation !== run.generation);
+}
+
+function bindChat(reload = false, retry = false) {
     const generation = callBridge('getRuntimeGeneration');
-    if (!generation) return;
-    if (!reload && activeRun?.generation === generation) return activeRun.done;
+    if (!generation || !extensionsReady) return;
+    reload ||= pendingReload === generation;
+    pendingReload = null;
+    if (!reload && !retry && activeRun?.generation === generation && activeRun.status !== 'failed') return activeRun.done;
     releaseChat();
-    refreshAll();
+    pendingHostEvents = pendingHostEvents.filter(event => event.generation === generation);
+    try { refreshAll(); } catch (error) {
+        safeWarn('chat binding refresh failed', error);
+        return;
+    }
     if (!state.chatId || state.chatId !== callBridge('getActiveConversationId') ||
         generation !== callBridge('getRuntimeGeneration')) return;
-    const run = { generation, id: state.chatId, existingMvu: window.Mvu, controller: new AbortController() };
+    const run = {
+        generation, id: state.chatId, existingMvu: window.Mvu, mvu: window.Mvu, status: 'loading',
+        controller: new AbortController(), publishers: new Set(), mvuWaiters: new Set(),
+    };
     activeRun = run;
-    if (!reload) eventSource.emit('active_conversation_changed', { conversation_id: run.id });
+    if (!reload && !retry) void eventSource.emit('active_conversation_changed', { conversation_id: run.id });
+    // Invoke synchronously so iframe mounting starts on the first bind.
     run.done = initializeChat(run).catch(error => {
-        if (isCurrent(run)) safeWarn('chat initialization failed', error);
+        if (!isCurrent(run)) return;
+        run.status = 'failed';
+        run.ready = false;
+        disposeChatFrames(run);
+        for (const settle of run.mvuWaiters) settle(undefined);
+        emitToHost('mvu_error', { error: String(error), generation: run.generation });
+        safeWarn('chat initialization failed', error);
+    }).then(() => {
+        if (!hasCurrentBinding(run) || retry || !['degraded', 'failed'].includes(run.status)) return;
+        // Restore the historical single recovery attempt, scoped to this run.
+        run.retryTimer = setTimeout(() => {
+            if (hasCurrentBinding(run)) bindChat(false, true);
+        }, 4000);
     });
     return run.done;
 }
 
 window.__rikkaMvuReload = generation => {
-    if (generation === undefined || generation === callBridge('getRuntimeGeneration')) return bindChat(true);
+    const current = callBridge('getRuntimeGeneration');
+    if (!current || (generation !== undefined && generation !== current)) return;
+    if (!extensionsReady) { pendingReload = current; return; }
+    return bindChat(true);
 };
 window.__rikkaMvuStatus = () => ({ ready: mvuReady, hasIframe: !!mvuIframe, hasMvu: !!window.Mvu });
 
@@ -6552,19 +6850,12 @@ function installUniversalFloatingAndTtsBridge() {
     // 1) 先装载第三方扩展（ST-Prompt-Template / JS-Slash-Runner，本地实测 ~450ms），
     //    确保 window.TavernHelper（180 keys）完整就绪后再启动角色卡脚本 iframe，避免 JSR 覆盖 TavernHelper 与 6 个 iframe 并发争抢。
     const extT0 = Date.now();
-    try { await loadThirdPartyExtensions(false); } catch (_e) { /* noop */ }
+    const bootSignal = new AbortController();
+    window.addEventListener('pagehide', () => bootSignal.abort(), { once: true });
+    await withDeadline(loadThirdPartyExtensions(false), 30000, bootSignal.signal, 'extension startup');
+    if (bootSignal.signal.aborted) return;
     rebindHostTavernHelperShims();
-    try {
-        if (typeof $ === 'function') {
-            $(() => { rebindHostTavernHelperShims(); });
-        }
-        setTimeout(rebindHostTavernHelperShims, 80);
-        setTimeout(rebindHostTavernHelperShims, 350);
-        await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
-        await eventSource.emit(event_types.APP_READY);
-    } catch (_e) { /* noop */ }
-    console.log(`${LOG_PREFIX} third-party extension phase done in ${Date.now() - extT0}ms (window.Mvu=${!!window.Mvu})`);
-
+    appReadyStarted = announceExtensionReadiness(bootSignal.signal);
     // Cold boot and renderer recovery both read the latest binding here.
     extensionsReady = true;
     let bootRun;
@@ -6578,7 +6869,7 @@ function installUniversalFloatingAndTtsBridge() {
 })();
 
 // 页面卸载前冲刷变量
-window.addEventListener('pagehide', () => { extensionsReady = false; releaseChat(); try { flushAll(); } catch (_e) { /* noop */ } });
+window.addEventListener('pagehide', () => { extensionsReady = false; pendingHostEvents = []; pendingReload = null; releaseChat(); try { flushAll(); } catch (_e) { /* noop */ } });
 
 
 // JS SlashCommandParser 自定义命令回退执行桥（供宿主 StSlashExecutor 调用）

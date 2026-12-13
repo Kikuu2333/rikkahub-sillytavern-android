@@ -88,20 +88,31 @@ export function createEventApi(perIframe) {
         return listenerWrapperMap.get(listener);
     }
 
+    function removeRegistration(reg) {
+        const idx = allRegistrations.indexOf(reg);
+        if (idx < 0) return false;
+        allRegistrations.splice(idx, 1);
+        getEventSource().removeListener(reg.eventType, reg.wrapper);
+        const wrappers = listenerWrapperMap.get(reg.listener);
+        if (wrappers?.get(reg.eventType) === reg.wrapper) {
+            let previous;
+            for (let i = allRegistrations.length - 1; i >= 0; i--) {
+                const item = allRegistrations[i];
+                if (item.listener === reg.listener && item.eventType === reg.eventType) {
+                    previous = item;
+                    break;
+                }
+            }
+            if (previous) wrappers.set(reg.eventType, previous.wrapper);
+            else wrappers.delete(reg.eventType);
+        }
+        return true;
+    }
+
     function eventRemoveListener(eventType, listener) {
-        const es = getEventSource();
-        const wrapperMap = listenerWrapperMap.get(listener);
-        if (!wrapperMap) return;
-
-        const wrapper = wrapperMap.get(eventType);
-        if (!wrapper) return;
-
-        es.removeListener(eventType, wrapper);
-        wrapperMap.delete(eventType);
-
-        // 从全局追踪中移除
-        const idx = allRegistrations.findIndex(r => r.eventType === eventType && r.listener === listener);
-        if (idx >= 0) allRegistrations.splice(idx, 1);
+        const wrapper = listenerWrapperMap.get(listener)?.get(eventType);
+        const reg = allRegistrations.find(reg => reg.wrapper === wrapper);
+        if (reg) removeRegistration(reg);
     }
 
     function eventOn(eventType, listener) {
@@ -128,21 +139,15 @@ export function createEventApi(perIframe) {
         const es = getEventSource();
         const wrapper = ownedWrapper(eventType, listener);
 
-        if (getOrCreateWrapperMap(listener).has(eventType)) {
-            return { stop: () => eventRemoveListener(eventType, listener) };
-        }
         const onceWrapper = function (...args) {
-            eventRemoveListener(eventType, listener);
-            return wrapper.apply(this, args);
+            if (removeRegistration(reg)) return wrapper.apply(this, args);
         };
-
-        const wrapperMap = getOrCreateWrapperMap(listener);
-        wrapperMap.set(eventType, onceWrapper);
-        allRegistrations.push({ eventType, listener, wrapper: onceWrapper });
-
+        const reg = { eventType, listener, wrapper: onceWrapper };
+        getOrCreateWrapperMap(listener).set(eventType, onceWrapper);
+        allRegistrations.push(reg);
         es.on(eventType, onceWrapper);
 
-        return { stop: () => eventRemoveListener(eventType, listener) };
+        return { stop: () => removeRegistration(reg) };
     }
 
     async function eventEmit(eventType, ...data) {
@@ -190,46 +195,19 @@ export function createEventApi(perIframe) {
     }
 
     function eventClearEvent(eventType) {
-        const es = getEventSource();
-        const toRemove = allRegistrations.filter(r => r.eventType === eventType);
-        for (const reg of toRemove) {
-            es.removeListener(reg.eventType, reg.wrapper);
-            const wm = listenerWrapperMap.get(reg.listener);
-            if (wm) wm.delete(eventType);
-        }
-        // 从追踪中移除
-        for (let i = allRegistrations.length - 1; i >= 0; i--) {
-            if (allRegistrations[i].eventType === eventType) {
-                allRegistrations.splice(i, 1);
-            }
+        for (const reg of [...allRegistrations]) {
+            if (reg.eventType === eventType) removeRegistration(reg);
         }
     }
 
     function eventClearListener(listener) {
-        const es = getEventSource();
-        const wrapperMap = listenerWrapperMap.get(listener);
-        if (!wrapperMap) return;
-
-        for (const [eventType, wrapper] of wrapperMap) {
-            es.removeListener(eventType, wrapper);
-        }
-        wrapperMap.clear();
-
-        for (let i = allRegistrations.length - 1; i >= 0; i--) {
-            if (allRegistrations[i].listener === listener) {
-                allRegistrations.splice(i, 1);
-            }
+        for (const reg of [...allRegistrations]) {
+            if (reg.listener === listener) removeRegistration(reg);
         }
     }
 
     function eventClearAll() {
-        const es = getEventSource();
-        for (const reg of [...allRegistrations]) {
-            es.removeListener(reg.eventType, reg.wrapper);
-            const wm = listenerWrapperMap.get(reg.listener);
-            if (wm) wm.delete(reg.eventType);
-        }
-        allRegistrations.length = 0;
+        for (const reg of [...allRegistrations]) removeRegistration(reg);
     }
 
     const api = {

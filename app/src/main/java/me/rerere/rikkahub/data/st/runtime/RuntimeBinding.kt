@@ -12,6 +12,10 @@ internal class RuntimeBinding(
 
     fun matches(conversationId: String?): Boolean = conversationId == null || conversationId == chatId
 
-    fun accepts(current: RuntimeBinding, target: Any, currentView: Any?): Boolean =
-        this === current && target === currentView
+    fun accepts(
+        current: RuntimeBinding,
+        target: Any,
+        currentView: Any?,
+        conversationScoped: Boolean = true,
+    ): Boolean = target === currentView && (!conversationScoped || this === current)
 }

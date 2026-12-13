@@ -150,6 +150,12 @@ object TavernRuntimeManager {
     //   JSR event.d.ts:320 / src/swipe.ts:8 订阅实证）。
     const val EVENT_STREAM_TOKEN_RECEIVED = "stream_token_received"      // events.js:74
     const val EVENT_MESSAGE_SWIPE_DELETED = "message_swipe_deleted"     // events.js:16
+    private val globalEventNames = setOf(
+        EVENT_SETTINGS_UPDATED, EVENT_WORLDINFO_SETTINGS_UPDATED,
+        EVENT_OAI_PRESET_CHANGED_BEFORE, EVENT_OAI_PRESET_CHANGED_AFTER,
+        EVENT_PRESET_CHANGED, EVENT_PRESET_DELETED, EVENT_PRESET_RENAMED, EVENT_PRESET_RENAMED_BEFORE,
+        "third_party_extensions_changed",
+    )
     private const val MAX_LOGS = 400
     /** 持久化日志文件名（app 外部专属目录 /sdcard/Android/data/<pkg>/files/）。 */
     private const val LOG_FILE_NAME = "tavern-runtime.log"
@@ -2138,21 +2144,35 @@ object TavernRuntimeManager {
 
     /** Kotlin → JS 事件。 */
     fun fireEvent(name: String, payloadJson: String = "{}", onResult: ((String) -> Unit)? = null) {
-        postEvent(binding, name, payloadJson, onResult)
+        postEvent(binding, name, payloadJson, onResult, conversationScoped = name !in globalEventNames)
     }
 
-    private fun postEvent(snapshot: RuntimeBinding, name: String, payload: String, result: ((String) -> Unit)? = null) {
+    private fun postEvent(
+        snapshot: RuntimeBinding,
+        name: String,
+        payload: String,
+        result: ((String) -> Unit)? = null,
+        conversationScoped: Boolean = true,
+    ) {
         if (developerMode) appendLog("debug", "[event] $name $payload")
-        val script = "window.__rikkaEmit && window.__rikkaEmit(${JSONObject.quote(name)}, $payload, '${snapshot.generation}');"
-        postBound(snapshot, script, result)
+        val generation = if (conversationScoped) "'${snapshot.generation}'" else "null"
+        val script = "window.__rikkaEmit && window.__rikkaEmit(${JSONObject.quote(name)}, $payload, $generation);"
+        postBound(snapshot, script, result, conversationScoped)
     }
 
-    private fun postBound(snapshot: RuntimeBinding, script: String, result: ((String) -> Unit)? = null) {
+    private fun postBound(
+        snapshot: RuntimeBinding,
+        script: String,
+        result: ((String) -> Unit)? = null,
+        conversationScoped: Boolean = true,
+    ) {
         val target = webView ?: return
         mainHandler.post {
-            if (!snapshot.accepts(binding, target, webView)) return@post
+            if (!snapshot.accepts(binding, target, webView, conversationScoped)) return@post
             target.evaluateJavascript(script) { value ->
-                if (result != null && snapshot.accepts(binding, target, webView)) result(value ?: "null")
+                if (result != null && snapshot.accepts(binding, target, webView, conversationScoped)) {
+                    result(value ?: "null")
+                }
             }
         }
     }
@@ -2311,7 +2331,15 @@ object TavernRuntimeManager {
         }
     }
 
-    fun setActiveConversation(conversationId: String?, assistantId: String? = null) {
+    fun setActiveAssistantId(assistantId: String?) {
+        setActiveConversation(binding.chatId, assistantId?.takeIf { it.isNotBlank() })
+    }
+
+    fun setActiveConversation(conversationId: String?) {
+        setActiveConversation(conversationId, if (conversationId == null) null else binding.assistantId)
+    }
+
+    fun setActiveConversation(conversationId: String?, assistantId: String?) {
         val old = binding
         val next = old.bind(conversationId, assistantId)
         if (old === next) return
@@ -3429,6 +3457,7 @@ object TavernRuntimeManager {
         /** 面板事件转发到主运行时（避免 panel 独立 eventSource realm 丢失事件）。 */
         @JavascriptInterface
         fun emitHostEvent(name: String, payloadJson: String) {
+            if (host != null && host !== webView) return
             fireEvent(name, payloadJson)
         }
 

@@ -7,6 +7,16 @@ import org.junit.Test
 
 class RuntimeBindingTest {
     @Test
+    fun globalEventsSurviveBindingChangesOnlyOnTheSameRenderer() {
+        val a = RuntimeBinding().bind("A", "card")
+        val b = a.bind("B", "card")
+        val renderer = Any()
+        assertTrue(a.accepts(b, renderer, renderer, conversationScoped = false))
+        assertFalse(a.accepts(b, renderer, Any(), conversationScoped = false))
+        assertFalse(a.accepts(b, renderer, renderer))
+    }
+
+    @Test
     fun conversationEventsRequireAnActualMatchingBinding() {
         val empty = RuntimeBinding()
         assertFalse(empty.matches("A"))
