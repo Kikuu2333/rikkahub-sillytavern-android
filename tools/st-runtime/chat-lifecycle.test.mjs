@@ -46,7 +46,6 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
         querySelector(selector) { return this.children.find(node => selector.includes('"'+node.scriptId+'"')); },
         appendChild(node) { this.children.push(node); },
     });
-    let now = Date.now();
     const binding = { id: 'A', generation: '1', scripts: [] };
     const dependencies = {
         window, eventSource, event_types, shimEvent, shimUtil: {}, state, extT0: 0, LOG_PREFIX: '', CORE_BARE_GLOBALS: [],
@@ -69,7 +68,6 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
             observe() { observers.add(this); }
             disconnect() { observers.delete(this); }
         } : undefined,
-        Date: { now: () => now },
         loadThirdPartyExtensions: () => Promise.resolve(),
         rebindHostTavernHelperShims() {},
         callBridge: name => ({
@@ -77,7 +75,10 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
             getActiveConversationId: binding.id,
             getTavernScriptsJson: JSON.stringify({ tavern_helper: { scripts: binding.scripts } }),
         })[name],
-        refreshAll() { state.chatId = binding.id; state.chat = [{ mes: binding.id }]; },
+        refreshAll() {
+            state.chatId = binding.id;
+            state.chat = binding.messages?.map(mes => ({ mes })) ?? [{ mes: binding.id }];
+        },
         emitToHost(name, data) { reports.push([name, data]); },
         safeWarn(...args) { warnings.push(args.join(' ')); },
         pushRuntimeGlobals(w) {
@@ -115,14 +116,17 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
             if (ms === delay && timers.delete(fn)) fn();
         }
     };
+    const flushObservers = () => {
+        for (const observer of [...observers]) observer.callback();
+    };
     const replaceHolder = () => {
         const holder = makeHolder();
         holders.splice(0, holders.length, holder);
-        for (const observer of [...observers]) observer.callback();
+        flushObservers();
         return holder;
     };
     return { ...runtime, window, binding, frames, select, events, publish, state, reports, timers,
-        fireTimers, replaceHolder, observers, warnings, elapse(ms) { now += ms; } };
+        fireTimers, replaceHolder, flushObservers, observers, warnings };
 
 }
 
@@ -374,7 +378,7 @@ test('built-in iframe can publish a local Mvu before load', async t => {
     await ready;
 });
 
-test('durable host events wait for ordered chat notifications and global events pass through', async t => {
+test('chat notifications stay ordered, with immediate global and ready-only floor events', async t => {
     const h = host(t);
     const ready = h.boot();
     const seen = [];
@@ -390,7 +394,9 @@ test('durable host events wait for ordered chat notifications and global events 
     assert.deepEqual(seen, ['preset']);
     finishLocal();
     await ready;
-    assert.deepEqual(seen, ['preset', 'standard', 7]);
+    assert.deepEqual(seen, ['preset', 'standard']);
+    await h.window.__rikkaEmit('message_edited', { args: [8] }, '1');
+    assert.deepEqual(seen, ['preset', 'standard', 8]);
 });
 
 test('separate once registrations with the same callback both fire only once', async t => {
@@ -536,22 +542,21 @@ test('ordinary cards still pending at the load deadline remain mounted', async t
     assert.deepEqual(h.events.at(-1), ['chat_id_changed', 'A']);
 });
 
-test('bounded durable replay drops old generations and expired events and retains equal mutations', async t => {
+test('floor events during startup are not replayed and old generations are rejected after readiness', async t => {
     const h = host(t);
     const received = [];
     eventSource.on('message_updated', id => received.push(id));
     const a = h.boot();
     h.window.__rikkaEmit('message_updated', { args: ['A'] }, '1');
     const b = h.select('B', '2');
-    h.window.__rikkaEmit('message_updated', { args: ['expired'] }, '2');
-    h.elapse(30001);
-    for (let i = 0; i < 65; i++) h.window.__rikkaEmit('message_updated', { args: [i] }, '2');
-    h.window.__rikkaEmit('message_updated', { args: [64] }, '2');
+    h.window.__rikkaEmit('message_updated', { args: ['startup B'] }, '2');
     await h.publish();
     await Promise.all([a, b]);
-    assert.equal(received.length, 64);
-    assert.equal(received[0], 2);
-    assert.deepEqual(received.slice(-2), [64, 64]);
+    assert.deepEqual(received, []);
+    await h.window.__rikkaEmit('message_updated', { args: ['stale A'] }, '1');
+    await h.window.__rikkaEmit('message_updated', { args: ['ready B'] }, '2');
+    await h.window.__rikkaEmit('message_updated', { args: ['ready B'] }, '2');
+    assert.deepEqual(received, ['ready B', 'ready B']);
 });
 
 test('same binding retries an exceptional failure and automatic fallback recovery has a limit', async t => {
@@ -621,4 +626,116 @@ test('bundle module-load signal replays preference only while awaiting publicati
     await ready;
     deliver();
     assert.deepEqual(preferences, ['mvu-standalone']);
+});
+
+for (const [change, next] of [
+    ['deletion', ['edited', 'other']],
+    ['insertion', ['inserted', 'first', 'edited', 'other']],
+    ['truncation and reuse', ['first', 'replacement']],
+]) {
+    test(`early chat edit never targets a reused floor after ${change}`, async t => {
+        const h = host(t);
+        h.binding.messages = ['first', 'edited', 'other'];
+        const ready = h.boot();
+        const replayed = [];
+        eventSource.on('message_edited', index => replayed.push([index, h.state.chat[index]?.mes]));
+        h.window.__rikkaEmit('message_edited', { args: [1] }, '1');
+        h.binding.messages = next;
+        await h.publish();
+        await ready;
+        assert.deepEqual(h.events[0][1].messages.map(({ mes }) => mes), next);
+        assert.deepEqual(replayed, []);
+    });
+}
+
+test('an external publisher that fails before iframe load loses its claim', async t => {
+    const h = host(t, { allowWarnings: true });
+    h.binding.scripts = [{ type: 'script', id: 'loader', content: 'MVU-offline' }];
+    const ready = h.boot();
+    const owner = h.frames[0];
+    const w = Object.assign(owner.contentWindow, { frameElement: owner });
+    h.window.__rikkaInstallFrameApi(w);
+    const waiting = w.waitGlobalInitialized('Mvu');
+    const mv = { version: 'broken owner' };
+    w.Mvu = mv;
+    assert.equal(await waiting, mv);
+    owner.dispatchEvent(new Event('error'));
+    await new Promise(setImmediate);
+    assert.equal(owner.isConnected, false);
+    assert.equal(h.window.Mvu, undefined);
+    assert.equal(h.window.__rikkaMvuStatus().ready, false);
+    assert.equal(await w.waitGlobalInitialized('Mvu'), undefined);
+    await ready;
+    assert.equal(h.reports.filter(([name]) => name.startsWith('mvu_')).at(-1)[0], 'mvu_error');
+    const afterFailure = h.reports.length;
+    assert.equal([...h.timers.values()].filter(ms => ms === 4000).length, 1);
+    // Arbitrary code can write the old reference directly. A new task must
+    // reject that exact retired API even when the parent property is present.
+    h.window.Mvu = mv;
+    assert.equal(h.window.__rikkaMvuStatus().hasMvu, false);
+    h.fireTimers(4000);
+    assert.equal(h.frames.length, 2);
+    const recovering = h.select('A', '1');
+    h.fireTimers(2500);
+    await new Promise(setImmediate);
+    assert.equal(h.frames.length, 3);
+    await h.publish();
+    await recovering;
+    assert.equal(h.window.__rikkaMvuStatus().ready, true);
+    assert.notEqual(h.window.Mvu, mv);
+    assert.deepEqual(h.reports.slice(afterFailure).filter(([name]) => name === 'mvu_ready')
+        .map(([, report]) => report.version), ['test']);
+});
+
+test('losing an initialized owner keeps a different parent instance and schedules bounded recovery', async t => {
+    const h = host(t, { observe: true });
+    const ready = h.boot();
+    const owner = h.frames[0];
+    const old = { version: 'owner' };
+    Object.defineProperty(owner.contentWindow, 'Mvu', { value: old });
+    owner.dispatchEvent(new Event('load'));
+    await ready;
+    assert.deepEqual(h.window.__rikkaMvuStatus(), { ready: true, hasIframe: true, hasMvu: true });
+
+    const replacement = { version: 'other extension' };
+    h.window.Mvu = replacement;
+    owner.remove();
+    h.flushObservers();
+    assert.deepEqual(h.window.__rikkaMvuStatus(), { ready: false, hasIframe: false, hasMvu: true });
+    assert.equal(h.window.Mvu, replacement);
+    assert.deepEqual(h.reports.filter(([name]) => name.startsWith('mvu_')).map(([name]) => name), ['mvu_ready', 'mvu_error']);
+    assert.equal(h.observers.size, 0);
+    assert.equal([...h.timers.values()].filter(ms => ms === 4000).length, 1);
+
+    // Recovery retains the unrelated global and reassesses readiness.
+    h.fireTimers(4000);
+    await new Promise(setImmediate);
+    assert.equal(h.window.Mvu, replacement);
+    assert.equal(h.window.__rikkaMvuStatus().ready, true);
+    assert.equal(h.frames.length, 1);
+    assert.equal([...h.timers.values()].includes(4000), false);
+});
+
+test('bundle failure from the claimed iframe retires it after the publication wait', async t => {
+    const h = host(t);
+    const ready = h.boot();
+    const [owner] = h.frames;
+    const w = Object.assign(owner.contentWindow, { frameElement: owner });
+    h.window.__rikkaInstallFrameApi(w);
+    w.Mvu = { version: 'managed bundle' };
+    await ready;
+    function fail(source) {
+        h.window.dispatchEvent(Object.assign(new Event('message'), {
+            source, data: { type: 'mvu-standalone-error' },
+        }));
+    }
+    fail(new EventTarget());
+    assert.equal(h.window.__rikkaMvuStatus().ready, true);
+    fail(w);
+    assert.deepEqual(h.window.__rikkaMvuStatus(), { ready: false, hasIframe: false, hasMvu: false });
+    assert.equal(owner.isConnected, false);
+    assert.equal(h.window.Mvu, undefined);
+    // Retired iframe messages must not schedule another recovery.
+    fail(w);
+    assert.equal([...h.timers.values()].filter(ms => ms === 4000).length, 1);
 });
