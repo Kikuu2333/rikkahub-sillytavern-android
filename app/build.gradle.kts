@@ -2,6 +2,8 @@ import com.android.build.api.dsl.Packaging
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import java.io.FileInputStream
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.Properties
 
 // Firebase 遥测默认关闭（移植自 Rikkahub-Revised）：
@@ -262,6 +264,16 @@ android {
         }
     }
     signingConfigs {
+        create("mvuTest") {
+            storeFile = rootProject.file(
+                providers.environmentVariable("MVU_DEBUG_KEYSTORE")
+                    .filter { it.isNotBlank() }
+                    .getOrElse(".mvu-debug-keystore-required"),
+            )
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         create("release") {
             val localProperties = Properties()
             val localPropertiesFile = rootProject.file("local.properties")
@@ -305,6 +317,7 @@ android {
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
         }
         debug {
+            signingConfig = signingConfigs.getByName("mvuTest")
             applicationIdSuffix = ".debug"
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
@@ -348,6 +361,29 @@ android {
         compilerOptions.optIn.add("kotlin.time.ExperimentalTime")
         compilerOptions.optIn.add("kotlinx.coroutines.ExperimentalCoroutinesApi")
         compilerOptions.optIn.add("androidx.navigation3.runtime.ExperimentalNavigation3Api")
+    }
+}
+
+tasks.matching { it.name == "validateSigningDebug" }.configureEach {
+    val fingerprintFile = rootProject.file("gradle/mvu-debug-certificate.sha256")
+    inputs.file(fingerprintFile)
+    outputs.upToDateWhen { false }
+    doFirst {
+        val path = providers.environmentVariable("MVU_DEBUG_KEYSTORE").orNull
+        val keystore = path?.takeUnless { it.isBlank() }?.let { rootProject.file(it) }
+        check(keystore != null && keystore.isFile) {
+            "Set MVU_DEBUG_KEYSTORE to the existing HD-G1A project test keystore."
+        }
+        val store = KeyStore.getInstance(keystore, "android".toCharArray())
+        val certificate = store.getCertificate("androiddebugkey")
+        check(certificate != null && store.isKeyEntry("androiddebugkey")) {
+            "MVU_DEBUG_KEYSTORE must contain the androiddebugkey private-key entry."
+        }
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+            .joinToString("") { "%02x".format(it) }
+        check(fingerprint == fingerprintFile.readText().trim()) {
+            "MVU_DEBUG_KEYSTORE does not match the pinned HD-G1A test certificate."
+        }
     }
 }
 
