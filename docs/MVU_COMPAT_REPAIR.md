@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-截至 **2026-12-13 · HD-1A**，F01 已在 Fork 的 `fix/mvu-compat` 分支完成修复和 Node 回归，本地提交待人工审查。APK 构建和 Android 真机验收未执行。F02、F03 仍待修复，MVU 自动初始化及第 0 楼变量持久化仍待联合验收。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
+截至 **2026-12-13 · HD-1A**，F01 已在 Fork 的 `fix/mvu-compat` 分支完成修复、Node 回归和人工代码审查。APK 构建和 Android 真机验收未执行。F02、F03 仍待修复，MVU 自动初始化及第 0 楼变量持久化仍待联合验收。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
 
 ## 1. 背景、基线与范围
 
@@ -17,7 +17,7 @@
 
 | 编号 | 核查状态 | 关键依赖 |
 | --- | --- | --- |
-| F01 | 旧读取接口已补 `comment`，Node 回归通过 | 与 F02、F03 联合验收初始化 |
+| F01 | 旧读取接口已补 `comment`，Node 回归和人工代码审查通过 | 与 F02、F03 联合验收初始化 |
 | F02 | 事件参数已确认，再次掉监听待复现 | 为 F04 提供会话就绪约定 |
 | F03 | Swipe 读写缺口已确认，待修 | F04 自动更新依赖可靠写回 |
 | F04 | 普通生成未接离屏事件，待修 | F02、F03 |
@@ -151,6 +151,8 @@ HD-0 云端有 OpenJDK **运行时** 21.0.13、Node 24.22.3、npm 11.19.1、pnpm
 
 F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldInfo` 和 `RikkaBridge.getLorebookJson` 供数。Android 原生导入、扫描、过滤和注入、真实 WebView 桥、世界书写入与完整 MVU 初始化未纳入该回归。HD-1A 云环境缺少 `javac`、Android SDK、ADB、模拟器和 `/dev/kvm`，APK 构建、仪器测试和 Android 真机验收均未执行。
 
+**当前构建限制**　`app/build.gradle.kts` 在 Gradle 配置阶段检查 `local.properties` 中 `keyPassword`（缺省时取 `storePassword`）派生出的因子是否匹配 `HD_GUARD_EXPECTED_FACTOR`。该检查也适用于 `assembleDebug`。只读核对确认缺省值和现有工作流公开的 `android` 回退值均无法通过。AGP 默认 Debug 签名仍需满足这项独立校验。现有华灯构建工作流受上游仓库条件限制，无法在 Fork 的 `fix/mvu-compat` 直接产出 Debug APK。Android 编译和真机验收仍为 **未执行**。 [Gradle 配置](../app/build.gradle.kts#L204-L238) · [构建工作流](../.github/workflows/build.yml#L3-L20)
+
 最小复现卡是 #31 的 `HuaDeng-MVU-Lab.json`，卡内世界书的 `[initvar] 测试变量` 声明 `计数器: 0`、`好感度: 50`、`事件发生: false`，原卡没有备选开场白。以下均为 **计划，未执行**。 [最小角色卡][labCard] · [实验报告][labReport]
 
 1. 在 `COMPAT` 冷启导入卡，确认第 0 楼初始数据及 Schema，重开 App 后仍可读。另造多开场白夹具验证各 Swipe 独立持久化。
@@ -184,6 +186,7 @@ F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldIn
 | 2026-12-13 · HD-0.1 最终检查 | 核对 Fork 根目录、remote、分支、完整 HEAD 和原报告，按人工指定顺序更新阶段与续接说明。仅更新本文件。 | 未提交。基线、工作树和文档已核验。本次未执行业务测试。 | HD-1A 技术条件具备，等待人工确认。 |
 | 2026-12-13 · HD-0.1 Git 交接 | 人工验收通过。从 Fork 的 `huadeng` 创建 `fix/mvu-compat`，更新并独立提交本文件。 | 提交 SHA 以分支上的文档提交为准。本轮只核验文档与 Git 状态。 | 从开发分支续接 HD-1A。 |
 | 2026-12-13 · HD-1A | 从干净的 `fix/mvu-compat` 检出 `8831368bef2669757f9980f9a37542eeb9b95482` 续接，Fork 与上游 `huadeng` 均对应 HD-0 基线。在 `lorebook-shims.js` 恢复旧读接口的 `comment`，新增 `tools/st-runtime/lorebook-shims.test.mjs`。 | 修复与回归提交 `1836f7c474467b196a8e182e8aeac46dd4250c42`。旧缺陷已复现，修复后 5 项 Node 回归及 4 个文件的语法检查通过。开发记录单独提交。 | APK、仪器和真机测试未执行，F02、F03 及后续阶段仍待处理。本轮停在 HD-1A，等待人工审查。 |
+| 2026-12-13 · HD-1A 人工审查 | 人工代码审查通过，授权将 `1836f7c`、`f0ddd57` 和本次文档补记推送到 Fork 的 `fix/mvu-compat`。 | 本次仅补记审查结论和 `HD_GUARD_EXPECTED_FACTOR` 构建限制。 | Android 编译、仪器测试和真机验收未执行。交接点停在 HD-1A。 |
 
 ## 8. 维护与续接
 
@@ -191,9 +194,9 @@ F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldIn
 - 结论变化时保留理由、源码位置、提交 SHA 或实测记录。源链接指向具体提交，沿用原编号。
 - 新任务先读本文件、对应源码与仓库指南。若基线已变，核对上游是否已修及受影响范围，再继续获得授权的阶段。
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
-- 本轮 Fork 检出位于 `/workspace/huadeng-fork`。HD-1A 提交保存在这个工作区，等待人工审查和交接。HD-0 的原始报告及官方审查副本位于此前的工作区。
+- 本轮 Fork 检出位于 `/workspace/huadeng-fork`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1A，待人工审查。
+- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1A，人工代码审查已通过，Android 验收仍待执行。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
