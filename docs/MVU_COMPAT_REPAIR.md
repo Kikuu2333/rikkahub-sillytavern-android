@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-截至 **2026-12-13 · HD-1B.2**，F01 已通过人工代码审查。F02 的 HD-1B.1 经过第二次独立审查，本轮修复发现的 P01 楼层索引重放和 P02 MVU 所有者失效。代码与回归已在 Fork 的 `fix/mvu-compat` 本地提交，等待人工审查。完整 Android 工程编译、WebView 和真机验收未执行。F03 尚未开始。
+截至 **2026-12-13 · HD-1B.2 独立人工代码审查**，F01、F02 均已通过代码审查，F02 源码开发获准结束。F02 待 Android 联合验收，完整 Android 工程编译、WebView 和真机验收尚未执行。F03、F04 的稳定消息及 Swipe 身份、启动期间事件交付和持久化顺序仍待解决。
 
 ## 1. 背景、基线与范围
 
@@ -18,7 +18,7 @@
 | 编号 | 核查状态 | 关键依赖 |
 | --- | --- | --- |
 | F01 | 旧读取接口已补 `comment`，Node 回归和人工代码审查通过 | 与 F02、F03 联合验收初始化 |
-| F02 | 已修订 R01–R07、P01–P02，待人工审查与真机复核 | 为 F04 提供会话就绪约定 |
+| F02 | 代码审查通过，源码开发结束，待 Android 联合验收 | 为 F04 提供会话就绪约定 |
 | F03 | Swipe 读写缺口已确认，待修 | F04 自动更新依赖可靠写回 |
 | F04 | 普通生成未接离屏事件，待修 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
@@ -60,13 +60,23 @@
 | R06 | `bindChat` 区分加载中、成功、降级、失败与取消。失败清理当前资源，允许重新绑定，且每条自动恢复链最多重试一次。取消时清理加载等待、短窗探测和计时器。显式重载始终创建新任务，JS 入口已安装但扩展未就绪时按绑定保留一个重载请求。 | 同代次异常后恢复、降级后单次恢复、显式重载、换代取消测试通过。真实 Android 页面销毁和重建仍待验。 |
 | R07 | `event-shims.js` 取消 HD-1B 的 `eventOnce` 注册去重，各次注册的包装和停止句柄独立，实例释放和分发快照校验继续有效。旧华灯和 ST 总线均允许再次注册。固定 JSR 的公开声明规定一次触发和 `stop`，其内部包装缓存不作为华灯的重复注册契约。全仓核对 Kotlin 调用后恢复旧单参数 `setActiveConversation` 和 `setActiveAssistantId` 入口，双参数原子绑定及桥的无参辅助视图入口仍可用。 | 重复 once 与原有监听器归属用例通过。独立 Kotlin 核对了全局和会话投递守卫，Android 调用方编译待验。 [JSR 事件声明](https://github.com/N0VI028/JS-Slash-Runner/blob/49d19ce4d63118a8dc77de104063bc6ccd83ae05/@types/iframe/event.d.ts#L80) |
 
-现有风险不妨碍在第二次审查通过后独立设计 F03 的按会话、消息和 Swipe 定向持久化，但阻塞 F02/F03 联合真机验收。F04 的正常生成事件仍需在真实持久化边界接线并定义稳定身份。RikkaST 分支的复杂卡、悬浮窗和 MVUbeta 现象未作为华灯证据。
+HD-1B.1 经第二次独立代码审查，整体修订方向获认可，审查发现的 P01、P02 由 HD-1B.2 修复。F04 的正常生成事件仍需在真实持久化边界接线并定义稳定身份。RikkaST 分支的复杂卡、悬浮窗和 MVUbeta 现象未作为华灯证据。
 
 #### HD-1B.2 聚焦修订
 
 - **P01**　审查复现暂存的 `message_edited(1)` 在第 0 楼删除后被重放到另一条消息。删除 `queueHostEvent()`、`drainHostEvents()` 和对应队列。启动时仍从宿主刷新最新聊天快照，再依次发出 `chat_changed` 和 `chat_id_changed`。快照反映读取时的状态，其后在监听器等待期间发生的变化没有单独的通知交付保证。就绪前的会话事件不补发，全局事件即时投递、已就绪的当前会话事件仍即时投递、旧代次拒绝逻辑继续有效。
 - **P02**　审查复现已发布实例的 iframe 收到加载失败并被拆除后，任务及父窗口仍持有该实例。`claimMvu()` 认领可确认的 iframe 所有者时绑定失效观察。宿主拆除、所有者 iframe 错误或 `pagehide`、从宿主 DOM 摘除，以及来源匹配的内置 bundle 加载错误会撤销认领。仅当父窗口仍持有相同的失效对象时清理父属性，不覆盖另一合法实例。已失效对象即使被再次写入父窗口也不会重新认领。状态返回未就绪，并向当前宿主发送 `mvu_error`。根据失效时机继续既有回退或使用同绑定单次恢复。
 - **边界**　系统可以撤销宿主的认领和就绪状态，无法收回已经交给第三方等待者的对象引用。后续通过受管 API 读不到该失效实例。绕过宿主并直接写 `parent.Mvu` 的代码可能无从确定来源，也可能拦截或锁定属性，仍需 Android 集成验证。楼层删除、插入、截断复用及已发布所有者失效均已通过真实生产函数的模拟回归。
+
+#### 审查结论
+
+| 阶段 | 审查与修订结果 |
+| --- | --- |
+| HD-1B | 初步报告验收通过。独立人工代码审查认可总体设计方向，提出 R01–R07，暂缓推送。 |
+| HD-1B.1 | 修订 R01–R07。第二次独立代码审查认可整体修订方向，留下 P01 楼层索引重放和 P02 MVU 所有者失效两项缺陷。 |
+| HD-1B.2 | 撤除仅依赖楼层索引的延迟重放，修复已认领 MVU 所有者失效后的撤销与有限恢复。独立人工代码审查通过，批准结束 F02 源码开发并推送至 Fork。 |
+
+F02 仍待 Android 联合验收。F03 需按会话、稳定消息节点及 Swipe 身份提交或拒绝异步读写。F04 需在真实持久化边界确定事件产生与投递顺序，并明确启动期间的交付、换代取消和去重语义。
 
 ### F03 · 消息变量及 Swipe 读写
 
@@ -252,6 +262,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 2026-12-13 · HD-1B | 基线 `71b266d06b5a7e2632a32f71116c023af1d9050b`，工作树干净，Fork 和上游 huadeng 仍为 HD-0 基线。修改 runtime.js、event-shims.js、ChatPage.kt、ChatVM.kt、TavernRuntimeManager.kt，新增 RuntimeBinding.kt、RuntimeBindingTest.kt 和 chat-lifecycle.test.mjs。 | 业务及回归 `7ec48a3603d55a200cfbd04b0b250194ac95d597`，开发记录单独提交。Node 15 项、独立 JVM 2 项通过，详见第 5 节。 | 待人工代码审查。Android 编译、仪器及真机验收未完成。未推送、未提 PR，未进入 HD-2A。 |
 | 2026-12-13 · HD-1B.1 | 按独立审查 R01–R07 修订 F02，保留 HD-1B 历史。修改 runtime.js、event-shims.js、RuntimeBinding.kt、TavernRuntimeManager.kt 及两套回归测试。 | 业务及测试 `e21df4b7faa46f9230a4cd2db7a44e9900ed51e7`，开发记录独立提交。Node 31 项和独立 Kotlin 3 项通过。 | 待第二次独立审查。Android 相关验证未执行，未推送、未创建 PR，未进入 HD-2A。 |
 | 2026-12-13 · HD-1B.2 | 仅修订 P01、P02，涉及 runtime.js、chat-lifecycle.test.mjs 及本记录。 | 业务及测试 `e061b6bb02daaa16659b1f1b395a768c885c4a41`。Node 37 项及独立 Kotlin 3 项通过。 | 等待人工审查，Android 验收待执行。未推送，未进入 HD-2A。 |
+| 2026-12-13 · HD-1B.2 独立人工代码审查 | F02 代码审查通过，获准结束源码开发并将当前开发分支推送至 Fork。保留 F03、F04 的待解决事项。 | 本次仅更新开发记录并单独提交，沿用 HD-1B.2 的回归结果。 | 待 Android 联合验收，HD-2A 尚未开始。 |
 
 ## 8. 维护与续接
 
@@ -261,7 +272,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1B.2，等待人工审查，Android 验收仍待执行。
+- 上游 PR 前由人工决定本记录的处理方式。当前交接点为 F02 代码审查通过，待 Android 联合验收。HD-2A 尚未开始。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
