@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-截至 **2026-12-13 · HD-1A**，F01 已在 Fork 的 `fix/mvu-compat` 分支完成修复、Node 回归和人工代码审查。APK 构建和 Android 真机验收未执行。F02、F03 仍待修复，MVU 自动初始化及第 0 楼变量持久化仍待联合验收。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
+截至 **2026-12-13 · HD-1B**，F01 已通过人工代码审查。F02 修复和测试已在 Fork 的 `fix/mvu-compat` 本地提交，待人工审查，尚未推送。Node 与独立 Kotlin 回归通过。Android 工程编译、WebView 和真机验收未完成。F03 尚未开始，MVU 自动初始化及第 0 楼变量持久化仍待联合验收。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
 
 ## 1. 背景、基线与范围
 
@@ -13,12 +13,12 @@
 
 ## 2. 问题追踪
 
-**证据口径**　「历史」指 3.3.1 真机观察，包括临时诊断。「源码」指对固定 3.3.2 基线的静态核查。「Node」指使用真实 ESM 和模拟桥的隔离探针或回归。历史症状的完整归因、尚未实测的推断及修复后的验收各自记录。HD-1A 已执行 F01 的 Node 回归，F02–F10 的项目修复后验收仍未执行。原审查源码链接固定于该次基线，供后续任务复核。
+**证据口径**　「历史」指 3.3.1 真机观察，包括临时诊断。「源码」指对固定 3.3.2 基线的静态核查。「Node」指使用真实 ESM 和模拟桥的隔离探针或回归。历史症状的完整归因、尚未实测的推断及修复后的验收各自记录。HD-1A 已执行 F01 的 Node 回归，HD-1B 已执行 F02 的 Node 和独立 Kotlin 回归，F02 Android 验收及 F03–F10 修复后验收仍未执行。原审查源码链接固定于该次基线，供后续任务复核。
 
 | 编号 | 核查状态 | 关键依赖 |
 | --- | --- | --- |
 | F01 | 旧读取接口已补 `comment`，Node 回归和人工代码审查通过 | 与 F02、F03 联合验收初始化 |
-| F02 | 事件参数已确认，再次掉监听待复现 | 为 F04 提供会话就绪约定 |
+| F02 | 已修复载荷和生命周期，待人工审查与真机复核 | 为 F04 提供会话就绪约定 |
 | F03 | Swipe 读写缺口已确认，待修 | F04 自动更新依赖可靠写回 |
 | F04 | 普通生成未接离屏事件，待修 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
@@ -38,9 +38,12 @@
 ### F02 · 会话事件参数及生命周期
 
 - **历史**　补发字符串 ID 后监听数由 `[0,1,0]` 恢复到 `[2,3,1]`，正常游玩中后来再次失效。
-- **源码及状态**　**参数已确认，待修。** `ChatPage` 绑定 supplier，`setActiveConversation` 发切换事件，`__rikkaEmit` 刷新后强制重装脚本，MVU 还有冷启动、重载及 WebView 恢复入口。`runtime.js::notifyChatReady` 给两个事件均传对象，Node 已验证。官方 `chat_id_changed` 传会话 ID，bundle 严格比较 ID 以保留或清理订阅。DOM 消费者可回读聊天，现有定时通知和投递时的会话变化仍可能影响订阅。再次掉监听的完整原因待真机验证。 [会话绑定][pageBind] · [切换][runtimeActive] · [宿主恢复][runtimeRestart] · [JS 切换][jsEmit] · [事件 L4110][chatReady] · [ST 契约][stChat] · [iframe 清理][scriptTeardown] · [bundle][bundle]
-- **依赖与拟修**　F04 复用会话绑定与就绪机制。令标准事件携带字符串 ID，保留本地 `chat_changed` 对象。由实际就绪触发，并使过期通知、卸载回调及重载与目标会话绑定。
-- **验收**　冷启、A→B→A、同卡双会话、显式重载和渲染器恢复后，每个活跃订阅只有一份，旧会话监听已清理。核对本地消费者和第三方扩展对载荷的要求。
+- **HD-0 源码证据**　 `ChatPage` 绑定 supplier，`setActiveConversation` 发切换事件，`__rikkaEmit` 刷新后强制重装脚本，MVU 还有冷启动、重载及 WebView 恢复入口。`runtime.js::notifyChatReady` 给两个事件均传对象，Node 已验证。官方 `chat_id_changed` 传会话 ID，bundle 严格比较 ID 以保留或清理订阅。DOM 消费者可回读聊天，现有定时通知和投递时的会话变化仍可能影响订阅。再次掉监听的完整原因待真机验证。 [会话绑定][pageBind] · [切换][runtimeActive] · [宿主恢复][runtimeRestart] · [JS 切换][jsEmit] · [事件 L4110][chatReady] · [ST 契约][stChat] · [iframe 清理][scriptTeardown] · [bundle][bundle]
+- **HD-1B 根因**　bundle 的 `CHAT_CHANGED` 处理器收到与当前 ID 不同的对象时，会进入重初始化、清理旧订阅，再因 `getCurrentChatId() !== 参数` 退出。另有几条独立竞争路径。DOM 完成与 ESM 冷启分别发就绪，多个定时通知读取执行时的全局状态，宿主排队后才查 WebView，卡脚本自己的代次无法覆盖 MVU 等待与恢复。iframe 内联引导曾在父窗口补注前暴露共享事件 API，同名窗口卸载也可能清掉其他实例的 Mvu。上述机制能解释风险，历史真机后续失效的完整触发顺序仍未证实。
+- **契约和消费者**　主运行时每次有效初始化只向 `chat_changed` 发送一次 `{chatId, messages}`，向 `event_types.CHAT_CHANGED`（`chat_id_changed`）发送一次字符串 ID。`chat-dom.js` 可用对象消息或回读聊天，状态宏只订阅变化。扩展设置独立页面原本就发送字符串，整页 webui 使用自己的总线。未修改 bundle。
+- **绑定与恢复**　ChatVM 在 `initializeConversation` 返回后标记就绪。ChatPage 等前台页面恢复、设置和会话加载完成、助手一致后绑定 COMPAT supplier，其他模式解除离屏绑定。宿主按会话和助手变更产生不可变快照，主线程投递、结果回调检查快照及 WebView 身份，JS 再核对桥代次。冷启和重建均由扩展就绪后读取最新绑定，DOM 完成不再补发。无会话时不生成默认 ID。未就绪的会话切换由启动读取最新值合并，普通会话事件不缓存回放。
+- **去重和清理**　同一绑定复用挂载任务。真实切换和显式重载重建卡与内置 MVU iframe，取消旧等待，按实例检查回调和消息来源。内联引导在模块执行前安装私有事件 API，卸载时只释放该实例，已被事件总线复制的回调及旧 API 后续注册也受保护。使用脚本 load、MVU 发布信号及外部卡自有属性决定就绪。保留重卡分帧挂载间隔，超时只处理失败与外部回退，取消轮询认领、定时偏好广播和延迟聊天通知。
+- **待验收**　核对冷启、同卡双会话、不同角色、快速往返、显式重载、渲染器恢复及非 MVU 卡。观察订阅行为和归属，不以历史数量作固定断言。尤其检查重建成本、外部加载器超时、第三方直接操作父窗口或绕过 shim 的监听器，以及已开始执行的第三方异步任务。F04 仍待单独接线。
 
 ### F03 · 消息变量及 Swipe 读写
 
@@ -130,8 +133,8 @@
 
 | 执行层 | 已有记录 | 后续执行 |
 | --- | --- | --- |
-| 隔离 Node | **HD-0 已执行。** 5 个 Runtime/shim 文件通过 `node --check`，探针确认 F01、F02、F03 及 F06 的相关行为。**HD-1A 已执行。** F01 的 5 个 ESM 回归用例通过。 | 后续改动补充相应契约回归，包括事件注销、过期回调、Swipe 写回与注入载荷。 |
-| JVM | **未执行。** 可沿用 `MacroEngineTest`、`MacroVarSlashOpsTest`、`CardMvuPerFloorTest`、`RegexDisplayLayerTest`、`RegexStreamingTailTest` 和 `PromptInjectionTransformerTest`。 | 先运行受影响用例，再执行全量 JVM 单测与相关迁移校验。 |
+| 隔离 Node | **HD-0 已执行。** 5 个 Runtime/shim 文件通过 `node --check`，探针确认 F01、F02、F03 及 F06 的相关行为。**HD-1A 已执行。** F01 的 5 个 ESM 回归用例通过。**HD-1B 已执行。** F02 10 项与 F01 5 项合跑通过。 | 后续改动补充相应契约回归，包括事件注销、过期回调、Swipe 写回与注入载荷。 |
+| JVM | **HD-1B 独立运行 RuntimeBindingTest 两项通过。** Gradle 工程测试未执行到用例。 可沿用 `MacroEngineTest`、`MacroVarSlashOpsTest`、`CardMvuPerFloorTest`、`RegexDisplayLayerTest`、`RegexStreamingTailTest` 和 `PromptInjectionTransformerTest`。 | 先运行受影响用例，再执行全量 JVM 单测与相关迁移校验。 |
 | 构建与 Android 仪器测试 | **未执行。** HD-0 的 wrapper 工具探测在下载步骤失败，未编译 APK。 | 先构建 Debug APK，再用 Android WebView 验证生命周期、会话隔离及进程重启。确定性 OpenAI 兼容测试 Provider 捕获最终请求，不依赖模型自行复述校验码。 |
 | Android 15 真机 | **历史 3.3.1 已有实验。3.3.2 与修复后验收均未执行。** | 记录 APK 提交、版本号、模式、系统及 Android System WebView 版本，再按各问题验收条件逐项记录。 |
 
@@ -151,6 +154,23 @@ HD-0 云端有 OpenJDK **运行时** 21.0.13、Node 24.22.3、npm 11.19.1、pnpm
 
 F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldInfo` 和 `RikkaBridge.getLorebookJson` 供数。Android 原生导入、扫描、过滤和注入、真实 WebView 桥、世界书写入与完整 MVU 初始化未纳入该回归。HD-1A 云环境缺少 `javac`、Android SDK、ADB、模拟器和 `/dev/kvm`，APK 构建、仪器测试和 Android 真机验收均未执行。
 
+### HD-1B 验证记录
+
+- Node 24.22.3。修复前用 `node --input-type=module` 从基线 `runtime.js` 截取真实 `notifyChatReady`，设 `state.chatId = 'A'`，连续调用两次。两个事件均收到两次对象，标准参数与 ID 严格比较为 false。
+- `node --test --test-isolation=none tools/st-runtime/lorebook-shims.test.mjs` 基线 5/5。`node --test --test-isolation=none tools/st-runtime/chat-lifecycle.test.mjs` 首轮 6/6。合跑时曾发现测试清理删除 F01 的模拟 window，改为恢复原状态后执行 `node --test --test-isolation=none tools/st-runtime/*.test.mjs` 最终 15/15。对 `app/src/main/assets/st-runtime/runtime.js`、同目录 `shims/event-shims.js` 和 `tools/st-runtime/chat-lifecycle.test.mjs` 分别执行 `node --check` 均通过。
+- 测试提取真实运行时函数、启动片段和两种生成的 iframe 引导脚本，使用真实 ST 事件总线和事件 shim。桥、DOM、时间和发布信号受控。覆盖双契约、未就绪、重复通知、切换与迟到投递、同名重载、卸载隔离、外部认领与回退、失败和模拟恢复。未执行完整 bundle、真实第三方卡、Compose 导航或 WebView 渲染进程。
+- `GRADLE_USER_HOME=/tmp/hd1b-gradle ./gradlew :app:testDebugUnitTest --tests '*RuntimeBindingTest' --offline` 未执行到测试。Wrapper 下载先后遭沙箱拒绝和连接拒绝。按仓库镜像下载 Gradle 9.6.0 并比对官网 SHA-256 后，沙箱内文件锁服务无法获得通配 IP，放行重试在 `build-logic/build.gradle.kts:1` 因离线缺少 Kotlin DSL 插件 6.6.4 停止。环境无 javac、Android SDK 和 ADB，未编译 App、未运行仪器与真机测试。
+- 独立验证使用上述 Gradle 的 Kotlin 2.3.21 编译器（项目声明 2.4.21）、JUnit 4.13.2 和 Hamcrest 1.3，仅编译纯 Kotlin 快照与测试，2/2 通过。以下临时目录和依赖均在仓库外。
+
+```sh
+D=/tmp/hd1b-gradle
+L=$D/gradle-9.6.0/lib
+P=me/rerere/rikkahub/data/st/runtime
+java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath "$L/kotlin-stdlib-2.3.21.jar:$D/junit-4.13.2.jar" -d "$D/classes" app/src/main/java/$P/RuntimeBinding.kt app/src/test/java/$P/RuntimeBindingTest.kt && java -cp "$D/classes:$D/*:$L/kotlin-stdlib-2.3.21.jar" org.junit.runner.JUnitCore me.rerere.rikkahub.data.st.runtime.RuntimeBindingTest
+```
+
+- `git diff --cached --check` 通过。对基线与工作区 `app/src/main/assets/st-runtime/mvu/bundle.js` 执行 `sha256sum` 均为 `14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3`。
+
 **当前构建限制**　`app/build.gradle.kts` 在 Gradle 配置阶段检查 `local.properties` 中 `keyPassword`（缺省时取 `storePassword`）派生出的因子是否匹配 `HD_GUARD_EXPECTED_FACTOR`。该检查也适用于 `assembleDebug`。只读核对确认缺省值和现有工作流公开的 `android` 回退值均无法通过。AGP 默认 Debug 签名仍需满足这项独立校验。现有华灯构建工作流受上游仓库条件限制，无法在 Fork 的 `fix/mvu-compat` 直接产出 Debug APK。Android 编译和真机验收仍为 **未执行**。 [Gradle 配置](../app/build.gradle.kts#L204-L238) · [构建工作流](../.github/workflows/build.yml#L3-L20)
 
 最小复现卡是 #31 的 `HuaDeng-MVU-Lab.json`，卡内世界书的 `[initvar] 测试变量` 声明 `计数器: 0`、`好感度: 50`、`事件发生: false`，原卡没有备选开场白。以下均为 **计划，未执行**。 [最小角色卡][labCard] · [实验报告][labReport]
@@ -169,7 +189,7 @@ F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldIn
 | 议题 | 状态与选择 | 理由及替代方案 |
 | --- | --- | --- |
 | 兼容边界 | 用户已明确，优先在宿主适配，保留 bundle | 修改 bundle 或常态化补发事件会增加上游审查和卡片兼容成本。保留在历史诊断中。 |
-| 事件来源与载荷 | 待确认，建议从实际保存/生成边界产生事件，保留本地对象事件并使用标准字符串 ID | 仅观察 UI 重组或流式文本无法可靠表达并发、取消、终态与跨会话身份。 |
+| 事件来源与载荷 | HD-1B 已按要求保留本地对象事件并使用标准字符串 ID。保存和生成边界待 F04 确认 | 仅观察 UI 重组或流式文本无法可靠表达并发、取消、终态与跨会话身份。 |
 | Swipe 写回 | 待确认，建议按会话和稳定身份更新目标分支，兼容既有数组 | 全量替换易覆盖其他分支。消息与独立会话变量保留现有作用域。 |
 | 同作用域变量 | 待确认，建议用现有存储适配及兼容迁移 | 直接合并所有作用域会使同名变量冲突，且可能改变已保存数据的含义。 |
 | 生成 Hook 与注入 | 待确认，建议分别在扫描前和请求发送前接线 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
@@ -187,6 +207,7 @@ F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldIn
 | 2026-12-13 · HD-0.1 Git 交接 | 人工验收通过。从 Fork 的 `huadeng` 创建 `fix/mvu-compat`，更新并独立提交本文件。 | 提交 SHA 以分支上的文档提交为准。本轮只核验文档与 Git 状态。 | 从开发分支续接 HD-1A。 |
 | 2026-12-13 · HD-1A | 从干净的 `fix/mvu-compat` 检出 `8831368bef2669757f9980f9a37542eeb9b95482` 续接，Fork 与上游 `huadeng` 均对应 HD-0 基线。在 `lorebook-shims.js` 恢复旧读接口的 `comment`，新增 `tools/st-runtime/lorebook-shims.test.mjs`。 | 修复与回归提交 `1836f7c474467b196a8e182e8aeac46dd4250c42`。旧缺陷已复现，修复后 5 项 Node 回归及 4 个文件的语法检查通过。开发记录单独提交。 | APK、仪器和真机测试未执行，F02、F03 及后续阶段仍待处理。本轮停在 HD-1A，等待人工审查。 |
 | 2026-12-13 · HD-1A 人工审查 | 人工代码审查通过，授权将 `1836f7c`、`f0ddd57` 和本次文档补记推送到 Fork 的 `fix/mvu-compat`。 | 本次仅补记审查结论和 `HD_GUARD_EXPECTED_FACTOR` 构建限制。 | Android 编译、仪器测试和真机验收未执行。交接点停在 HD-1A。 |
+| 2026-12-13 · HD-1B | 基线 `71b266d06b5a7e2632a32f71116c023af1d9050b`，工作树干净，Fork 和上游 huadeng 仍为 HD-0 基线。修改 runtime.js、event-shims.js、ChatPage.kt、ChatVM.kt、TavernRuntimeManager.kt，新增 RuntimeBinding.kt、RuntimeBindingTest.kt 和 chat-lifecycle.test.mjs。 | 业务及回归 `7ec48a3603d55a200cfbd04b0b250194ac95d597`，开发记录单独提交。Node 15 项、独立 JVM 2 项通过，详见第 5 节。 | 待人工代码审查。Android 编译、仪器及真机验收未完成。未推送、未提 PR，未进入 HD-2A。 |
 
 ## 8. 维护与续接
 
@@ -194,9 +215,9 @@ F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldIn
 - 结论变化时保留理由、源码位置、提交 SHA 或实测记录。源链接指向具体提交，沿用原编号。
 - 新任务先读本文件、对应源码与仓库指南。若基线已变，核对上游是否已修及受影响范围，再继续获得授权的阶段。
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
-- 本轮 Fork 检出位于 `/workspace/huadeng-fork`。HD-0 的原始报告及官方审查副本位于此前的工作区。
+- HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1A，人工代码审查已通过，Android 验收仍待执行。
+- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1B，等待人工代码审查，Android 验收仍待执行。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
