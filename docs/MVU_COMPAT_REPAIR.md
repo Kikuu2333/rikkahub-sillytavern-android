@@ -2,7 +2,7 @@
 
 ## 交接摘要
 
-截至 **2026-12-13 · HD-0.1 Git 交接**，源码审查和开发记录已通过人工验收。开发分支为 Fork 的 `fix/mvu-compat`。**下一个任务为 HD-1A（F01）。** 项目修复和修复后测试均未执行。APK 编译和 Android 真机验收的前置条件见第 5 节。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
+截至 **2026-12-13 · HD-1A**，F01 已在 Fork 的 `fix/mvu-compat` 分支完成修复和 Node 回归，本地提交待人工审查。APK 构建和 Android 真机验收未执行。F02、F03 仍待修复，MVU 自动初始化及第 0 楼变量持久化仍待联合验收。开展新任务前先核对 Fork 和上游的当前 HEAD，基线变化时复核受影响的结论。
 
 ## 1. 背景、基线与范围
 
@@ -13,11 +13,11 @@
 
 ## 2. 问题追踪
 
-**证据口径**　「历史」指 3.3.1 真机观察，包括临时诊断；「源码」指对固定 3.3.2 基线的静态核查；「Node」指使用基线 ESM 和模拟桥的隔离探针。源码确认只覆盖能定位的行为。历史症状的完整归因、尚未实测的推断及修复后的验收各自记录。截至 HD-0.1，F01–F10 的项目修复后验收统一为 **未执行**。源码链接固定于该次审查基线，供后续任务复核。
+**证据口径**　「历史」指 3.3.1 真机观察，包括临时诊断。「源码」指对固定 3.3.2 基线的静态核查。「Node」指使用真实 ESM 和模拟桥的隔离探针或回归。历史症状的完整归因、尚未实测的推断及修复后的验收各自记录。HD-1A 已执行 F01 的 Node 回归，F02–F10 的项目修复后验收仍未执行。原审查源码链接固定于该次基线，供后续任务复核。
 
 | 编号 | 核查状态 | 关键依赖 |
 | --- | --- | --- |
-| F01 | 缺 `comment` 已确认，待修 | 与 F02、F03 联合验收初始化 |
+| F01 | 旧读取接口已补 `comment`，Node 回归通过 | 与 F02、F03 联合验收初始化 |
 | F02 | 事件参数已确认，再次掉监听待复现 | 为 F04 提供会话就绪约定 |
 | F03 | Swipe 读写缺口已确认，待修 | F04 自动更新依赖可靠写回 |
 | F04 | 普通生成未接离屏事件，待修 | F02、F03 |
@@ -31,9 +31,9 @@
 ### F01 · 世界书 comment 字段兼容
 
 - **历史**　旧世界书条目仅有 `name` 时 MVU 跳过 `[initvar]`。临时补充 `comment` 后解析成功。
-- **源码及状态**　**已确认，待修。** `TavernScripts.kt::entryToStJson` 输出 `comment`，`lorebook-shims.js::toLorebookEntry/getLorebookEntries` 将它投影成 `name`。bundle 通过 `comment` 找 `[initvar]`，JSR 旧接口也声明该字段。Node 确认输出缺字段。 [Kotlin 导出][loreKotlin] · [shim L75][loreShim] · [JSR 契约][jsrLore] · [bundle L2][bundle]
-- **依赖与拟修**　独立于 F02、F03 实现，可优先提交。将兼容字段补在旧 API 边界，保留现有 `name` 消费者与结构化世界书行为。F01–F03 联合负责完整初始化。
-- **验收**　内嵌/外置世界书、普通和空注释、过滤/禁用与既有 `name` 读取均符合约定。使用 F02、F03 的修复后，再验证第 0 楼初始化值与 Schema 确实保存。
+- **源码证据**　`TavernScripts.kt::entryToStJson` 将内嵌和外置条目统一导出为 ST 的 `comment`。基线 shim 只将其投影为 `name`，而 bundle 按 `comment` 寻找 `[initvar]`，JSR 旧接口要求 `comment: string`。 [Kotlin 导出][loreKotlin] · [shim L75][loreShim] · [JSR 契约][jsrLore] · [bundle L2][bundle]
+- **修复与字段语义**　`getLorebookEntries` 在投影后、API 过滤前补上 `comment`。宿主的字符串 `comment` 原样返回，保留空字符串、空白和大小写。缺失、`null` 或非字符串值返回 `''`。旧接口的 `name` 仍按宿主 `comment ?? ''` 投影，宿主原始的 `name` 不参与回退。`uid`、已有字段和禁用状态处理沿用原路径。结构化 `getWorldbook` 继续使用共享投影。此处只涉及读契约，世界书写入接口、原生扫描、原生过滤、注入和 MVU bundle 均不涉及改动。
+- **验收**　模拟宿主桥的 Node 回归覆盖内嵌和外置书、`[initvar]` 匹配、普通和空注释、缺失和异常值、旧接口过滤及禁用状态、既有字段和新版结构。第 0 楼初始化值与 Schema 持久化待 F02、F03 修复后在 Android 上联合验证。
 
 ### F02 · 会话事件参数及生命周期
 
@@ -130,22 +130,26 @@
 
 | 执行层 | 已有记录 | 后续执行 |
 | --- | --- | --- |
-| 隔离 Node | **HD-0 已执行。** 5 个 Runtime/shim 文件通过 `node --check`。模拟浏览器桥的探针观察到 F01 缺字段、F02 发对象、F03 读写缺口及 F06 的 JS 登记载荷。覆盖范围为源码探针。 | **未执行。** 每次改动对应的 ESM 契约回归，加入事件注销、过期回调、Swipe 写回与注入载荷断言。 |
+| 隔离 Node | **HD-0 已执行。** 5 个 Runtime/shim 文件通过 `node --check`，探针确认 F01、F02、F03 及 F06 的相关行为。**HD-1A 已执行。** F01 的 5 个 ESM 回归用例通过。 | 后续改动补充相应契约回归，包括事件注销、过期回调、Swipe 写回与注入载荷。 |
 | JVM | **未执行。** 可沿用 `MacroEngineTest`、`MacroVarSlashOpsTest`、`CardMvuPerFloorTest`、`RegexDisplayLayerTest`、`RegexStreamingTailTest` 和 `PromptInjectionTransformerTest`。 | 先运行受影响用例，再执行全量 JVM 单测与相关迁移校验。 |
 | 构建与 Android 仪器测试 | **未执行。** HD-0 的 wrapper 工具探测在下载步骤失败，未编译 APK。 | 先构建 Debug APK，再用 Android WebView 验证生命周期、会话隔离及进程重启。确定性 OpenAI 兼容测试 Provider 捕获最终请求，不依赖模型自行复述校验码。 |
 | Android 15 真机 | **历史 3.3.1 已有实验。3.3.2 与修复后验收均未执行。** | 记录 APK 提交、版本号、模式、系统及 Android System WebView 版本，再按各问题验收条件逐项记录。 |
 
 HD-0 云端有 OpenJDK **运行时** 21.0.13、Node 24.22.3、npm 11.19.1、pnpm 11.25.0。缺 `javac`、Gradle 下载缓存、Android SDK、ADB、模拟器和 `/dev/kvm`。普通沙箱中 `./gradlew --version` 下载被拒，另外的只读探测中 Gradle 镜像与 SDK 索引返回 HTTP 200。项目固定 Gradle 9.6.0、AGP 9.4.0、`compileSdk/targetSdk=37`、`minSdk=26`、NDK 28.2.13676358、CMake 3.22.1，CI 使用完整 JDK 21。后续任务需复核自己的工具链与设备。 [Wrapper][wrapper] · [版本目录][versions] · [Android 配置][buildVersion] · [构建 CI][ci]
 
-仓库命令及本轮状态如下。核心 Runtime 为 ESM，HD-0 未发现其独立项目测试脚本。`tools/trace` 使用 Bun，当前无 Bun，该套件与 MVU 宿主回归分开。 [构建与测试指南][agents] · [Runtime 包][runtimePackage] · [Trace 测试][tracePackage]
+仓库命令及本轮状态如下。核心 Runtime 为 ESM。HD-1A 新增可独立运行的 F01 回归。`tools/trace` 的 Bun 套件与本次兼容修复无关。 [构建与测试指南][agents] · [Runtime 包][runtimePackage] · [Trace 测试][tracePackage]
 
 | 命令 | 状态 |
 | --- | --- |
 | `node --check app/src/main/assets/st-runtime/runtime.js`，以及对 chat、lorebook、variable、inject shims 分别执行 `node --check` | HD-0 已执行。HD-0.1 只核验文档。 |
+| `node --test --test-isolation=none tools/st-runtime/lorebook-shims.test.mjs` | HD-1A 使用 Node 24.22.3。修复前 4 失败、1 通过，失败均与旧接口缺失 `comment` 有关。修复后 5 通过。 |
+| 对 `runtime.js`、`lorebook-shims.js`、`clone-util.js`、`tools/st-runtime/lorebook-shims.test.mjs` 分别执行 `node --check` | HD-1A 全部通过。 |
 | `./gradlew test` | 未执行 |
 | `./gradlew :app:assembleDebug` | 未执行 |
 | `./gradlew lint`、`./gradlew spotlessCheck` | 未执行 |
 | `python3 tools/generate_db_schema.py --check`、`python3 tools/verify_db_migrations.py` | 未执行 |
+
+F01 回归运行真实 shim，通过模拟 `SillyTavern.getContext().loadWorldInfo` 和 `RikkaBridge.getLorebookJson` 供数。Android 原生导入、扫描、过滤和注入、真实 WebView 桥、世界书写入与完整 MVU 初始化未纳入该回归。HD-1A 云环境缺少 `javac`、Android SDK、ADB、模拟器和 `/dev/kvm`，APK 构建、仪器测试和 Android 真机验收均未执行。
 
 最小复现卡是 #31 的 `HuaDeng-MVU-Lab.json`，卡内世界书的 `[initvar] 测试变量` 声明 `计数器: 0`、`好感度: 50`、`事件发生: false`，原卡没有备选开场白。以下均为 **计划，未执行**。 [最小角色卡][labCard] · [实验报告][labReport]
 
@@ -178,18 +182,18 @@ HD-0 云端有 OpenJDK **运行时** 21.0.13、Node 24.22.3、npm 11.19.1、pnpm
 | 2026-12-13 · HD-0 | 审查固定基线、历史差异与 F01–F10 调用链，生成独立工作区的 `HD-0-源码审查报告.md` | 无项目提交。执行 Node 语法检查与有限探针，探测 Java/Gradle/SDK。JVM、APK、Android 回归未执行。 | 等待人工核阅，建议建立开发记录后优先 F01。 |
 | 2026-12-13 · HD-0.1 | 根据原始 HD-0 报告创建 `docs/MVU_COMPAT_REPAIR.md`。原报告保留在工作区。 | 文档工作树新增，未提交。核对 10 项条目、源码锚点及单文件差异。未执行修复测试。 | 等待人工审查文档与范围，开发尚未启动。 |
 | 2026-12-13 · HD-0.1 最终检查 | 核对 Fork 根目录、remote、分支、完整 HEAD 和原报告，按人工指定顺序更新阶段与续接说明。仅更新本文件。 | 未提交。基线、工作树和文档已核验。本次未执行业务测试。 | HD-1A 技术条件具备，等待人工确认。 |
-
 | 2026-12-13 · HD-0.1 Git 交接 | 人工验收通过。从 Fork 的 `huadeng` 创建 `fix/mvu-compat`，更新并独立提交本文件。 | 提交 SHA 以分支上的文档提交为准。本轮只核验文档与 Git 状态。 | 从开发分支续接 HD-1A。 |
+| 2026-12-13 · HD-1A | 从干净的 `fix/mvu-compat` 检出 `8831368bef2669757f9980f9a37542eeb9b95482` 续接，Fork 与上游 `huadeng` 均对应 HD-0 基线。在 `lorebook-shims.js` 恢复旧读接口的 `comment`，新增 `tools/st-runtime/lorebook-shims.test.mjs`。 | 修复与回归提交 `1836f7c474467b196a8e182e8aeac46dd4250c42`。旧缺陷已复现，修复后 5 项 Node 回归及 4 个文件的语法检查通过。开发记录单独提交。 | APK、仪器和真机测试未执行，F02、F03 及后续阶段仍待处理。本轮停在 HD-1A，等待人工审查。 |
 
 ## 8. 维护与续接
 
 - 后续每次开发、代码审查、编译、自动化测试或真机验收后，更新对应 F 编号、验证记录和开发日志。原实验与新测试记录分别注明版本。
 - 结论变化时保留理由、源码位置、提交 SHA 或实测记录。源链接指向具体提交，沿用原编号。
 - 新任务先读本文件、对应源码与仓库指南。若基线已变，核对上游是否已修及受影响范围，再继续获得授权的阶段。
-- 下一次 Codex 任务选择仓库 `Kikuu2333/rikkahub-sillytavern-android`，分支 `fix/mvu-compat`。在新检出中读取 `docs/MVU_COMPAT_REPAIR.md`，核对 `git status --short --branch` 和 `git rev-parse HEAD`，然后按任务授权开始 HD-1A。开发分支从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。 [开发分支][devBranch]
-- 复用现有云端时，Fork 检出在 `/workspace/huadeng-fork`。原始报告在 `/workspace/HD-0-源码审查报告.md`，官方审查副本在 `/workspace/scratch/hd0-upstream`。全新检出可直接读取已提交到开发分支的本记录，原报告如需使用应单独交接。
+- 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
+- 本轮 Fork 检出位于 `/workspace/huadeng-fork`。HD-1A 提交保存在这个工作区，等待人工审查和交接。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-0.1。
+- 上游 PR 前由人工决定本记录的处理方式。当前交接点停在 HD-1A，待人工审查。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
