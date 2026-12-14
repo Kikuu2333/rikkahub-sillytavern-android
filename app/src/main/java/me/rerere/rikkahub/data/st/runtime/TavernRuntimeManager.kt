@@ -744,8 +744,8 @@ object TavernRuntimeManager {
     /** 由 UI 层注入：构建当前会话的消息数组 JSON（JSR `getChatMessages` 语义）。 */
     @Volatile var chatJsonSupplier: (() -> String)? = null
 
-    /** 由 UI 层注入：JS 侧聊天记录内容变更回写（入参为楼层更新 JSON 数组，由 UI 解析并持久化）。 */
-    @Volatile var chatUpdater: ((String) -> Unit)? = null
+    /** 当前会话的消息快照和带版本补丁入口。提交时同时核验绑定与页面。 */
+    @Volatile var messagePort: TavernMessagePort? = null
 
     /** 由 UI 层注入：当前助手卡内 `tavern_helper` 原始 JSON（JSR 卡脚本语义）。 */
     @Volatile var tavernScriptsSupplier: (() -> String)? = null
@@ -802,18 +802,8 @@ object TavernRuntimeManager {
     /** 面板以助手身份插入消息（sendMessageAsAssistant / 卡片剧情推进）。 */
     @Volatile var assistantMessageInserter: ((String) -> Boolean)? = null
 
-    /** 面板 saveChat() 的宿主落点；未接线时视为成功（变量已由去抖持久化）。 */
+    /** 面板 saveChat() 的宿主落点；未接线时视为成功（消息变量有独立的落盘队列）。 */
     @Volatile var chatSaver: (() -> Boolean)? = null
-
-    /**
-     * [v243 BUGFIX A2] 由 UI 层注入：JS `createChatMessages` 的宿主落点
-     * （jsonText = [{role,name,message,data}] → 是否受理）。
-     *
-     * ⚠️ 必须**同步**完成会话状态更新（见 ChatVM.insertRuntimeChatMessages 的注释）：
-     * 卡脚本的典型序列是 `await createChatMessages(...); await triggerSlash('/trigger')`，
-     * 而 ChatService 每个入口都会 cancel 上一个 job —— 排队的异步插入会被 /trigger 直接取消。
-     */
-    @Volatile var chatInserter: ((String) -> Boolean)? = null
 
     /** JS `deleteChatMessages` 的宿主落点（idsJson = [0, 1, ...] → 是否受理）。 */
     @Volatile var chatDeleter: ((String) -> Boolean)? = null
@@ -3124,7 +3114,17 @@ object TavernRuntimeManager {
      * 对内存态变量存储进行同步读写。
      */
     @Keep
-    class TavernJsBridge(private val host: WebView? = null) {
+    class TavernJsBridge(private val host: WebView? = null, private val panel: Boolean = false) {
+        private var panelBinding: RuntimeBinding? = null
+
+        private fun accepts(source: RuntimeBinding, port: TavernMessagePort): Boolean {
+            if (source !== binding || port !== messagePort || source.chatId != port.chat || host == null) return false
+            if (!panel) return host === webView
+            if (auxWebViews[host] != "panel") return false
+            if (panelBinding == null) panelBinding = source
+            return panelBinding === source
+        }
+
         @JavascriptInterface
         fun getRuntimeGeneration(): String =
             if (host != null && host === webView) binding.generation.toString() else ""
@@ -3177,20 +3177,26 @@ object TavernRuntimeManager {
             }.toString()
         }
 
-        /** 消息级变量（JSR `chat[i].variables[swipe]`）：数组套数组，索引对齐消息数组。 */
+        /** Legacy read-only bridge. Managed shims use targeted rows instead. */
         @JavascriptInterface
-        fun getMessageVariablesJson(): String {
-            val id = activeConversationId ?: return "[]"
-            return TavernVariableStore.getMessageVars(id).toString()
+        fun getMessageVariablesJson(): String = runCatching {
+            val rows = json.parseToJsonElement(getChatJson()) as JsonArray
+            JsonArray(rows.map { (it as JsonObject).getValue("variables") }).toString()
+        }.getOrDefault("[]")
+
+        @JavascriptInterface
+        fun readMessageRows(request: String): String {
+            val source = binding
+            val port = messagePort ?: return "null"
+            if (!accepts(source, port)) return "null"
+            return port.rows(request, source.generation.toString())
         }
 
         @JavascriptInterface
-        fun replaceMessageVariables(data: String): Boolean {
-            val id = activeConversationId ?: return false
-            return runCatching {
-                TavernVariableStore.replaceMessageVars(id, json.parseToJsonElement(data))
-                true
-            }.getOrDefault(false)
+        fun commitMessageRows(request: String): Boolean {
+            val source = binding
+            val port = messagePort ?: return false
+            return port.write(request, source.generation.toString()) { accepts(source, port) }
         }
 
         /** JSR `replaceVariables(..., {type:'chat'})` 的持久化落点。 */
@@ -3416,27 +3422,6 @@ object TavernRuntimeManager {
             // 变量写入已自带去抖持久化；此处为 JSR 语义兼容。
         }
 
-        /**
-         * JSR `setChatMessages` / MVU `saveChat` 写路径：
-         * JS 侧聊天记录内容变更（swipes / swipe_id / mes / is_system / name）回写宿主。
-         */
-        @JavascriptInterface
-        fun updateChatMessages(jsonText: String): Boolean {
-            return try {
-                val updater = chatUpdater
-                if (updater == null) {
-                    appendLog("warn", "[chat] updateChatMessages: chatUpdater not wired")
-                    false
-                } else {
-                    updater.invoke(jsonText)
-                    true
-                }
-            } catch (e: Exception) {
-                appendLog("error", "[chat] updateChatMessages failed: ${e.message}")
-                false
-            }
-        }
-
         @JavascriptInterface
         fun closeFloatingWindow(target: String, hideForChat: Boolean): Boolean {
             return closeFloatingWindowFromJs(target, hideForChat)
@@ -3473,28 +3458,6 @@ object TavernRuntimeManager {
         /** JS `SillyTavern.getContext().stopGeneration()` / `stopGeneration()` 宿主桥。 */
         @JavascriptInterface
         fun stopGeneration(): Boolean = dispatchStopGeneration()
-
-        /**
-         * [v243 BUGFIX A2] JS `createChatMessages` 的宿主桥：把楼层**插入**当前会话（不触发生成）。
-         *
-         * 真机取证（tavern-runtime.log 2026-10-13 10:00:59）：
-         *   [error] [百合花期] opening submit failed ReferenceError: createChatMessages is not defined
-         * 卡脚本 `createChatMessages([{role:'user',name,message}])` 是 JSR 裸全局 API；
-         * rikkaST 从来没提供过它 —— 这一步抛异常后整条开局链路（含随后的 /trigger）中断。
-         */
-        @JavascriptInterface
-        fun insertChatMessages(jsonText: String): Boolean {
-            val inserter = chatInserter ?: run {
-                appendLog("warn", "[chat] insertChatMessages: inserter not wired")
-                return false
-            }
-            return try {
-                inserter(jsonText)
-            } catch (e: Exception) {
-                appendLog("error", "[chat] insertChatMessages failed: ${e.message}")
-                false
-            }
-        }
 
         /** JSR `deleteChatMessages(messageIds)` 的宿主桥：按 0 基楼层下标数组同步删除。 */
         @JavascriptInterface

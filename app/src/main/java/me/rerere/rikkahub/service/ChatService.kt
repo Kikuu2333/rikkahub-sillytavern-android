@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -142,6 +143,7 @@ import me.rerere.rikkahub.data.model.toMergedMessageNode
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.st.runtime.MessageChange
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.model.fillModelSnapshots
 import me.rerere.rikkahub.data.model.getAssistantOf
@@ -1140,7 +1142,7 @@ class ChatService(
                     // 重发用户消息 = 截断它之后的一切再重新答一次。截断后节点数变少，
                     // 必须传 allowShrink，否则保存被「节点数不得变少」防线静默拒绝。
                     // 先定位，找不到必须放弃，不能当成截断到第 0 条清空对话（issue #7）。
-                    val node = conversation.getMessageNodeByMessage(message)
+                    val node = conversation.getMessageNodeByMessageId(message.id)
                     val indexAt = if (node == null) -1 else conversation.messageNodes.indexOf(node)
                     if (indexAt == -1) {
                         Log.e(
@@ -1172,7 +1174,7 @@ class ChatService(
                     }
                 } else {
                     if (regenerateAssistantMsg) {
-                        val node = conversation.getMessageNodeByMessage(message)
+                        val node = conversation.getMessageNodeByMessageId(message.id)
                         val nodeIndex = conversation.messageNodes.indexOf(node)
                         handleMessageComplete(conversationId, messageRange = 0..<nodeIndex, generationType = GenerationType.REGENERATE)
                     } else {
@@ -2930,6 +2932,55 @@ class ChatService(
         }
     }
 
+    // Publish synchronously for read-after-write. A session reference, independent of the
+    // originating WebView, keeps accepted work alive through navigation and I/O retries.
+    internal fun commitMessageData(
+        id: Uuid,
+        valid: () -> Boolean,
+        transform: (Conversation) -> MessageChange,
+    ): Boolean {
+        val session = sessionManager.get(id) ?: return false
+        synchronized(session) {
+            if (!session.contentTrusted || !valid()) return false
+            val change = transform(session.state.value)
+            if (sessionManager.get(id) !== session || !valid()) return false
+            if (change.nodes.isEmpty()) return true
+            session.publishMessageChange(change)
+            if (!session.messageFlush.enqueue(change.nodes, change.content)) return true
+            session.acquire()
+        }
+        appScope.launch(Dispatchers.IO) {
+            try {
+                session.messageFlush.drain({ Log.e(TAG, "Retrying message save for $id", it) }) { ids, content ->
+                    session.saveMutex.withLock {
+                        if (sessionManager.get(id) !== session) return@withLock
+                        check(session.contentTrusted)
+                        val (current, targets) = synchronized(session) {
+                            val snapshot = session.state.value
+                            snapshot to ids.mapNotNull { nodeId ->
+                                val hint = session.variableNodes[nodeId] ?: -1
+                                snapshot.messageNodes.getOrNull(hint)?.takeIf { it.id == nodeId }
+                                    ?: snapshot.messageNodes.firstOrNull { it.id == nodeId }
+                            }
+                        }
+                        if (targets.isEmpty()) return@withLock
+                        if (!conversationRepo.existsConversationById(id)) {
+                            check(current.newConversation)
+                            conversationRepo.insertConversation(current.bindConfig(settingsStore.awaitLoaded()))
+                        } else if (content) {
+                            check(saveConversationLocked(id, current, false, publish = false))
+                        } else {
+                            conversationRepo.saveBranchData(id, targets)
+                        }
+                    }
+                }
+            } finally {
+                session.release()
+            }
+        }
+        return true
+    }
+
     suspend fun saveConversation(
         conversationId: Uuid,
         conversation: Conversation,
@@ -2942,6 +2993,18 @@ class ChatService(
          */
         allowShrink: Boolean = false,
     ) {
+        require(conversation.id == conversationId)
+        sessionManager.getOrCreate(conversationId).saveMutex.withLock {
+            saveConversationLocked(conversationId, conversation, allowShrink)
+        }
+    }
+
+    private suspend fun saveConversationLocked(
+        conversationId: Uuid,
+        conversation: Conversation,
+        allowShrink: Boolean,
+        publish: Boolean = true,
+    ): Boolean {
         // 防线 0（最强）：session 内容不可信就一律不写。
         //
         // 上面两道基于内容的检查有个共同盲区——它们只比对「有没有内容」
@@ -2963,12 +3026,12 @@ class ChatService(
                 "Refusing to save conversation $conversationId: session content is UNTRUSTED " +
                     "(it was created from a failed database read). Writing it could wipe history.",
             )
-            return
+            return false
         }
 
         val exists = conversationRepo.existsConversationById(conversation.id)
         if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
-            return // 新会话且为空时不保存
+            return false // 新会话且为空时不保存
         }
 
         // 防「把对话改属主」：已有会话的 assistantId 绝不该被一次保存改掉
@@ -2983,7 +3046,7 @@ class ChatService(
                         "This usually means the caller wrote from a freshly-created empty session " +
                         "that was seeded with the current assistant.",
                 )
-                return
+                return false
             }
         }
 
@@ -2999,24 +3062,30 @@ class ChatService(
                         "This usually means an incomplete (summary/paged) conversation object " +
                         "was written back. Pass allowShrink=true if this deletion is intentional.",
                 )
-                return
+                return false
             }
         }
 
         // 会话落库即视为开始，此时把助手的配置固定到会话上
         val settings = settingsStore.awaitLoaded()
         val updatedConversation = conversation.bindConfig(settings).fillModelSnapshots(settings)
-        updateConversation(conversationId, updatedConversation)
+        val toSave = if (publish && session != null) {
+            synchronized(session) {
+                session.updateConversation(updatedConversation)
+                session.state.value
+            }
+        } else updatedConversation
 
         if (!exists) {
-            conversationRepo.insertConversation(updatedConversation)
+            conversationRepo.insertConversation(toSave)
         } else {
-            conversationRepo.updateConversation(updatedConversation)
+            conversationRepo.updateConversation(toSave)
         }
 
         // 删除消息或切换分支也可能解除工具审批阻塞，保存成功后重新检查队列。
         // 调度器仍会检查当前生成任务、待审批工具、暂停状态及编辑占位。
-        dispatchNextQueuedMessage(conversationId)
+        if (publish) dispatchNextQueuedMessage(conversationId)
+        return true
     }
 
     // ---- 翻译消息 ----

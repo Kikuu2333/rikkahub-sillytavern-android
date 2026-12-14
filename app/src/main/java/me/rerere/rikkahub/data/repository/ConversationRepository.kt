@@ -316,16 +316,40 @@ class ConversationRepository(
         messageFtsManager.indexConversation(conversation)
     }
 
-    suspend fun updateConversation(conversation: Conversation) {
+    // Caller holds the session save mutex. Never reinsert a deleted node by index.
+    internal suspend fun saveBranchData(chat: Uuid, nodes: List<MessageNode>) {
         database.withTransaction {
-            conversationDAO.update(
-                conversationToConversationEntity(conversation)
-            )
-            // 删除旧的节点，插入新的节点
-            messageNodeDAO.deleteByConversation(conversation.id.toString())
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            for (node in nodes) {
+                check(messageNodeDAO.updateBranchData(
+                    chat.toString(), node.id.toString(), JsonInstant.encodeToString(node.messages),
+                ) == 1) { "Missing message node ${node.id}" }
+            }
         }
+    }
+
+    private suspend fun replaceRows(conversation: Conversation) {
+        conversationDAO.update(conversationToConversationEntity(conversation))
+        messageNodeDAO.deleteByConversation(conversation.id.toString())
+        saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+    }
+
+    suspend fun updateConversation(conversation: Conversation) {
+        database.withTransaction { replaceRows(conversation) }
         messageFtsManager.indexConversation(conversation)
+    }
+
+    // The background writer uses a detached baseline. Branch-only writes do not bump
+    // updateAt, so check the actual rows in the same transaction as the replacement.
+    internal suspend fun updateIfUnchanged(base: Conversation, nodes: List<MessageNode>): Conversation? {
+        val updated = database.withTransaction {
+            val latest = getConversationById(base.id) ?: return@withTransaction null
+            if (latest.updateAt != base.updateAt || latest.messageNodes != base.messageNodes) {
+                return@withTransaction null
+            }
+            latest.copy(messageNodes = nodes, updateAt = Instant.now()).also { replaceRows(it) }
+        } ?: return null
+        messageFtsManager.indexConversation(updated)
+        return updated
     }
 
     suspend fun deleteConversation(conversation: Conversation) {

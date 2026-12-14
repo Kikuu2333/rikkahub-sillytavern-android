@@ -1,0 +1,225 @@
+package me.rerere.rikkahub.data.st.runtime
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.toMessageNode
+import java.util.UUID
+import kotlin.uuid.Uuid
+
+internal fun String?.messageVariables(): JsonObject =
+    this?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() } ?: JsonObject(emptyMap())
+
+// Projection and materialization must use exactly the same IDs, including repeated greeting text.
+internal fun MessageNode.projectGreetings(index: Int, greetings: List<String>): MessageNode {
+    if (index != 0 || messages.size != 1 || role != MessageRole.ASSISTANT || greetings.isEmpty()) return this
+    val first = messages.single()
+    val occurrences = mutableMapOf<String, Int>()
+    val alternatives = greetings.filter(String::isNotBlank).map { text ->
+        val occurrence = occurrences.getOrDefault(text, 0)
+        occurrences[text] = occurrence + 1
+        val key = "$id/${first.id}/$occurrence/$text"
+        first.copy(
+            id = Uuid.parse(UUID.nameUUIDFromBytes(key.toByteArray()).toString()),
+            parts = listOf(UIMessagePart.Text(text)),
+            mvuData = null,
+            mvuRevision = 0,
+        )
+    }
+    return copy(messages = messages + alternatives)
+}
+
+private val rangePattern = Regex("""(-?\d+)\s*-\s*(-?\d+)""")
+
+private fun List<MessageNode>.ownerIndex(key: String): Int {
+    val nodeOrMessage = Uuid.parse(key.substringBefore('#'))
+    val selected = if ('#' in key) Uuid.parse(key.substringAfter('#')) else null
+    return indexOfFirst {
+        if (selected != null) it.id == nodeOrMessage && it.currentMessage.id == selected
+        else it.id == nodeOrMessage || it.currentMessage.id == nodeOrMessage
+    }
+}
+
+/** Resolve presentation indices on a single immutable snapshot, including the whole-page hidden prefix. */
+internal fun Conversation.messageRows(settings: Settings?, request: String, offset: Int = 0): String {
+    val query = Json.parseToJsonElement(request).jsonObject
+    val size = messageNodes.size - offset
+    fun index(value: Int) = if (value < 0) size + value else value
+    fun resolve(range: JsonElement): List<Int> {
+        if (range is JsonArray) return range.flatMap(::resolve).distinct().sorted()
+        val text = range.jsonPrimitive.content.trim().replace("{{lastMessageId}}", (size - 1).toString(), true)
+        if (size <= 0) return emptyList()
+        if (text == "all" || text.isEmpty()) return (0 until size).toList()
+        text.toIntOrNull()?.let { return listOf(index(it)) }
+        val match = rangePattern.matchEntire(text) ?: return emptyList()
+        val start = index(match.groupValues[1].toInt()).coerceIn(0, size - 1)
+        val end = index(match.groupValues[2].toInt()).coerceIn(0, size - 1)
+        return (minOf(start, end)..maxOf(start, end)).toList()
+    }
+    val self = query["self"]?.jsonPrimitive?.content
+    val indices = when {
+        self != null -> listOf(messageNodes.ownerIndex(self) - offset)
+        "latest" in query -> listOf(messageNodes.indexOfLast { !it.currentMessage.isHidden } - offset)
+        else -> resolve(query.getValue("range"))
+    }.filter { it in 0 until size }.map { it + offset }
+    val rows = buildTavernChatJson(this, settings, indices)
+    return """{"chat":"$id","offset":$offset,"rows":$rows}"""
+}
+
+internal data class MessageChange(val conversation: Conversation, val nodes: Set<Uuid>, val content: Boolean)
+
+/** Validate the entire batch before publishing any changes. Never trust a floor or swipe ordinal alone. */
+internal fun Conversation.patchMessages(payload: JsonObject, greetings: List<String>): MessageChange {
+    require(payload["chat"]?.jsonPrimitive?.content == id.toString())
+    payload["owner"]?.jsonPrimitive?.content?.let { key ->
+        require(messageNodes.ownerIndex(key) >= 0)
+    }
+    val nodes = messageNodes.toMutableList()
+    // Synchronous publication before a following /trigger. Anchor insertion to a stable node.
+    payload["inserts"]?.let { items ->
+        val before = payload["before"]?.jsonPrimitive?.content
+        val index = if (before == null) nodes.size else nodes.indexOfFirst { it.id.toString() == before }
+        require(index >= 0)
+        val additions = parseRuntimeChatInserts(items.toString()).map { item ->
+            UIMessage(
+                role = item.role,
+                parts = listOf(UIMessagePart.Text(item.message)),
+                name = item.name,
+                mvuData = item.data?.toString(),
+            ).toMessageNode()
+        }
+        require(additions.isNotEmpty())
+        nodes.addAll(index, additions)
+        return MessageChange(copy(messageNodes = nodes), additions.map { it.id }.toSet(), true)
+    }
+    val patches = payload.getValue("patches").jsonArray
+    val changed = mutableSetOf<Uuid>()
+    val content = mutableListOf<JsonElement>()
+    val additions = mutableMapOf<Int, JsonObject>()
+    for (item in patches) {
+        val patch = item.jsonObject
+        val index = patch.getValue("message_id").jsonPrimitive.intOrNull ?: error("Invalid floor")
+        val original = nodes[index]
+        require(original.id.toString() == patch.getValue("node").jsonPrimitive.content)
+        val node = original.projectGreetings(index, greetings)
+        require(node.selectIndex == patch.getValue("selected").jsonPrimitive.intOrNull)
+        require(node.messages.map { it.id.toString() } == patch.getValue("ids").jsonArray.map { it.jsonPrimitive.content })
+        val edits = patch["edits"]?.jsonObject
+        val target = edits?.get("swipe_id")?.jsonPrimitive?.intOrNull ?: node.selectIndex
+        val length = (edits?.get("swipes") as? JsonArray)?.size ?: node.messages.size
+        require(target in 0 until length)
+        patch["newVariables"]?.jsonObject?.let { extra ->
+            require(length > node.messages.size)
+            require(extra.keys.all { it.toInt() in node.messages.size until length })
+            additions[index] = extra
+        }
+        val changes = patch.getValue("changes").jsonArray
+        if (changes.isNotEmpty()) {
+            val messages = node.messages.toMutableList()
+            for (element in changes) {
+                val change = element.jsonObject
+                val position = messages.indexOfFirst { it.id.toString() == change.getValue("id").jsonPrimitive.content }
+                require(position in 0 until length)
+                val message = messages[position]
+                require(message.mvuRevision.toString() == change.getValue("revision").jsonPrimitive.content)
+                val data = change.getValue("value").jsonObject.toString()
+                messages[position] = message.copy(mvuData = data, mvuRevision = message.mvuRevision + 1)
+            }
+            nodes[index] = node.copy(messages = messages)
+            if (nodes[index] != original) changed += original.id
+        }
+        if (!edits.isNullOrEmpty()) {
+            content += JsonObject(edits + ("message_id" to JsonPrimitive(index)))
+            changed += original.id
+        }
+    }
+    // Rotate the nodes themselves. Copying text/data into a neighbour loses branch identity.
+    payload["rotate"]?.let { element ->
+        val distance = element.jsonPrimitive.intOrNull ?: error("Invalid rotation")
+        require(distance in 1 until patches.size)
+        val from = patches.first().jsonObject.getValue("message_id").jsonPrimitive.intOrNull!!
+        patches.forEachIndexed { i, patch ->
+            require(patch.jsonObject.getValue("message_id").jsonPrimitive.intOrNull == from + i)
+            changed += nodes[from + i].id
+        }
+        java.util.Collections.rotate(nodes.subList(from, from + patches.size), -distance)
+        return MessageChange(copy(messageNodes = nodes), changed, true)
+    }
+    val updated = copy(messageNodes = nodes)
+    val result = if (content.isEmpty()) updated else {
+        applyTavernChatUpdates(updated, JsonArray(content).toString(), greetings) ?: updated
+    }
+    if (additions.isEmpty()) return MessageChange(result, changed, content.isNotEmpty())
+    // Only branches created by this very patch can be initialized without an old UUID.
+    val initialized = result.messageNodes.toMutableList()
+    for ((index, extra) in additions) {
+        val node = initialized[index]
+        initialized[index] = node.copy(messages = node.messages.mapIndexed { i, message ->
+            val value = extra[i.toString()] ?: return@mapIndexed message
+            message.copy(mvuData = value.jsonObject.toString(), mvuRevision = 1)
+        })
+    }
+    return MessageChange(result.copy(messageNodes = initialized), changed, true)
+}
+
+// Generation and native edits may publish a pre-commit snapshot. Preserve only newer
+// variables on surviving UUID pairs; never restore a deleted message or change selection.
+internal fun Conversation.preserveMessageData(latest: Conversation, touched: MutableMap<Uuid, Int>): Conversation {
+    if (touched.isEmpty() || messageNodes === latest.messageNodes) return this
+    var result: MutableList<MessageNode>? = null
+    val entries = touched.entries.iterator()
+    while (entries.hasNext()) {
+        val entry = entries.next()
+        val id = entry.key
+        val hint = entry.value
+        val index = if (messageNodes.getOrNull(hint)?.id == id) hint else messageNodes.indexOfFirst { it.id == id }
+        if (index < 0) {
+            entries.remove()
+            continue
+        }
+        entry.setValue(index)
+        val node = messageNodes[index]
+        val prior = latest.messageNodes.getOrNull(hint)?.takeIf { it.id == id }
+            ?: latest.messageNodes.firstOrNull { it.id == id } ?: continue
+        if (prior === node || prior.messages === node.messages) continue
+        val messages = node.messages.map { message ->
+            val old = prior.messages.firstOrNull { it.id == message.id }
+            if (old == null || old.mvuRevision <= message.mvuRevision) message
+            else message.copy(mvuData = old.mvuData, mvuRevision = old.mvuRevision)
+        }
+        if (messages != node.messages) {
+            val list = result ?: messageNodes.toMutableList().also { result = it }
+            list[index] = node.copy(messages = messages)
+        }
+    }
+    return result?.let { copy(messageNodes = it) } ?: this
+}
+
+/** Each call is scoped to a page/renderer. The final guard runs inside the session lock. */
+class TavernMessagePort internal constructor(
+    internal val chat: String,
+    private val read: (String) -> String,
+    private val commit: (JsonObject, () -> Boolean) -> Boolean,
+) {
+    internal fun rows(request: String, token: String): String = runCatching {
+        """{"token":"$token","snapshot":${read(request)}}"""
+    }.getOrDefault("null")
+
+    internal fun write(request: String, token: String, valid: () -> Boolean): Boolean = runCatching {
+        val payload = Json.parseToJsonElement(request).jsonObject
+        payload["token"]?.jsonPrimitive?.content == token &&
+            payload["chat"]?.jsonPrimitive?.content == chat && commit(payload, valid)
+    }.getOrDefault(false)
+}

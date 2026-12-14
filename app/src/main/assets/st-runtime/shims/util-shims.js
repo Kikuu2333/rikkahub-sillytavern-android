@@ -38,27 +38,15 @@ export function getLastMessageId() {
     }
 }
 
-// 批次十三：面板 WebView 也要知道「我是哪条消息」。
-// Kotlin 侧（MessageHtmlBlock）在挂 HTML 前把对应 MessageNode.id 写进
-// window.__rikkaPanelMessageKey；runtime.js 把它换算成 chat 数组下标后存到
-// window.__rikkaPanelMessageKeyIndex。这里返回该下标，而不是写死的 -1。
-// msg_id=-1 在 JSR 里的含义是「最后一条非系统消息」，对单条消息的面板没意义。
+// A panel is bound to a node and selected message. Never reuse an old floor after deletion.
 export function getCurrentMessageId() {
-    try {
-        const k = window.__rikkaPanelMessageKey;
-        if (k) {
-            const chat = (window.SillyTavern.getContext().chat) || [];
-            for (let i = 0; i < chat.length; i++) {
-                if (chat[i] && String(chat[i].id) === String(k)) {
-                    window.__rikkaPanelMessageKeyIndex = i;
-                    return i;
-                }
-            }
-            if (typeof window.__rikkaPanelMessageKeyIndex === 'number') {
-                return window.__rikkaPanelMessageKeyIndex;
-            }
-        }
-    } catch (_e) { /* noop */ }
+    const key = window.__rikkaPanelMessageKey?.split('#').slice(0, 2).join('#');
+    if (key) {
+        try {
+            const reply = JSON.parse(window.RikkaBridge.readMessageRows(JSON.stringify({ self: key })));
+            return reply?.snapshot.rows[0]?.message_id ?? -1;
+        } catch (_e) { return -1; }
+    }
     return getLastMessageId();
 }
 

@@ -12,7 +12,9 @@ import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -47,17 +49,20 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.NodeFavoriteTarget
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
-import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import me.rerere.rikkahub.data.st.runtime.applyLorebookDisablePatch
 import me.rerere.rikkahub.data.st.runtime.applyLorebookUpsertPatch
-import me.rerere.rikkahub.data.st.runtime.applyTavernChatUpdates
+import me.rerere.rikkahub.data.st.runtime.MessageChange
+import me.rerere.rikkahub.data.st.runtime.TavernMessagePort
+import me.rerere.rikkahub.data.st.runtime.importLegacyMessages
+import me.rerere.rikkahub.data.st.runtime.messageRows
+import me.rerere.rikkahub.data.st.runtime.patchMessages
+import me.rerere.rikkahub.data.st.runtime.projectGreetings
 import me.rerere.rikkahub.data.st.runtime.buildLorebookFromJsrEntries
 import me.rerere.rikkahub.data.st.runtime.extractWorldName
 import me.rerere.rikkahub.data.st.runtime.findLorebookIndexByName
 import me.rerere.rikkahub.data.st.runtime.lorebookNameMatches
-import me.rerere.rikkahub.data.st.runtime.parseRuntimeChatInserts
 import me.rerere.rikkahub.data.st.runtime.updateWorldNameInExtensionsRaw
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
@@ -118,6 +123,24 @@ class ChatVM(
         // 初始化对话
         viewModelScope.launch {
             chatService.initializeConversation(_conversationId)
+            withContext(Dispatchers.IO) {
+                TavernVariableStore.ensureInitialized(context)
+                val old = TavernVariableStore.getMessageVars(_conversationId.toString()) as? JsonArray
+                if (!old.isNullOrEmpty()) {
+                    runCatching {
+                        val proof = TavernVariableStore.legacyMessageProof(context, _conversationId)
+                        if (proof == null) {
+                            TavernRuntimeManager.appendLog("warn", "Unverified messageVars retained for $_conversationId")
+                        } else {
+                            check(chatService.commitMessageData(_conversationId, { !cleared }) { current ->
+                                current.importLegacyMessages(old, proof)
+                            })
+                        }
+                    }.onFailure {
+                        TavernRuntimeManager.appendLog("warn", "Legacy messageVars retained after import failure for $_conversationId")
+                    }
+                }
+            }
             _conversationReady.value = true
         }
 
@@ -125,7 +148,10 @@ class ChatVM(
         context.writeStringPreference("lastConversationId", _conversationId.toString())
     }
 
+    @Volatile private var cleared = false
+
     override fun onCleared() {
+        cleared = true
         voiceSession.stop()
         super.onCleared()
         // 移除对话引用
@@ -290,21 +316,32 @@ class ChatVM(
         }
     }
 
-    /**
-     * MVU 变量按楼层写回：状态栏是逐楼快照，变量必须挂在消息上，
-     * 卡片被回收重组后才能恢复当轮状态。
-     */
-    fun updateMessageMvu(messageId: String, dataJson: String) {
-        val id = runCatching { Uuid.parse(messageId) }.getOrNull() ?: return
-        chatService.updateConversationState(_conversationId) { conv ->
-            conv.copy(
-                messageNodes = conv.messageNodes.map { node ->
-                    if (node.messages.none { it.id == id }) node
-                    else node.copy(messages = node.messages.map { m ->
-                        if (m.id == id) m.copy(mvuData = dataJson) else m
-                    })
-                },
-            )
+    internal fun messagePort(visibleOnly: Boolean = false) = TavernMessagePort(
+        chat = _conversationId.toString(),
+        read = { request ->
+            val current = conversation.value
+            val offset = if (visibleOnly) current.messageNodes.compressedPrefixSize() else 0
+            current.messageRows(latestSettingsSnapshot(), request, offset)
+        },
+        commit = { payload, valid ->
+            chatService.commitMessageData(_conversationId, { !cleared && conversationReady.value && valid() }) { current ->
+                val greetings = latestSettingsSnapshot().getAssistantOf(current).tavernData?.alternateGreetings.orEmpty()
+                current.patchMessages(payload, greetings)
+            }
+        },
+    )
+
+    internal fun selectGreeting(nodeId: Uuid, swipeId: Uuid, text: String) {
+        chatService.commitMessageData(_conversationId, { !cleared }) { current ->
+            val greetings = latestSettingsSnapshot().getAssistantOf(current).tavernData?.alternateGreetings.orEmpty()
+            val node = current.messageNodes.firstOrNull()?.projectGreetings(0, greetings)
+            val index = node?.messages?.indexOfFirst { it.id == swipeId } ?: -1
+            if (node == null || node.id != nodeId || index < 0) return@commitMessageData MessageChange(current, emptySet(), false)
+            val messages = node.messages.toMutableList()
+            messages[index] = messages[index].copy(parts = listOf(UIMessagePart.Text(text)))
+            val nodes = current.messageNodes.toMutableList()
+            nodes[0] = node.copy(messages = messages, selectIndex = index)
+            MessageChange(current.copy(messageNodes = nodes), setOf(node.id), true)
         }
     }
 
@@ -596,48 +633,7 @@ class ChatVM(
         fireMessageEvent(index, node.selectIndex, TavernRuntimeManager.EVENT_MESSAGE_UPDATED)
     }
 
-    /** JS setChatMessages / saveChat：同步改内存（脚本随后要读），异步落盘。 */
-    fun applyRuntimeChatUpdates(jsonText: String): Boolean {
-        val current = conversation.value
-        val alternateGreetings = settings.value.getAssistantOf(current).tavernData?.alternateGreetings.orEmpty()
-        val updated = applyTavernChatUpdates(current, jsonText, alternateGreetings) ?: return false
-        updateConversation(updated)
-        viewModelScope.launch {
-            runCatching { chatService.saveConversation(_conversationId, updated) }
-        }
-        return true
-    }
-
-    /** JS createChatMessages：同步追加楼层（卡片紧接着 /trigger，排队任务会被取消）。 */
-    fun insertRuntimeChatMessages(jsonText: String): Boolean {
-        val items = parseRuntimeChatInserts(jsonText)
-        if (items.isEmpty()) return false
-        val current = conversation.value
-        val nodes = items.map { item ->
-            UIMessage(
-                role = item.role,
-                parts = listOf(UIMessagePart.Text(item.message)),
-                name = item.name,
-            ).toMessageNode()
-        }
-        // 消息级变量按楼层下标对齐，新楼层补空对象
-        runCatching {
-            val key = _conversationId.toString()
-            val existing = TavernVariableStore.getMessageVars(key)
-            val list = (existing as? JsonArray)?.toMutableList() ?: mutableListOf()
-            items.forEach { list += (it.data ?: JsonObject(emptyMap())) }
-            TavernVariableStore.replaceMessageVars(key, JsonArray(list))
-        }
-        val updated = current.copy(messageNodes = current.messageNodes + nodes)
-        updateConversation(updated)
-        viewModelScope.launch {
-            runCatching { chatService.saveConversation(_conversationId, updated) }
-        }
-        TavernRuntimeManager.appendLog("info", "[chat] insertChatMessages n=${items.size}")
-        return true
-    }
-
-    /** JS deleteChatMessages(idsJson)：按 0 基楼层下标删除，同步裁剪消息级变量。 */
+    /** JS deleteChatMessages(idsJson)：按 0 基楼层下标删除，变量随对应分支删除。 */
     fun deleteRuntimeChatMessages(idsJson: String): Boolean {
         val ids = runCatching {
             (Json.parseToJsonElement(idsJson) as? JsonArray)
@@ -649,17 +645,6 @@ class ChatVM(
         val nodes = conversation.value.messageNodes
         val valid = ids.filter { it in nodes.indices }.toSet()
         if (valid.isEmpty()) return false
-        runCatching {
-            val key = _conversationId.toString()
-            val existing = TavernVariableStore.getMessageVars(key)
-            val list = (existing as? JsonArray)?.toMutableList()
-            if (list != null && list.isNotEmpty()) {
-                TavernVariableStore.replaceMessageVars(
-                    key,
-                    JsonArray(list.filterIndexed { idx, _ -> idx !in valid }),
-                )
-            }
-        }
         val deleted = deleteChatMessageIndices(valid).isNotEmpty()
         if (deleted) valid.forEach { fireMessageEvent(it, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED) }
         return deleted

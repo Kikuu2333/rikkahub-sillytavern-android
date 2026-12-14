@@ -14,6 +14,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.st.runtime.MessageChange
+import me.rerere.rikkahub.data.st.runtime.MessageFlush
+import me.rerere.rikkahub.data.st.runtime.preserveMessageData
+import java.lang.ref.WeakReference
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
@@ -46,6 +51,24 @@ class ConversationSession(
 
     // 会话保存互斥锁：后台触发源与用户操作并发"读-改-存"同一会话时序列化保存动作。
     val saveMutex = Mutex()
+    internal val messageFlush = MessageFlush()
+    // Index hints are never authoritative. Validate both node and message UUIDs on use.
+    internal val variableNodes = mutableMapOf<Uuid, Int>()
+
+    // A generation may still hold the pre-materialization greeting. Only that exact
+    // object is obsolete. A fresh single-branch node may be an intentional deletion.
+    private var previousGreeting: WeakReference<MessageNode>? = null
+
+    @Synchronized
+    internal fun publishMessageChange(change: MessageChange) {
+        val first = state.value.messageNodes.firstOrNull()
+        val next = change.conversation.messageNodes.firstOrNull()
+        if (first != null && first.messages.size == 1 && next?.id == first.id && next.messages.size > 1) {
+            previousGreeting = WeakReference(first)
+        }
+        change.nodes.forEach { variableNodes.putIfAbsent(it, -1) }
+        updateConversation(change.conversation)
+    }
 
     // 页面切换和 SSE 重连只加载一次；活跃 session 的内存状态始终优先。
     suspend fun initialize(load: suspend () -> Conversation) {
@@ -68,7 +91,12 @@ class ConversationSession(
     @Synchronized
     fun updateConversation(conversation: Conversation) {
         require(conversation.id == id)
-        _state.value = conversation
+        val old = previousGreeting?.get()
+        val first = _state.value.messageNodes.firstOrNull()
+        val current = if (old != null && conversation.messageNodes.firstOrNull() === old && first?.id == old.id) {
+            conversation.copy(messageNodes = conversation.messageNodes.toMutableList().apply { this[0] = first })
+        } else conversation
+        _state.value = current.preserveMessageData(_state.value, variableNodes)
         initialized = true
     }
 

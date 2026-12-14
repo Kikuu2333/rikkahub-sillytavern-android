@@ -212,7 +212,7 @@ fun ChatMessage(
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 renderCards = renderCards,
-                messageKey = node.id.toString(),
+                messageKey = "${node.id}#${message.id}",
             )
 
             message.translation?.let { translation ->

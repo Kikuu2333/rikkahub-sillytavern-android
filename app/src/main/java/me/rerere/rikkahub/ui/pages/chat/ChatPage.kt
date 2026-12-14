@@ -125,6 +125,7 @@ import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.buildCharacterJson
 import me.rerere.rikkahub.data.st.runtime.buildLorebookJson
 import me.rerere.rikkahub.data.st.runtime.buildTavernChatJson
+import me.rerere.rikkahub.data.st.runtime.projectGreetings
 import me.rerere.rikkahub.data.st.runtime.buildTavernScriptsJson
 import me.rerere.rikkahub.data.st.runtime.buildWorldNamesJson
 import me.rerere.rikkahub.data.st.script.StSlashExecutor
@@ -308,21 +309,20 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
             currentGreeting = assistant?.presetMessages
                 ?.firstOrNull { it.role == me.rerere.ai.core.MessageRole.ASSISTANT }
                 ?.toText() ?: "",
-            onSelect = { greeting ->
+            onSelect = { position, greeting ->
+                val node = conversation.messageNodes.firstOrNull()?.projectGreetings(0, tav?.alternateGreetings.orEmpty())
+                val index = if (tav?.firstMessage.isNullOrBlank()) position + 1 else position
+                val swipe = node?.messages?.getOrNull(index)
                 scope.launch {
                     // 开场白里的宏（{{user}} 等）在此替换，避免界面显示原文
                     val processed = assistant?.let {
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
                             .substituteGreetingMacros(context, setting, it, greeting)
                     } ?: greeting
-                    val updatedAssistant = assistant?.copy(
-                        presetMessages = listOf(UIMessage.assistant(processed))
-                    )
-                    if (updatedAssistant != null) {
-                        val newConv = conversation.copy(
-                            messageNodes = listOf()
-                        ).updateCurrentMessages(updatedAssistant.presetMessages)
-                        vm.updateConversation(newConv)
+                    if (node != null && swipe != null) {
+                        vm.selectGreeting(node.id, swipe.id, processed)
+                    } else if (node == null && conversation.messageNodes.isEmpty()) {
+                        vm.updateConversation(conversation.updateCurrentMessages(listOf(UIMessage.assistant(processed))))
                     }
                 }
                 greetingPicked = true
@@ -501,7 +501,7 @@ private fun ChatPageContent(
         TavernRuntimeManager.chatJsonSupplier = {
             buildTavernChatJson(vm.conversation.value, vm.latestSettingsSnapshot())
         }
-        TavernRuntimeManager.chatUpdater = { json -> vm.applyRuntimeChatUpdates(json) }
+        TavernRuntimeManager.messagePort = vm.messagePort()
         TavernRuntimeManager.tavernScriptsSupplier = {
             buildTavernScriptsJson(vm.assistant.value, vm.latestSettingsSnapshot())
         }
@@ -537,7 +537,6 @@ private fun ChatPageContent(
         TavernRuntimeManager.lorebookRebinder = { scopeName, namesJson ->
             vm.rebindLorebooks(scopeName, namesJson)
         }
-        TavernRuntimeManager.chatInserter = { json -> vm.insertRuntimeChatMessages(json) }
         TavernRuntimeManager.chatDeleter = { idsJson -> vm.deleteRuntimeChatMessages(idsJson) }
         TavernRuntimeManager.chatSaver = {
             vm.saveConversationAsync()
@@ -663,10 +662,6 @@ private fun ChatPageContent(
     val webVisibleMessages = remember(displayMessages, webHiddenPrefixCount) {
         displayMessages.drop(webHiddenPrefixCount.coerceAtMost(displayMessages.size))
     }
-    val webRawVisibleMessages = remember(conversation.currentMessages, webHiddenPrefixCount) {
-        conversation.currentMessages.drop(webHiddenPrefixCount)
-    }
-
     // 原生事件总线：把生成与消息变化按酒馆事件名推给页面与卡片
     val webEvents = remember { MutableSharedFlow<WebUiEvent>(extraBufferCapacity = 64) }
     var lastEventKey by remember { mutableStateOf<String?>(null) }
@@ -1136,53 +1131,6 @@ private fun ChatPageContent(
                             }
                         }
                     },
-                    // 卡片改消息：按脚下标定位到真实消息，走既有编辑/插入/删除路径，
-                    onSetChatMessages = { payload ->
-                        runCatching {
-                            val list = conversation.currentMessages
-                            val items = kotlinx.serialization.json.Json
-                                .parseToJsonElement(payload) as? kotlinx.serialization.json.JsonArray
-                                ?: return@runCatching
-                            items.forEach { element ->
-                                val obj = element as? kotlinx.serialization.json.JsonObject ?: return@forEach
-                                val index = (obj["message_id"]?.toString()?.trim('"'))?.toIntOrNull() ?: return@forEach
-                                val text = obj["mes"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }
-                                    ?.toString()?.trim('"')
-                                    ?: obj["message"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }
-                                        ?.toString()?.trim('"')
-                                    ?: return@forEach
-                                val target = list.getOrNull(index + webHiddenPrefixCount)
-                                if (target != null && target.parts.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>().joinToString("\n") { it.text } != text) {
-                                    vm.handleMessageEdit(listOf(me.rerere.ai.ui.UIMessagePart.Text(text)), target.id)
-                                }
-                            }
-                        }
-                    },
-                    onCreateChatMessages = { payload ->
-                        runCatching {
-                            val items = kotlinx.serialization.json.Json
-                                .parseToJsonElement(payload) as? kotlinx.serialization.json.JsonArray
-                                ?: return@runCatching
-                            items.forEach { element ->
-                                val obj = element as? kotlinx.serialization.json.JsonObject ?: return@forEach
-                                val text = obj["mes"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.toString()?.trim('"')
-                                    ?: obj["message"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.toString()?.trim('"')
-                                    ?: return@forEach
-                                val roleStr = obj["role"]?.toString()?.trim('"')
-                                val isUser = obj["is_user"]?.toString() == "true" || roleStr == "user"
-                                val name = obj["name"]?.toString()?.trim('"')?.takeIf { it.isNotBlank() && it != "null" }
-                                vm.handleInsertMessage(
-                                    role = when {
-                                        roleStr == "system" -> MessageRole.SYSTEM
-                                        isUser -> MessageRole.USER
-                                        else -> MessageRole.ASSISTANT
-                                    },
-                                    text = text,
-                                    name = name,
-                                )
-                            }
-                        }
-                    },
                     onDeleteChatMessages = { payload ->
                         runCatching {
                             val list = conversation.currentMessages
@@ -1248,9 +1196,7 @@ private fun ChatPageContent(
                             if (node != null && index != null) vm.selectMessageNode(node.id, index)
                         }
                     },
-                    onUpdateMvu = { messageId, dataJson ->
-                        vm.updateMessageMvu(messageId, dataJson)
-                    },
+                    messagePort = remember(vm) { vm.messagePort(visibleOnly = true) },
                     onWorldbook = { payload, done ->
                         runCatching {
                             val obj = kotlinx.serialization.json.Json.parseToJsonElement(payload)
@@ -1684,34 +1630,6 @@ private fun ChatPageContent(
                     },
                     safeAreaTop = innerPadding.calculateTopPadding(),
                     safeAreaBottom = innerPadding.calculateBottomPadding(),
-                    onMessagesJson = {
-                        kotlinx.serialization.json.buildJsonArray {
-                            webRawVisibleMessages.forEachIndexed { index, message ->
-                                add(
-                                    kotlinx.serialization.json.buildJsonObject {
-                                        put("message_id", JsonPrimitive(index))
-                                        put("name", JsonPrimitive(message.role.name))
-                                        val roleName = when (message.role) {
-                                            MessageRole.USER -> "user"
-                                            MessageRole.SYSTEM -> "system"
-                                            else -> "assistant"
-                                        }
-                                        put("role", JsonPrimitive(roleName))
-                                        put("is_user", JsonPrimitive(message.role == MessageRole.USER))
-                                        put("is_system", JsonPrimitive(message.role == MessageRole.SYSTEM))
-                                        put("is_hidden", JsonPrimitive(false))
-                                        put("extra", kotlinx.serialization.json.buildJsonObject { })
-                                        val text = message.parts
-                                            .filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>()
-                                            .joinToString("\n") { it.text }
-                                        put("mes", JsonPrimitive(text))
-                                        // 酒馆脚本读 mes，也常用 message；两个都给
-                                        put("message", JsonPrimitive(text))
-                                    },
-                                )
-                            }
-                        }.toString()
-                    },
                     onInsertSymbol = { symbol -> inputState.insertSymbol(symbol) },
                     onSlash = { command ->
                         val trimmed = command.trim()
@@ -2107,7 +2025,7 @@ private fun TopBar(
 private fun GreetingPickerDialog(
     greetings: List<String>,
     currentGreeting: String,
-    onSelect: (String) -> Unit,
+    onSelect: (Int, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2150,7 +2068,7 @@ private fun GreetingPickerDialog(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !isSelected) { if (!isSelected) onSelect(greeting) },
+                        .clickable(enabled = !isSelected) { if (!isSelected) onSelect(index, greeting) },
                     colors = CardDefaults.cardColors(
                         containerColor = if (isSelected)
                             MaterialTheme.colorScheme.primaryContainer

@@ -452,7 +452,7 @@ private fun createPanelContainer(
             PanelBridge(Handler(Looper.getMainLooper()), mountState, onHeight),
             "RikkaPanel",
         )
-        addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(), "RikkaBridge")
+        addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(this, panel = true), "RikkaBridge")
         mountState.attach(this)
         TavernRuntimeManager.registerAuxWebView(this, "panel")
         TavernRuntimeManager.recordWebViewBootStage("panel", key, "webview_created")
