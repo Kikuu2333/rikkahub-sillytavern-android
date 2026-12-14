@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.st.runtime
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -15,6 +18,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.ConversationSession
+import me.rerere.rikkahub.service.GenerationMessageTargets
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -76,8 +80,14 @@ class TavernMessageDataTest {
             .jsonObject.getValue("rows").jsonArray.size)
     }
 
+    private fun greetingChat(): Conversation {
+        val node = a.toMessageNode()
+        val primary = a.copy(pendingGreetingNode = node.id)
+        return chat.copy(messageNodes = listOf(node.copy(messages = listOf(primary))))
+    }
+
     @Test fun greetingMaterializationAndSchema() {
-        val single = chat.copy(messageNodes = listOf(a.toMessageNode()))
+        val single = greetingChat()
         val greetings = listOf("alt", "alt")
         val before = single.messageNodes.single().projectGreetings(0, greetings)
         val payload = """{"stat_data":{"v":0},"schema":{"v":"number"}}"""
@@ -94,7 +104,7 @@ class TavernMessageDataTest {
     }
 
     @Test fun staleGenerationCannotUnmaterializeGreeting() = runBlocking {
-        val single = chat.copy(messageNodes = listOf(a.toMessageNode()))
+        val single = greetingChat()
         val session = ConversationSession(single.id, single, this, {})
         val greetings = listOf("alternative")
         val change = single.patchMessages(single.patch(greetings = greetings), greetings)
@@ -102,7 +112,7 @@ class TavernMessageDataTest {
         session.updateConversation(single.copy(messageNodes = single.messageNodes + second))
         assertEquals(change.conversation.messageNodes.first(), session.state.value.messageNodes.first())
         val shortened = single.messageNodes.single().copy()
-        session.updateConversation(single.copy(messageNodes = listOf(shortened)))
+        session.updateConversation(session.state.value.copy(messageNodes = listOf(shortened)))
         assertEquals(listOf(shortened), session.state.value.messageNodes)
     }
 
@@ -258,5 +268,172 @@ class TavernMessageDataTest {
             }))
         }
         assertEquals(next.messageNodes.reversed(), next.apply(rotate).messageNodes)
+    }
+
+    @Test fun ordinaryAssistantNeverAcquiresGreetingsOnMoveOrRestart() {
+        val moved = chat.copy(messageNodes = listOf(a.toMessageNode()))
+        val restored = Json.decodeFromString<Conversation>(Json.encodeToString(moved))
+        assertEquals(1, restored.messageNodes.first().projectGreetings(0, listOf("wrong")).messages.size)
+    }
+
+    @Test fun deletedGreetingCannotReappearOrAcceptItsOldPatch() {
+        val single = greetingChat()
+        val greetings = listOf("alt")
+        val old = single.patch(greetings = greetings)
+        val expanded = applyTavernChatUpdates(single, """[{"message_id":0,"swipe_id":1}]""", greetings)!!
+        val remaining = expanded.messageNodes.first().let { it.copy(messages = it.messages.take(1), selectIndex = 0) }
+        val reloaded = Json.decodeFromString<Conversation>(Json.encodeToString(single.copy(messageNodes = listOf(remaining))))
+        assertEquals(1, reloaded.messageNodes.single().projectGreetings(0, greetings).messages.size)
+        assertTrue(runCatching { reloaded.patchMessages(old, greetings) }.isFailure)
+    }
+
+    @Test fun oldMetadataSnapshotCannotEraseAcceptedInsertBeforeFlush() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        val detached = Json.decodeFromString<Conversation>(Json.encodeToString(chat))
+        val insert = Json.parseToJsonElement("""
+            {"chat":"${chat.id}", "inserts":[{"message":"new","data":{"v":1}}]}
+        """).jsonObject
+        val accepted = chat.patchMessages(insert, emptyList())
+        session.publishMessageChange(accepted)
+        assertTrue(session.messageFlush.enqueue(accepted.nodes, true))
+        session.updateConversation(detached.copy(title = "stale"))
+        session.messageFlush.drain({ fail(it.message) }) { pending, _ ->
+            val saved = session.state.value.messageNodes.single { it.id in pending }
+            assertEquals("""{"v":1}""", saved.currentMessage.mvuData)
+        }
+    }
+
+
+    @Test fun metadataSaveAndPendingSwipeSerializeWithoutLosingEdits() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        val saving = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val oldSave = launch {
+            val detached = Json.decodeFromString<Conversation>(Json.encodeToString(chat))
+            session.saveMutex.withLock {
+                saving.complete(Unit)
+                release.await()
+                session.publishSavedConversation(detached.copy(title = "old"), false)
+            }
+        }
+        saving.await()
+        val patch = chat.patch()
+        val entry = patch.getValue("patches").jsonArray.single().jsonObject
+        val edits = Json.parseToJsonElement("""{"swipes":["a","b","c"],"swipe_id":2}""")
+        val extra = Json.parseToJsonElement("""{"2":{"new":3}}""")
+        val withNew = JsonObject(entry + mapOf("edits" to edits, "newVariables" to extra))
+        val change = chat.patchMessages(JsonObject(patch + ("patches" to JsonArray(listOf(withNew)))), emptyList())
+        session.publishMessageChange(change)
+        session.messageFlush.enqueue(change.nodes, true)
+        release.complete(Unit)
+        oldSave.join()
+        session.updateMetadata({ it.copy(chatSuggestions = listOf("ok"), title = "latest") }) {
+            assertEquals("latest", it.title)
+        }
+        session.messageFlush.drain({ fail(it.message) }) { _, content ->
+            assertTrue(content)
+            session.saveMutex.withLock {
+                assertEquals(change.conversation.messageNodes, session.state.value.messageNodes)
+                assertEquals("""{"new":3}""", session.state.value.currentMessages.first().mvuData)
+            }
+        }
+        val before = session.state.value
+        session.publishSavedConversation(before.copy(messageNodes = listOf(second)), true)
+        session.publishSavedConversation(before, false)
+        assertEquals(listOf(second), session.state.value.messageNodes)
+    }
+
+    @Test fun streamFollowsShiftedNodeAndNeverRestoresDeletedBranch() {
+        val targets = GenerationMessageTargets(chat)
+        val extra = UIMessage.user("inserted").toMessageNode()
+        val moved = chat.apply(chat.patch()).let { it.copy(messageNodes = listOf(extra) + it.messageNodes) }
+        val streamed = UIMessage.assistant("stream").copy(id = b.id)
+        val next = targets.merge(moved, listOf(streamed, second.currentMessage))
+        assertEquals(extra, next.messageNodes.first())
+        assertEquals("stream", next.messageNodes[1].currentMessage.toText())
+        assertEquals("""{"score":7}""", next.messageNodes[1].currentMessage.mvuData)
+        val gone = next.copy(messageNodes = listOf(extra, first.copy(messages = listOf(a), selectIndex = 0), second))
+        assertEquals(gone, targets.merge(gone, listOf(streamed)))
+        val regenerated = UIMessage.assistant("new")
+        val added = targets.merge(gone, listOf(regenerated))
+        assertEquals(regenerated.id, added.messageNodes[1].currentMessage.id)
+        assertEquals(gone, targets.merge(gone, listOf(regenerated)))
+        val deleted = gone.copy(messageNodes = listOf(extra, second))
+        assertEquals(deleted, targets.merge(deleted, listOf(regenerated)))
+    }
+
+    private fun Conversation.deletion(floor: Int): JsonObject {
+        val stamp = patch(floor, messageNodes[floor].selectIndex)
+        val row = stamp.getValue("patches").jsonArray.single().jsonObject
+        val clean = JsonObject(row + ("changes" to JsonArray(emptyList())))
+        return JsonObject(stamp + mapOf("delete" to JsonPrimitive(true), "patches" to JsonArray(listOf(clean))))
+    }
+
+    @Test fun deleteUsesOriginalOwnerAndRemainsDirtyUntilSuccessfulFlush() = runBlocking {
+        val request = chat.deletion(0)
+        val moved = chat.copy(messageNodes = listOf(second, first))
+        moved.reject(request)
+        chat.copy(id = Uuid.random()).reject(request)
+        chat.copy(messageNodes = listOf(first.copy(selectIndex = 0))).reject(request)
+        val session = ConversationSession(chat.id, chat, this, {})
+        val change = chat.patchMessages(request, emptyList())
+        session.publishMessageChange(change)
+        assertEquals(setOf(first.id), session.pendingDeletes)
+        session.messageFlush.enqueue(change.nodes, change.content)
+        session.updateConversation(chat)
+        session.messageFlush.drain({ fail(it.message) }) { ids, content ->
+            assertTrue(content)
+            assertEquals(setOf(first.id), ids.intersect(session.pendingDeletes))
+            assertEquals(listOf(second), session.state.value.messageNodes)
+        }
+        val next = session.state.value
+        assertTrue(next.apply(next.deletion(0)).messageNodes.isEmpty())
+    }
+
+    @Test fun wholePageDeletionRetainsUnselectedDataAndRejectsRepeatedRequest() {
+        val saved = chat.apply(chat.patch(swipe = 0))
+        val request = saved.deletion(0)
+        val result = saved.patchMessages(request, emptyList(), deleteSelectedOnly = true)
+        assertTrue(result.deleted.isEmpty())
+        assertEquals(listOf(a.id), result.conversation.messageNodes.first().messages.map { it.id })
+        assertEquals("""{"score":7}""", result.conversation.currentMessages.first().mvuData)
+        result.conversation.reject(request)
+    }
+
+    @Test fun negativeStampIsRejectedAfterAppendEvenIfOldNodeStillExists() {
+        val stamp = chat.patch(1, 0)
+        val row = stamp.getValue("patches").jsonArray.single().jsonObject
+        val relative = JsonObject(row + ("relative" to JsonPrimitive(-1)))
+        val request = JsonObject(stamp + ("patches" to JsonArray(listOf(relative))))
+        assertEquals(1L, chat.apply(request).currentMessages.last().mvuRevision)
+        chat.copy(messageNodes = chat.messageNodes + a.toMessageNode()).reject(request)
+    }
+
+    @Test fun deletingGreetingFloorDoesNotTurnNextAssistantIntoGreeting() {
+        val primary = greetingChat()
+        val ordinary = UIMessage.assistant("later").toMessageNode()
+        val conversation = primary.copy(messageNodes = primary.messageNodes + ordinary)
+        val next = conversation.apply(conversation.deletion(0))
+        assertEquals(ordinary, next.messageNodes.single().projectGreetings(0, listOf("alt")))
+    }
+
+    @Test fun panelReadsOnlyCountOrTargetIdentifiers() {
+        val count = Json.parseToJsonElement(chat.messageRows(null, """{"count":true}""", 1)).jsonObject
+        assertEquals(JsonPrimitive(1), count["count"])
+        assertEquals(JsonPrimitive(second.id.toString()), count["last"])
+        val result = chat.messageRows(null, """{"identities":true,"range":[0]}""", 1)
+        val row = Json.parseToJsonElement(result).jsonObject.getValue("rows").jsonArray.single().jsonObject
+        assertEquals(setOf("message_id","id","swipe_id","swipe_ids"), row.keys)
+        assertEquals(JsonPrimitive(1), row["message_id"])
+        assertEquals(JsonPrimitive(second.id.toString()), row["id"])
+    }
+
+    @Test fun serializedAbsenceAndExplicitClearRemainDistinct() {
+        val cleared = chat.apply(chat.patch(json = "{}"))
+        val restored = Json.decodeFromString<Conversation>(Json.encodeToString(cleared))
+        val row = Json.parseToJsonElement(restored.messageRows(null, """{"range":0}"""))
+            .jsonObject.getValue("rows").jsonArray.single().jsonObject
+        assertEquals("[false,true]", row["variables_present"].toString())
+        assertEquals("[{},{}]", row["variables"].toString())
     }
 }
