@@ -29,6 +29,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.st.runtime.TavernMessagePort
 import me.rerere.rikkahub.ui.components.richtext.MvuStore
 import me.rerere.rikkahub.ui.components.richtext.TrackWebViewPresence
 import me.rerere.ui.webview.WEB_VIEW_ASSET_URL
@@ -74,7 +75,6 @@ fun WebChatSurface(
     frontendScriptsJson: String = "[]",
     onSetVariables: (String) -> Unit = {},
     onSubstituteMacros: (suspend (String) -> String)? = null,
-    onMessagesJson: () -> String = { "[]" },
     nodes: List<me.rerere.rikkahub.data.model.MessageNode> = emptyList(),
     // 消息预览跳转：按消息 id 让页面滚动到对应行
     scrollToMessageId: String? = null,
@@ -83,16 +83,12 @@ fun WebChatSurface(
     // 被原生标题栏与输入栏遮住的区域：页面据此让出上下留白（WebView 本身铺满全
     safeAreaTop: androidx.compose.ui.unit.Dp = 0.dp,
     safeAreaBottom: androidx.compose.ui.unit.Dp = 0.dp,
-    onSetChatMessages: (String) -> Unit = {},
-    onCreateChatMessages: (String) -> Unit = {},
-    onDeleteChatMessages: (String) -> Unit = {},
     onMessageAction: (String) -> Unit = {},
     onOpenImage: (String) -> Unit = {},
     onClipboard: (String) -> Unit = {},
     onHttpRequest: (String, (String) -> Unit) -> Unit = { _, done -> done("{}") },
     onSelectSwipe: (String) -> Unit = {},
-    // MVU 变量写回：卡里的 Mvu.replaceMvuData 按楼层落到消息上
-    onUpdateMvu: (messageId: String, dataJson: String) -> Unit = { _, _ -> },
+    messagePort: TavernMessagePort,
     onWorldbook: (String, (String) -> Unit) -> Unit = { _, done -> done("null") },
     onPersona: (String, (String) -> Unit) -> Unit = { _, done -> done("null") },
     onCharacter: (String, (String) -> Unit) -> Unit = { _, done -> done("null") },
@@ -108,8 +104,6 @@ fun WebChatSurface(
     val iconText: (String) -> String? = { path ->
         if (iconCache.containsKey(path)) iconCache[path] else readCardIcon(assetsManager, path).also { iconCache[path] = it }
     }
-    // MVU 初始变量树：世界书 [initvar] 的 YAML。楼层还没有写回过变量时,
-    // Mvu.getMvuData 用它兜底,状态栏卡不至于拿到一棵空树
     val mvuInitVarsJson = remember(assistant, settings) {
         val userName = settings.displaySetting.userNickname.ifBlank { "user" }
         val entries = settings.lorebooks
@@ -231,7 +225,7 @@ fun WebChatSurface(
         bridge?.onOpenImage = onOpenImage
     }
 
-    key(rendererEpoch) {
+    key(rendererEpoch, messagePort) {
         AndroidView(
             modifier = modifier.fillMaxSize(),
             factory = { context ->
@@ -264,6 +258,7 @@ fun WebChatSurface(
                                 "WebChatSurface",
                                 "renderer crashed=${detail.didCrash()}",
                             )
+                            bridge?.takeIf { it.webView === view }?.webView = null
                             ready = false
                             rendererEpoch += 1
                             return true
@@ -287,6 +282,13 @@ fun WebChatSurface(
                     val localBridge = RikkaNativeBridge()
                     localBridge.webView = this
                     localBridge.pageApi = "webui"
+                    localBridge.messageDefaults = mvuInitVarsJson
+                    val token = kotlin.uuid.Uuid.random().toString()
+                    localBridge.messages = { method, payload ->
+                        if (method == "readMessageRows") messagePort.rows(payload, token)
+                        else messagePort.write(payload, token) { localBridge.webView != null }.toString()
+                    }
+                    tag = localBridge
                     bridge = localBridge
                     addJavascriptInterface(localBridge, "rikkaNative")
                     loadUrl(WEBUI_URL)
@@ -294,6 +296,7 @@ fun WebChatSurface(
                 }
             },
             update = { view ->
+                (view.tag as? RikkaNativeBridge)?.messageDefaults = mvuInitVarsJson
                 val url = view.url
                 if (url.isNullOrEmpty() || url == "about:blank" || url.startsWith("chrome-error")) {
                     view.loadUrl(WEBUI_URL)
@@ -302,8 +305,11 @@ fun WebChatSurface(
             // 页面离开即销毁，避免 WebView 残留在渲染层
             onRelease = { view ->
                 (view.parent as? android.view.ViewGroup)?.removeView(view)
-                bridge = null
-                webViewRef = null
+                (view.tag as? RikkaNativeBridge)?.webView = null
+                if (view === webViewRef) {
+                    bridge = null
+                    webViewRef = null
+                }
                 view.stopLoading()
                 view.removeAllViews()
                 view.destroy()
@@ -338,15 +344,7 @@ fun WebChatSurface(
                 target.lorebookIds.firstNotNullOfOrNull { id -> settings.lorebooks.find { it.id == id }?.name }
             }
             when (method) {
-                "getChatMessages" -> onMessagesJson()
                 "getVariables" -> variablesJson
-                "getMvuData" -> {
-                    val id = payload.trim().trim('"')
-                    val msg = nodes.asSequence()
-                        .flatMap { it.messages.asSequence() }
-                        .firstOrNull { it.id.toString() == id }
-                    msg?.mvuData?.takeIf { it.isNotBlank() } ?: mvuInitVarsJson
-                }
                 "getWorldbookNames" -> {
                     kotlinx.serialization.json.buildJsonArray {
                         settings.lorebooks.forEach { add(kotlinx.serialization.json.JsonPrimitive(it.name)) }
@@ -460,35 +458,8 @@ fun WebChatSurface(
                     job.invokeOnCompletion { }
                 }
 
-                "setChatMessages" -> {
-                    onSetChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
-                }
-
-                "createChatMessages" -> {
-                    onCreateChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
-                }
-
-                "deleteChatMessages" -> {
-                    onDeleteChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
-                }
-
                 "selectSwipe" -> {
                     onSelectSwipe(payload)
-                    bridge?.resolve(requestId, "null")
-                }
-
-                "replaceMvuData" -> {
-                    runCatching {
-                        val obj = kotlinx.serialization.json.Json.parseToJsonElement(payload)
-                            as? kotlinx.serialization.json.JsonObject ?: return@runCatching
-                        val id = (obj["message_id"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-                            ?: return@runCatching
-                        val data = obj["data"] ?: return@runCatching
-                        onUpdateMvu(id, data.toString())
-                    }
                     bridge?.resolve(requestId, "null")
                 }
 

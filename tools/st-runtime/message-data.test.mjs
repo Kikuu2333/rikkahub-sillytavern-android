@@ -1,0 +1,727 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { getChatMessages, setChatMessages, setChatMessage } from '../../app/src/main/assets/st-runtime/shims/chat-shims.js';
+import { getVariables, replaceVariables, updateVariablesWith } from '../../app/src/main/assets/st-runtime/shims/variable-shims.js';
+import { createMessageApi } from '../../app/src/main/assets/st-runtime/shims/message-data.js';
+
+const message = { type: 'message', message_id: 0 };
+
+// This bridge only records requests and supplies immutable native projections.
+// Validation, storage and session races are tested against Kotlin production code.
+function fixture(t, count = 2) {
+    const before = globalThis.window;
+    const requests = [], reads = [];
+    const raw = {
+        id: 'node', message_id: 0, swipe_id: count - 1, name: 'character', is_system: false,
+        swipes: ['first', 'second'].slice(0, count), mes: count === 1 ? 'first' : 'second',
+        swipe_ids: ['a', 'b'].slice(0, count), revisions: ['0', '4'].slice(0, count),
+        variables: [{ nested: { a: 1 } }, { b: 2 }].slice(0, count),
+    };
+    const source = { token: '1', snapshot: { chat: 'A', rows: [raw], offset: 0 } };
+    const bridge = {
+        readMessageRows(request) { reads.push(JSON.parse(request)); return JSON.stringify(source); },
+        commitMessageRows(request) { requests.push(JSON.parse(request)); return true; },
+    };
+    const api = createMessageApi(bridge);
+    globalThis.window = {
+        RikkaBridge: bridge, __rikkaMessages: api, SillyTavern: { getContext: () => ({ chat: [raw] }) },
+    };
+    t.after(() => { globalThis.window = before; });
+    return { raw, source, bridge, reads, requests, last: () => requests.at(-1).patches[0] };
+}
+
+test('A01 single swipe and direct JSR share a target', async t => {
+    const f = fixture(t, 1);
+    assert.deepEqual(getChatMessages(0)[0].data, getVariables(message));
+    replaceVariables({ x: 3 }, message);
+    const direct = f.last();
+    await setChatMessage({ data: { x: 3 } }, 0);
+    assert.deepEqual(f.last(), direct);
+    assert.deepEqual(direct.changes, [{ id: 'a', revision: '0', value: { x: 3 } }]);
+});
+
+test('A02/A03 selected data and all swipe values have independent references', async t => {
+    const f = fixture(t);
+    const [regular] = getChatMessages(0);
+    const [swiped] = getChatMessages(0, { include_swipes: true });
+    assert.deepEqual(regular.data, { b: 2 });
+    assert.deepEqual(swiped.swipes_data, f.raw.variables);
+    regular.data.b = 9;
+    swiped.swipes_data[0].nested.a = 3;
+    assert.equal(regular.swipes_data[1].b, 2);
+    assert.equal(f.raw.variables[0].nested.a, 1);
+    await setChatMessages([{ message_id: 0, swipes_data: [{ a: 3 }, { b: 5 }] }]);
+    assert.deepEqual(f.last().changes.map(c => c.value), [{ a: 3 }, { b: 5 }]);
+});
+
+test('A04/A18 stale full array never echoes the untouched selected branch', async t => {
+    const f = fixture(t);
+    const [snapshot] = getChatMessages(0, { include_swipes: true });
+    f.raw.variables[1] = { concurrent: true };
+    f.raw.revisions[1] = '5';
+    snapshot.swipes_data[0].new = true;
+    await setChatMessages([snapshot]);
+    assert.deepEqual(f.last().changes.map(c => c.id), ['a']);
+    assert.deepEqual(f.last().edits, {});
+    await setChatMessages([{ message_id: 0, swipes_data: [, { sparse: 1 }] }]);
+    assert.deepEqual(f.last().changes, [{ id: 'b', revision: '5', value: { sparse: 1 } }]);
+});
+
+test('A05 selected index changes and projection refetch', async t => {
+    const f = fixture(t);
+    await setChatMessages([{ message_id: 0, swipe_id: 0 }]);
+    assert.deepEqual(f.last().edits, { swipe_id: 0 });
+    assert.deepEqual(f.last().changes, []);
+    f.raw.swipe_id = 0;
+    assert.deepEqual(getChatMessages(0)[0].data, { nested: { a: 1 } });
+    assert.deepEqual(getVariables(message), { nested: { a: 1 } });
+});
+
+test('A06 omitted, empty object, null, short array, clear all, invalid input', async t => {
+    const f = fixture(t);
+    for (const [fields, ids] of [
+        [{}, []], [{ data: undefined }, []], [{ data: {} }, ['b']], [{ data: null }, ['b']],
+        [{ swipes_data: [null] }, ['a']], [{ swipes_data: [] }, ['a', 'b']],
+    ]) {
+        await setChatMessages([{ message_id: 0, ...fields }]);
+        assert.deepEqual(f.last().changes.map(c => c.id), ids);
+        assert.ok(f.last().changes.every(c => Object.keys(c.value).length === 0));
+    }
+    for (const fields of [{ data: [] }, { swipes_data: {} }, { swipes_data: [{}, {}, {}] }]) {
+        await assert.rejects(setChatMessages([{ message_id: 0, ...fields }]));
+    }
+    f.source.snapshot.rows = [];
+    await assert.rejects(setChatMessages([{ message_id: 7, data: {} }]));
+});
+
+test('A07 JSR normal-message branch wins even across duplicate floor patches', async t => {
+    const f = fixture(t);
+    await setChatMessages([{ message_id: 0, swipe_id: 0, swipes_data: [{ lost: 1 }] },
+        { message_id: 0, data: { chosen: 1 } }]);
+    assert.deepEqual(f.last().changes, [{ id: 'b', revision: '4', value: { chosen: 1 } }]);
+    assert.deepEqual(f.last().edits, {});
+});
+
+test('A08 actual bundle call shape carries schema and non-selected variables', async t => {
+    const f = fixture(t);
+    const [floor] = getChatMessages(0, { include_swipes: true });
+    const values = await Promise.all(floor.swipes.map(async (_, i) => ({
+        ...floor.swipes_data[i], stat_data: { index: i }, schema: { type: 'object' },
+    })));
+    await setChatMessages([{ message_id: 0, swipes_data: values }], { refresh: 'none' });
+    assert.deepEqual(f.last().changes.map(c => c.value), values);
+    assert.equal(f.reads.length, 1);
+});
+
+test('A09/A15 panel own UUID and web hidden prefix', t => {
+    const f = fixture(t);
+    f.raw.message_id = 3;
+    f.source.snapshot.offset = 3;
+    const panel = createMessageApi(f.bridge, () => true, () => 'node');
+    assert.deepEqual(panel.getVariables({ type: 'message' }), { b: 2 });
+    assert.deepEqual(f.reads[0], { self: 'node' });
+    assert.equal(panel.getChatMessages(0)[0].message_id, 0);
+    panel.replaceVariables({}, { type: 'message' });
+    assert.equal(f.last().message_id, 3);
+    assert.equal(f.requests[0].chat, 'A');
+});
+
+test('A11–A16 async updater keeps source, binding, node, branch and revision', async t => {
+    const f = fixture(t);
+    const pending = updateVariablesWith(async v => ({ ...v, late: true }), message);
+    f.source.token = '3';
+    f.source.snapshot.chat = 'B';
+    f.raw.id = 'replacement';
+    f.raw.swipe_ids[1] = 'c';
+    await pending;
+    assert.equal(f.requests[0].chat, 'A');
+    assert.equal(f.requests[0].token, '1');
+    assert.equal(f.last().node, 'node');
+    assert.deepEqual(f.last().changes, [{ id: 'b', revision: '4', value: { b: 2, late: true } }]);
+});
+
+test('A17 removed iframe rejects saved functions and async continuation', async t => {
+    const f = fixture(t);
+    const source = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
+    const start = source.indexOf('window.__rikkaFrameMessages =');
+    const body = source.slice(start, source.indexOf('\n};', start) + 3);
+    const th = { updateVariablesWith, replaceVariables };
+    Function('createMessageApi', 'TavernHelper', 'panelKey', 'reflectMessageWrites', body)(
+        createMessageApi, th, () => null, () => {});
+    let alive = true;
+    const owned = window.__rikkaFrameMessages(() => alive);
+    const pending = owned.updateVariablesWith(async v => v, message);
+    alive = false;
+    assert.throws(() => owned.replaceVariables({}, message), /Expired/);
+    await assert.rejects(pending, /Expired/);
+    assert.equal(f.requests.length, 0);
+});
+
+test('A19 stale bridge rejection is observable', async t => {
+    const f = fixture(t);
+    f.bridge.commitMessageRows = () => false;
+    await assert.rejects(setChatMessages([{ message_id: 0, data: {} }]), /Stale/);
+    assert.throws(() => replaceVariables({}, message), /Stale/);
+});
+
+test('A24 ordinary text edits do not synthesize variable updates', async t => {
+    const f = fixture(t);
+    await setChatMessage('plain', 0);
+    assert.deepEqual(f.last().edits, { mes: 'plain' });
+    assert.deepEqual(f.last().changes, []);
+});
+
+test('A12/A14 creation anchors and new swipes carry data without borrowed UUIDs', async t => {
+    const f = fixture(t);
+    await window.__rikkaMessages.createChatMessages([{ message: 'new', data: { inserted: true } }], { insert_before: 0 });
+    assert.equal(f.requests[0].before, 'node');
+    assert.deepEqual(f.requests[0].inserts[0].data, { inserted: true });
+    await setChatMessages([{ message_id: 0, swipes: ['first', 'second', 'new'], swipes_data: [, , { new: 3 }] }]);
+    assert.deepEqual(f.last().changes, []);
+    assert.deepEqual(f.last().newVariables, { 2: { new: 3 } });
+});
+
+test('A17/A18 whole-page card captures its own UUID and invalidates on removal', async t => {
+    const f = fixture(t);
+    const source = readFileSync(new URL('../../app/src/main/assets/webui/app.js', import.meta.url), 'utf8');
+    const from = source.indexOf('  const original = { ...tavernApi };');
+    const code = source.slice(from, source.indexOf('  window.TavernHelper = window.TavernHelper', from));
+    Function('tavernApi', 'createMessageApi', 'messageBridge', 'pageMessages', 'optionScope', code)(
+        {}, createMessageApi, f.bridge, window.__rikkaMessages, o => o?.type);
+    let connected = true;
+    const bound = window.__messageMethods('b', () => connected);
+    const option = { type: 'message' };
+    assert.deepEqual(bound.getVariables(option), { b: 2 });
+    assert.deepEqual(f.reads[0], { self: 'b' });
+    bound.replaceVariables({ card: 1 }, option);
+    assert.equal(f.requests[0].owner, 'b');
+    assert.equal(f.last().changes[0].id, 'b');
+    const pending = bound.updateVariablesWith(async old => old, option);
+    connected = false;
+    await assert.rejects(pending, /Expired/);
+});
+
+test('A20 raw ST save commits just the changed branch synchronously, with the original token', t => {
+    const f = fixture(t);
+    const source = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
+    const section = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+    const code = section('let chatFingerprintParts =', 'function pullMetadata()') +
+        section('function saveChat() {', 'function saveMetadataDebounced()') +
+        'return {pullChat, saveChat};';
+    const state = {};
+    const raw = Function('state', 'callBridge', 'createMessageApi', 'safeWarn', code)(
+        state, (method, arg) => f.bridge[method](arg), createMessageApi, assert.fail);
+    raw.pullChat(true);
+    state.chat[0].variables[0].nested.a = 5;
+    f.source.token = '3';
+    raw.saveChat();
+    assert.equal(f.requests[0].token, '1');
+    assert.deepEqual(f.last().changes, [{ id: 'a', revision: '0', value: { nested: { a: 5 } } }]);
+    raw.saveChat();
+    assert.equal(f.requests.length, 1);
+});
+
+test('A11/A19 duplicate rows cannot smuggle an expired patch into a fresh snapshot', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0);
+    old.data = { stale: true };
+    f.raw.id = 'replacement';
+    const [fresh] = getChatMessages(0, { include_swipes: true });
+    await assert.rejects(setChatMessages([old, fresh]), /Mixed message snapshots/);
+    assert.equal(f.requests.length, 0);
+    await setChatMessages([{ message_id: '0', data: { current: true } }]);
+    assert.equal(f.last().node, 'replacement');
+});
+
+test('A11 replaceVariables keeps the stamp when a caller builds a fresh object from a read', t => {
+    const f = fixture(t);
+    const data = getVariables(message);
+    f.raw.id = 'other';
+    f.raw.swipe_ids[1] = 'replacement';
+    replaceVariables({ ...data, edited: 1 }, message);
+    assert.equal(f.last().node, 'node');
+    assert.equal(f.last().changes[0].id, 'b');
+    assert.equal(f.reads.length, 1);
+});
+
+for (const id of [1, -1]) test('P01 data inheritance resolves explicit target ' + id, async t => {
+    const f = fixture(t);
+    const [source] = getChatMessages(0);
+    f.source.snapshot.rows = [{ ...f.raw, message_id: 1, id: 'next', swipe_ids: ['c', 'd'] }];
+    await setChatMessages([{ message_id: id, data: source.data }]);
+    assert.equal(f.last().node, 'next');
+    assert.equal(f.last().changes[0].id, 'd');
+    assert.deepEqual(f.last().changes[0].value, { b: 2 });
+});
+
+test('P01 concurrent MVU initialization loses provenance after floor reuse', async t => {
+    const f = fixture(t);
+    const [first] = getChatMessages(0, { include_swipes: true });
+    const pending = Promise.all(first.swipes.map(async (_, i) => ({
+        ...first.swipes_data[i], schema: {}, stat_data: { i },
+    })));
+    f.raw.id = 'replacement';
+    f.raw.swipe_ids = ['c', 'd'];
+    getChatMessages(0, { include_swipes: true });
+    await assert.rejects(setChatMessages([{ message_id: 0, swipes_data: await pending }]));
+    assert.equal(f.requests.length, 0);
+});
+
+function rawChat(t) {
+    const f = fixture(t);
+    const source = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
+    const section = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
+    const code = section('let chatFingerprintParts =', 'function pullMetadata()') +
+        section('function saveChat() {', 'function saveMetadataDebounced()') +
+        'return {pullChat, saveChat};';
+    const state = {}, warnings = [];
+    const api = Function('state', 'callBridge', 'createMessageApi', 'safeWarn', code)(
+        state, (method, arg) => f.bridge[method](arg), createMessageApi, msg => warnings.push(msg));
+    api.pullChat(true);
+    state.chat[0].variables[0].nested.a = 8;
+    return { ...f, ...api, state, warnings };
+}
+
+test('P02 API success acknowledges only its own swipe', t => {
+    const f = rawChat(t);
+    replaceVariables({ selected: 1 }, message);
+    f.saveChat();
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.last().changes, [{ id: 'a', revision: '0', value: { nested: { a: 8 } } }]);
+});
+
+test('P02 failed save and refresh preserve dirty data with original revision', t => {
+    const f = rawChat(t);
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = () => false;
+    f.saveChat();
+    f.raw.revisions[0] = '9';
+    f.raw.variables[0] = { other: 4 };
+    f.pullChat(true);
+    f.bridge.commitMessageRows = commit;
+    f.saveChat();
+    assert.equal(f.warnings.length, 1);
+    assert.deepEqual(f.last().changes, [{ id: 'a', revision: '0', value: { nested: { a: 8 } } }]);
+});
+
+test('P02 API content refresh preserves unsaved ST branches and fields', async t => {
+    const f = rawChat(t);
+    f.state.chat[0].name = 'local';
+    f.raw.mes = 'remote edit';
+    await setChatMessages([{ message_id: 0, message: 'edited' }]);
+    f.saveChat();
+    assert.equal(f.last().edits.name, 'local');
+    assert.equal(f.last().changes[0].value.nested.a, 8);
+});
+
+test('P05 delete validates observed identity and live binding on the whole-page card', async t => {
+    const f = fixture(t);
+    const source = readFileSync(new URL('../../app/src/main/assets/webui/app.js', import.meta.url), 'utf8');
+    const from = source.indexOf('  const original = { ...tavernApi };');
+    const code = source.slice(from, source.indexOf('  window.TavernHelper = window.TavernHelper', from));
+    Function('tavernApi', 'createMessageApi', 'messageBridge', 'pageMessages', 'optionScope', code)(
+        {}, createMessageApi, f.bridge, window.__rikkaMessages, o => o?.type);
+    let alive = true;
+    const card = window.__messageMethods('b', () => alive);
+    card.getChatMessages(0);
+    const expired = Promise.resolve().then(() => card.deleteChatMessages([0]));
+    alive = false;
+    await assert.rejects(expired, /Expired/);
+    const other = window.__messageMethods('b', () => true);
+    other.getChatMessages(0);
+    f.raw.id = 'new';
+    await assert.rejects(other.deleteChatMessages([0]), /Stale/);
+    f.raw.id = 'node';
+    f.source.token = '3';
+    await assert.rejects(other.deleteChatMessages(0), /Stale/);
+    assert.equal(f.requests.length, 0);
+    const current = window.__messageMethods('b', () => true);
+    await current.deleteChatMessages(0);
+    assert.equal(f.requests[0].delete, true);
+    assert.equal(f.requests[0].owner, 'b');
+    assert.equal(f.last().node, 'node');
+});
+
+test('P06 cold Panel uses count and targeted identities without a local chat', async t => {
+    const f = fixture(t);
+    const { getLastMessageId } = await import('../../app/src/main/assets/st-runtime/shims/util-shims.js');
+    const { deleteChatMessages, rotateChatMessages } = await import('../../app/src/main/assets/st-runtime/shims/chat-shims.js');
+    window.SillyTavern.getContext = () => ({ chat: [] });
+    f.source.snapshot.count = 2;
+    f.source.snapshot.last = 'second';
+    assert.equal(getLastMessageId(), 1);
+    replaceVariables({ x: 1 }, message);
+    assert.equal(getLastMessageId(), 1);
+    f.source.snapshot.rows.push({ ...f.raw, id: 'second', message_id: 1 });
+    await rotateChatMessages(0, -1, 2);
+    assert.equal(f.requests.at(-1).rotate, 1);
+    assert.equal(getLastMessageId(), 1);
+    f.source.snapshot.chat = 'B';
+    await assert.rejects(deleteChatMessages([1]), /Stale/);
+    assert.ok(f.reads.every(q => q.count || q.identities || q.range === 0));
+});
+
+test('P07 YAML preview only for absent variables, explicit clear and saved state survive reads', t => {
+    const f = fixture(t);
+    const yaml = { stat_data: { v: 1 } };
+    f.bridge.messageDefaults = () => yaml;
+    f.raw.variables[1] = {};
+    f.raw.variables_present = [true, false];
+    const api = window.__rikkaMessages;
+    const preview = api.getMvuData(message);
+    assert.deepEqual(preview, yaml);
+    preview.stat_data.v = 9;
+    assert.equal(yaml.stat_data.v, 1);
+    assert.deepEqual(api.getVariables(message), {});
+    assert.equal(f.requests.length, 0);
+    api.replaceVariables({}, message);
+    assert.deepEqual(f.last().changes[0].value, {});
+    f.raw.variables_present[1] = true;
+    assert.deepEqual(api.getMvuData(message), {});
+    f.raw.variables[1] = { saved: 4 };
+    assert.deepEqual(createMessageApi(f.bridge).getMvuData(message), { saved: 4 });
+});
+
+test('P01 copying swipes_data inherits values on destination IDs, including explicit empty', async t => {
+    const f = fixture(t);
+    f.raw.variables[0] = {};
+    const [source] = getChatMessages(0, { include_swipes: true });
+    f.source.snapshot.rows = [{ ...f.raw, message_id: 1, id: 'destination', swipe_ids: ['c', 'd'] }];
+    await setChatMessages([{ message_id: 1, swipes_data: source.swipes_data }]);
+    assert.deepEqual(f.last().changes.map(c => c.id), ['c', 'd']);
+    assert.equal(f.last().node, 'destination');
+});
+
+test('P01 stamped MVU read stays bound when a second read observes another node', async t => {
+    const f = fixture(t);
+    const [stale] = getChatMessages(0, { include_swipes: true });
+    f.raw.id = 'replacement';
+    getChatMessages(0);
+    stale.swipes_data[0].x = 1;
+    f.bridge.commitMessageRows = request => {
+        const node = JSON.parse(request).patches[0].node;
+        assert.equal(node, 'node');
+        return node === f.raw.id;
+    };
+    await assert.rejects(setChatMessages([stale]), /Stale/);
+});
+
+test('P05 old iframe cannot call deletion after removal or retarget a negative ID', async t => {
+    const f = fixture(t);
+    const { deleteChatMessages } = await import('../../app/src/main/assets/st-runtime/shims/chat-shims.js');
+    const source = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
+    const start = source.indexOf('window.__rikkaFrameMessages =');
+    const body = source.slice(start, source.indexOf('\n};', start) + 3);
+    Function('createMessageApi', 'TavernHelper', 'panelKey', 'reflectMessageWrites', body)(
+        createMessageApi, { getChatMessages, deleteChatMessages }, () => null, () => {});
+    let active = true;
+    const api = window.__rikkaFrameMessages(() => active);
+    api.getChatMessages(-1);
+    f.raw.id = 'replacement';
+    await assert.rejects(api.deleteChatMessages([-1]), /Stale/);
+    active = false;
+    assert.throws(() => api.deleteChatMessages([0]), /Expired/);
+    assert.equal(f.requests.length, 0);
+});
+
+test('P01/P05 deleting a read floor invalidates a pending reconstructed swipe array', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    const [old] = api.getChatMessages(0, { include_swipes: true });
+    const pending = Promise.all(old.swipes_data.map(async v => ({ ...v, schema: {} })));
+    await api.deleteChatMessages([0]);
+    f.raw.id = 'reused';
+    api.getChatMessages(0);
+    await assert.rejects(api.setChatMessages([{ message_id: 0, swipes_data: await pending }]), /Ambiguous/);
+    assert.equal(f.requests.length, 1);
+});
+
+test('R01 pending A text never follows an API switch to B', async t => {
+    const f = rawChat(t);
+    Object.assign(f.raw, { swipe_id: 0, mes: 'first' });
+    f.pullChat(true);
+    f.state.chat[0].mes = 'edited A';
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = request => {
+        Object.assign(f.raw, { swipe_id: 1, mes: 'second' });
+        return commit(request);
+    };
+    await setChatMessages([{ message_id: 0, swipe_id: 1 }], { refresh: 'none' });
+    f.saveChat();
+    assert.equal(f.last().edits.mes, undefined);
+    assert.equal(f.last().changes[0].id, 'a');
+    assert.match(f.warnings[0], /Rejected/);
+});
+
+async function initialize(row) {
+    const swipes_data = await Promise.all(row.swipes.map(async (_, i) => ({
+        ...structuredClone(row.swipes_data[i]), schema: {}, stat_data: { i },
+    })));
+    return setChatMessages([{ message_id: 0, swipes_data }]);
+}
+
+test('R02 MVU initialization after observing a new revision keeps fresh evidence', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0, { include_swipes: true });
+    f.raw.variables[1].b = 3;
+    f.raw.revisions[1] = '5';
+    const [fresh] = getChatMessages(0, { include_swipes: true });
+    await initialize(fresh);
+    assert.equal(f.last().changes[1].revision, '5');
+    await assert.rejects(initialize(old));
+    assert.equal(f.requests.length, 1);
+});
+
+test('R02 stamped rebind of a replaced floor permits deletion', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0);
+    f.raw.id = 'next';
+    f.raw.swipe_ids = ['c', 'd'];
+    const [fresh] = getChatMessages(0);
+    fresh.data.v = 1;
+    await setChatMessages([fresh]);
+    await window.__rikkaMessages.deleteChatMessages([0]);
+    assert.equal(f.last().node, 'next');
+    await assert.rejects(initialize(old));
+});
+
+for (const [action, ids, selected] of [
+    ['delete', ['a'], 0], ['append', ['a', 'b', 'c'], 1], ['reorder', ['b', 'a'], 1],
+]) test('R01 rejects branch content on ' + action + ' while following variable UUID', t => {
+    const f = rawChat(t);
+    const row = f.state.chat[0];
+    Object.assign(row, { mes: 'edit', name: 'nick', is_system: true });
+    row.swipes[0] = 'dirty';
+    const swipes = ids.map(id => ({ a: 'first', b: 'second', c: 'third' })[id]);
+    Object.assign(f.raw, { swipe_ids: ids, swipe_id: selected, mes: swipes[selected], swipes,
+        variables: ids.map(() => ({})), revisions: ids.map(() => '0') });
+    f.pullChat(true);
+    f.saveChat();
+    assert.deepEqual(f.last().edits, {});
+    assert.equal(f.last().changes[0].id, 'a');
+    assert.equal(f.warnings.length, 4);
+});
+
+test('R01 conflicting remote text rejects only the pending text on refresh', t => {
+    const f = rawChat(t);
+    Object.assign(f.state.chat[0], { mes: 'local', name: 'nick' });
+    f.raw.mes = f.raw.swipes[1] = 'remote';
+    f.pullChat(true);
+    f.saveChat();
+    assert.deepEqual(f.last().edits, { name: 'nick' });
+    assert.deepEqual(f.last().expected, { name: null });
+    assert.match(f.warnings[0], /mes/);
+    assert.equal(f.state.chat[0].mes, 'remote');
+});
+
+test('R01 pending selection and swipe texts reject conflicting JSR refresh', async t => {
+    const f = rawChat(t);
+    f.state.chat[0].swipe_id = 0;
+    f.state.chat[0].swipes[0] = 'mine';
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = request => {
+        f.raw.swipes[0] = 'remote';
+        return commit(request);
+    };
+    await setChatMessages([{ message_id: 0, swipes: ['remote', 'second'] }]);
+    f.saveChat();
+    assert.deepEqual(f.last().edits, { swipe_id: 0 });
+    assert.match(f.warnings[0], /swipes/);
+});
+
+test('R01 direct mixed selection cannot redirect name, hidden or text', t => {
+    const f = rawChat(t);
+    Object.assign(f.state.chat[0], { swipe_id: 0, name: 'local', is_system: true, mes: 'edit' });
+    f.saveChat();
+    assert.deepEqual(f.last().edits, { swipe_id: 0 });
+    assert.ok(f.warnings.length >= 3);
+});
+
+test('R01 failed raw content save retains its original compare value', t => {
+    const f = rawChat(t);
+    f.state.chat[0].mes = 'local';
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = req => { commit(req); return false; };
+    f.saveChat();
+    f.pullChat(true);
+    f.saveChat();
+    assert.deepEqual(f.requests[0], f.requests[1]);
+    assert.deepEqual(f.last().expected, { mes: 'second' });
+    assert.equal(f.last().selected, 1);
+});
+
+test('R02 consecutive fresh reads and rebuilt writes after a remote update', async t => {
+    const f = fixture(t);
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = req => {
+        const ok = commit(req);
+        for (const change of f.last().changes) {
+            const i = f.raw.swipe_ids.indexOf(change.id);
+            f.raw.variables[i] = change.value;
+            f.raw.revisions[i] = String(+change.revision + 1);
+        }
+        return ok;
+    };
+    const read = () => getChatMessages(0, { include_swipes: true })[0];
+    await initialize(read());
+    const old = read();
+    f.raw.variables[1].b = 4;
+    f.raw.revisions[1] = '6';
+    await initialize(read());
+    await initialize(read());
+    read();
+    await assert.rejects(initialize(old), /Ambiguous/);
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.raw.variables[1].b, 4);
+});
+
+test('R02 explicit clear requires stamped recovery and rejects detached legacy values', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0);
+    f.raw.variables[1] = {};
+    f.raw.revisions[1] = '5';
+    const [fresh] = getChatMessages(0, { include_swipes: true });
+    await assert.rejects(initialize(old), /Ambiguous/);
+    fresh.swipes_data[1].confirmed = true;
+    await setChatMessages([fresh]);
+    assert.equal(f.last().changes[0].revision, '5');
+    await assert.rejects(initialize(old), /Ambiguous/);
+});
+
+test('R02 failed rebind retains last address, success protects replacement against another reuse', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: 'node' });
+    api.getLastMessageId();
+    api.getChatMessages(-1);
+    f.raw.id = 'new';
+    const [fresh] = api.getChatMessages(-1);
+    fresh.data.answer = 42;
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = () => false;
+    await assert.rejects(api.setChatMessages([fresh]), /Stale/);
+    await assert.rejects(api.deleteChatMessages([-1]), /Stale/);
+    f.bridge.commitMessageRows = commit;
+    await api.setChatMessages([fresh]);
+    f.raw.id = 'newer';
+    await assert.rejects(api.deleteChatMessages([0]), /Stale/);
+    f.raw.id = 'new';
+    await api.deleteChatMessages([-1]);
+    assert.equal(f.last().node, 'new');
+});
+
+test('R02 refreshed selection on the same node does not block rotation', t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    api.getChatMessages(0);
+    f.raw.swipe_id = 0;
+    api.getChatMessages(0);
+    Object.assign(f.source.snapshot, { count: 2, last: 'other' });
+    f.source.snapshot.rows.push({ ...f.raw, id: 'other', message_id: 1 });
+    api.rotate(0, 1, 2);
+    assert.equal(f.requests[0].rotate, 1);
+});
+
+test('R02 a post-commit lookup discovering a different occupant cannot auto-rebind', async t => {
+    const f = fixture(t);
+    await setChatMessages([{ message_id: 0, data: { v: 1 } }]);
+    f.raw.id = 'replacement';
+    f.raw.swipe_ids = ['x', 'y'];
+    await assert.rejects(setChatMessages([{ message_id: 0, swipes_data: [{ old: true }, {}] }]), /Ambiguous/);
+    assert.equal(f.requests.length, 1);
+});
+
+test('R01 removing a whole dirty node reports the rejected edit', t => {
+    const f = rawChat(t);
+    f.state.chat[0].mes = 'local';
+    f.source.snapshot.rows = [];
+    f.pullChat(true);
+    f.saveChat();
+    assert.equal(f.requests.length, 0);
+    assert.match(f.warnings[0], /deleted node/);
+});
+
+function revisionFixture(t) {
+    const f = fixture(t);
+    Object.assign(f.raw, { swipe_id: 0, mes: 'first', variables: [{ x: 1 }, { y: 2 }], revisions: ['0', '0'] });
+    const record = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = request => {
+        record(request);
+        for (const { id, revision, value } of f.last().changes) {
+            const i = f.raw.swipe_ids.indexOf(id);
+            assert.equal(revision, f.raw.revisions[i]);
+            f.raw.variables[i] = value;
+            f.raw.revisions[i] = String(+revision + 1);
+        }
+        return true;
+    };
+    const api = window.__rikkaMessages;
+    const read = () => api.getChatMessages(0, { include_swipes: true })[0];
+    const detach = () => read().swipes_data.map(v => ({ ...v, schema: {} }));
+    const submit = swipes_data => api.setChatMessages([{ message_id: 0, swipes_data }]);
+    return { ...f, api, read, detach, submit };
+}
+
+for (const reread of [true, false]) test('R02.1 old clone after local write, reread=' + reread, async t => {
+    const f = revisionFixture(t);
+    const detached = f.detach();
+    f.api.replaceVariables({ x: 999 }, { message_id: 0 });
+    if (reread) f.read();
+    await assert.rejects(f.submit(detached), /Ambiguous/);
+    assert.deepEqual(f.raw.variables, [{ x: 999 }, { y: 2 }]);
+    assert.deepEqual(f.raw.revisions, ['1', '0']);
+    assert.equal(f.requests.length, 1);
+});
+
+test('R02.1 successive writes preserve guards across implicit reads and remote changes', async t => {
+    const f = revisionFixture(t);
+    const first = f.detach();
+    f.api.replaceVariables({ x: 5 }, message);
+    const second = f.detach();
+    f.api.replaceVariables({ x: 6 }, message);
+    f.raw.variables[1] = { y: 20 };
+    f.raw.revisions[1] = '1';
+    f.api.replaceVariables({ x: 999 }, message);
+    await assert.rejects(f.submit(first), /Ambiguous/);
+    await assert.rejects(f.submit(second), /Ambiguous/);
+    assert.deepEqual(f.raw.variables, [{ x: 999 }, { y: 20 }]);
+    await initialize(f.read());
+    await initialize(f.read());
+    await initialize(f.read());
+    const fresh = f.read();
+    fresh.swipes_data[0] = { x: 42 };
+    await f.api.setChatMessages([fresh]);
+    assert.deepEqual(f.raw.variables[0], { x: 42 });
+    await f.api.deleteChatMessages([0]);
+    assert.equal(f.requests.at(-1).delete, true);
+});
+
+test('R02.1 local clear cannot be undone by a detached clone', async t => {
+    const f = revisionFixture(t);
+    const old = f.detach();
+    f.api.replaceVariables({}, message);
+    await assert.rejects(f.submit(old), /Ambiguous/);
+    assert.deepEqual(f.raw.variables[0], {});
+});
+
+test('R02.1 implicit relative lookup respects the absolute guard after a local write', async t => {
+    const f = revisionFixture(t);
+    const old = f.detach();
+    f.api.replaceVariables({ x: 999 }, message);
+    await assert.rejects(f.api.setChatMessages([{ message_id: -1, swipes_data: old }]), /Ambiguous/);
+    assert.equal(f.raw.variables[0].x, 999);
+});
+
+test('R02.1 remote change between local acknowledgement and implicit read protects both branches', async t => {
+    const f = revisionFixture(t);
+    const old = f.detach();
+    f.api.replaceVariables({ x: 999 }, message);
+    f.raw.variables[1].y = 20;
+    f.raw.revisions[1] = '1';
+    old[0].x = 999;
+    await assert.rejects(f.submit(old), /Ambiguous/);
+    assert.equal(f.raw.variables[1].y, 20);
+    await f.submit(f.detach());
+    assert.equal(f.raw.variables[1].y, 20);
+});

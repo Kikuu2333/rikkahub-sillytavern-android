@@ -18,6 +18,7 @@ import * as shimConstants from './shims/constants.js';
 import * as shimEvent from './shims/event-shims.js';
 import * as shimVariable from './shims/variable-shims.js';
 import * as shimChat from './shims/chat-shims.js';
+import { createMessageApi } from './shims/message-data.js';
 import * as shimLorebook from './shims/lorebook-shims.js';
 import * as shimButton from './shims/button-shims.js';
 import * as shimUtil from './shims/util-shims.js';
@@ -915,6 +916,87 @@ const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
 // 聊天内容指纹（diff 出被 JS 侧修改过的楼层；JSR setChatMessages / MVU saveChat 写路径）
 let chatFingerprintParts = [];
+let rawSource;
+const variableSnapshots = new WeakMap();
+
+function rememberVariables(raw) {
+    variableSnapshots.set(raw, raw.variables.map(value => JSON.stringify(value)));
+}
+
+const contentFields = ['mes', 'swipes', 'swipe_id', 'is_system', 'name'];
+const sameList = (a, b) => Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+function changedFields(raw, base) {
+    return contentFields.filter(k => k === 'swipes' ? !sameList(raw.swipes, base.swipes) : raw[k] !== base[k]);
+}
+
+// Pending ST fields belong to the original selected branch and ordered UUIDs.
+// Discard conflicts explicitly, without acknowledging unrelated variable writes.
+function mergeFreshRow(raw, fresh, confirmed = {}) {
+    const old = variableSnapshots.get(raw);
+    const next = variableSnapshots.get(fresh);
+    const base = chatFingerprintParts[raw.message_id];
+    const fingerprint = chatFingerprintPart(fresh);
+    const sameTarget = raw.id === base.id && fresh.id === base.id &&
+        sameList(raw.swipe_ids, base.ids) && sameList(fresh.swipe_ids, base.ids) &&
+        fresh.swipe_id === base.swipe_id;
+    for (const field of changedFields(raw, base)) {
+        if (field in confirmed && JSON.stringify(confirmed[field]) === JSON.stringify(raw[field])) continue;
+        if (!sameTarget || field in confirmed ||
+            (field === 'swipes' ? !sameList(fingerprint.swipes, base.swipes) : fingerprint[field] !== base[field]) ||
+            (field === 'name' && fingerprint.stored_name !== base.stored_name)) {
+            safeWarn('Rejected stale ST edit: ' + field);
+            continue;
+        }
+        fresh[field] = raw[field];
+    }
+    base.ids.forEach((id, i) => {
+        if (old[i] === JSON.stringify(raw.variables[i])) return;
+        const pos = fresh.swipe_ids.indexOf(id);
+        if (pos < 0) return;
+        fresh.variables[pos] = raw.variables[i];
+        fresh.revisions[pos] = raw.revisions[i];
+        next[pos] = old[i];
+    });
+    return fingerprint;
+}
+
+function reflectMessageWrites(patches, rotate) {
+    if (rotate) {
+        if (!window.RikkaPanel) pullChat(true);
+        return;
+    }
+    for (const patch of patches) {
+        const raw = state.chat[patch.message_id];
+        if (!raw || raw.id !== patch.node) continue;
+        const old = variableSnapshots.get(raw);
+        for (const change of patch.changes) {
+            const i = raw.swipe_ids.indexOf(change.id);
+            if (i < 0 || raw.revisions[i] !== change.revision) continue;
+            old[i] = JSON.stringify(change.value);
+            raw.variables[i] = JSON.parse(old[i]);
+            raw.revisions[i] = String(Number(change.revision) + 1);
+        }
+        if (!Object.keys(patch.edits).length) continue;
+        const reply = JSON.parse(callBridge('readMessageRows', JSON.stringify({ range: patch.message_id })) || 'null');
+        const fresh = reply?.snapshot.rows[0];
+        if (fresh?.id !== raw.id || reply.token !== rawSource?.token || reply.snapshot.chat !== rawSource?.chat) continue;
+        rememberVariables(fresh);
+        chatFingerprintParts[patch.message_id] = mergeFreshRow(raw, fresh, patch.edits);
+        Object.assign(raw, fresh);
+        variableSnapshots.set(raw, variableSnapshots.get(fresh));
+    }
+}
+
+function panelKey() {
+    return window.__rikkaPanelMessageKey?.split('#').slice(0, 2).join('#') || null;
+}
+
+window.__rikkaResetMessageApi = run => {
+    window.__rikkaMessages = createMessageApi(window.RikkaBridge,
+        () => !run || isCurrent(run), panelKey, reflectMessageWrites);
+};
+window.__rikkaResetMessageApi(null);
+
 let lastPullChatAt = 0;
 
 function invalidateChatCache() {
@@ -923,41 +1005,27 @@ function invalidateChatCache() {
 
 function pullChat(force) {
     const now = Date.now();
-    // [P0-2 内存风暴修复] 面板 varsWait 每 400ms 调一次 readMvuVars() -> pullChat()。
-    // 若距离上次全量拉取不足 1500ms 且非强制刷新，跳过 218KB 全量消息文本序列化（getChatJson），
-    // 仅拉取轻量级的 getMessageVariablesJson 原地更新变量，既保证变量 0 延迟可见，又消除 V8 堆内存风暴。
-    let chat = null;
-    if (!force && Array.isArray(state.chat) && state.chat.length > 0 && (now - lastPullChatAt) < 1500) {
-        chat = state.chat;
-    } else {
-        let raw = null;
-        try { raw = callBridge('getChatJson'); } catch (_e) { /* noop */ }
-        try { chat = raw ? JSON.parse(raw) : []; } catch (_e) { chat = []; }
-        if (!Array.isArray(chat)) chat = [];
-        lastPullChatAt = now;
-    }
-
-    let mv = null;
-    try { mv = JSON.parse(callBridge('getMessageVariablesJson') || '[]'); } catch (_e) { mv = null; }
-
-    chat.forEach((m, i) => {
-        if (!m || typeof m !== 'object') return;
-        let vs = Array.isArray(mv) ? mv[i] : null;
-        if (!Array.isArray(vs)) vs = Array.isArray(m.variables) ? m.variables : [];
-        if (vs.length === 0) vs = [{}];
-        m.variables = vs;
-        if (typeof m.swipe_id !== 'number') m.swipe_id = 0;
-        // ⚠️ swipes 必须是【字符串】数组：MVU 切换聊天后重新初始化会对 swipe 内容调用 matchAll。
-        // 此前用 {} 填充导致 "n.matchAll is not a function"（红色报错真凶），严禁回退为对象占位。
-        const mesText = String(m.mes == null ? '' : m.mes);
-        if (!Array.isArray(m.swipes) || m.swipes.length === 0) {
-            m.swipes = new Array(Math.max(1, vs.length)).fill(mesText);
-        } else {
-            m.swipes = m.swipes.map((s) => (typeof s === 'string' ? s : mesText));
-        }
+    if (!force && state.chat?.length && now - lastPullChatAt < 1500) return;
+    let reply;
+    try { reply = JSON.parse(callBridge('readMessageRows', '{"range":"all"}') || 'null'); } catch (_e) { /* unbound */ }
+    const chat = reply?.snapshot.rows ?? [];
+    const previous = rawSource;
+    rawSource = reply && { chat: reply.snapshot.chat, token: reply.token };
+    lastPullChatAt = now;
+    chat.forEach(rememberVariables);
+    const same = previous && previous.chat === rawSource?.chat && previous.token === rawSource.token;
+    const prior = same ? new Map(state.chat.map(raw => [raw.id, raw])) : null;
+    const fingerprints = chat.map(fresh => {
+        const raw = prior?.get(fresh.id);
+        prior?.delete(fresh.id);
+        return raw && variableSnapshots.has(raw) ? mergeFreshRow(raw, fresh) : chatFingerprintPart(fresh);
     });
+    prior?.forEach(raw => {
+        const base = chatFingerprintParts[raw.message_id];
+        if (base && changedFields(raw, base).length) safeWarn('Rejected ST edit on deleted node');
+    });
+    chatFingerprintParts = fingerprints;
     state.chat = chat;
-    rebuildChatFingerprint();
 }
 
 function pullMetadata() {
@@ -1104,32 +1172,6 @@ function pullCharacter() {
     } catch (_e) { /* noop */ }
 }
 
-function syncMessageVariablesOnly() {
-    try {
-        const mvRaw = callBridge('getMessageVariablesJson') || '[]';
-        const mv = JSON.parse(mvRaw);
-        if (!Array.isArray(mv)) return;
-        if (!Array.isArray(state.chat) || state.chat.length === 0) {
-            state.chat = mv.map((vs, idx) => ({
-                name: idx === 0 ? state.name2 : 'Message',
-                is_user: false,
-                is_system: false,
-                mes: '',
-                swipe_id: 0,
-                swipes: [''],
-                variables: (Array.isArray(vs) && vs.length > 0) ? vs : [{}],
-                __lightweightPlaceholder: true,
-            }));
-        } else {
-            mv.forEach((vs, i) => {
-                if (state.chat[i] && typeof state.chat[i] === 'object') {
-                    state.chat[i].variables = (Array.isArray(vs) && vs.length > 0) ? vs : [{}];
-                }
-            });
-        }
-    } catch (_e) { /* noop */ }
-}
-
 function refreshForPanelMode() {
     pullMetadata();
     pullSettings();
@@ -1137,7 +1179,6 @@ function refreshForPanelMode() {
     pullCharacter();
     const cid = callBridge('getActiveConversationId');
     if (typeof cid === 'string') state.chatId = cid;
-    syncMessageVariablesOnly();
     ensureStStateShapes();
     try { window.dispatchEvent(new Event('rikka-st-refresh')); } catch (_e) { /* noop */ }
 }
@@ -1163,13 +1204,7 @@ function refreshAll() {
 }
 
 // ---------------------------------------------------------------- 写回（JS → Kotlin，去抖）
-let tChat = null, tMeta = null, tGlobal = null;
-
-function pushMessageVars() {
-    try {
-        callBridge('replaceMessageVariables', JSON.stringify(state.chat.map(m => (m && Array.isArray(m.variables)) ? m.variables : [{}])));
-    } catch (e) { safeWarn('pushMessageVars failed', e); }
-}
+let tMeta = null, tGlobal = null;
 
 function pushChatVars() {
     try { callBridge('replaceChatVariables', JSON.stringify(state.chatMetadata.variables || {})); }
@@ -1199,48 +1234,53 @@ function pushThirdPartySettingsNow() {
 }
 
 function saveChat() {
-    clearTimeout(tChat);
-    tChat = setTimeout(() => { pushMessageVars(); pushChatContent(); }, 800);
-}
-function rebuildChatFingerprint() {
-    chatFingerprintParts = state.chat.map(chatFingerprintPart);
+    pushChatContent();
 }
 function chatFingerprintPart(m) {
-    return JSON.stringify([
-        m && m.mes != null ? String(m.mes) : '',
-        m && Array.isArray(m.swipes) ? m.swipes : [],
-        m && typeof m.swipe_id === 'number' ? m.swipe_id : 0,
-        !!(m && m.is_system),
-        m && m.name != null ? String(m.name) : '',
-    ]);
+    return {
+        id: m.id, ids: m.swipe_ids.slice(), swipe_id: m.swipe_id,
+        mes: m.mes, swipes: m.swipes.slice(), name: m.name, stored_name: m.stored_name,
+        is_system: m.is_system,
+    };
 }
 /**
  * 把 JS 侧对聊天记录内容的修改（swipes / swipe_id / mes / is_system / name）回写宿主。
  * 仅推送与上次快照相比有变化的楼层；无变化时静默返回。
  */
 function pushChatContent() {
-    try {
-        const parts = state.chat.map(chatFingerprintPart);
-        const updates = [];
-        for (let i = 0; i < parts.length; i++) {
-            if (parts[i] !== chatFingerprintParts[i]) {
-                const m = state.chat[i] || {};
-                updates.push({
-                    index: i,
-                    mes: m.mes != null ? String(m.mes) : '',
-                    swipes: (Array.isArray(m.swipes) ? m.swipes : []).map((s) => (typeof s === 'string' ? s : '')),
-                    swipe_id: typeof m.swipe_id === 'number' ? m.swipe_id : 0,
-                    is_system: !!m.is_system,
-                    name: m.name != null ? String(m.name) : '',
-                });
-            }
+    if (!rawSource) return;
+    const patches = [];
+    state.chat.forEach((raw, index) => {
+        const old = variableSnapshots.get(raw);
+        const base = chatFingerprintParts[index];
+        if (!old || raw.message_id !== index || !base || raw.id !== base.id || !sameList(raw.swipe_ids, base.ids)) {
+            safeWarn('Rejected ST edit with changed identities');
+            return;
         }
-        chatFingerprintParts = parts;
-        if (updates.length === 0) return;
-        callBridge('updateChatMessages', JSON.stringify(updates));
-    } catch (e) {
-        safeWarn('pushChatContent failed', e);
-    }
+        const changes = [];
+        raw.variables.forEach((value, i) => {
+            if (JSON.stringify(value) !== old[i]) {
+                changes.push({ id: raw.swipe_ids[i], revision: raw.revisions[i], value });
+            }
+        });
+        const edits = {}, expected = {};
+        for (const field of changedFields(raw, base)) {
+            if (raw.swipe_id !== base.swipe_id && ['mes', 'name', 'is_system'].includes(field)) {
+                safeWarn('Rejected ambiguous ST edit during swipe change: ' + field);
+                continue;
+            }
+            edits[field] = raw[field];
+            if (field === 'name') expected.name = base.stored_name ?? null;
+            else if (field !== 'swipe_id') expected[field] = base[field];
+        }
+        if (changes.length || Object.keys(edits).length) {
+            patches.push({ message_id: index, node: base.id, selected: base.swipe_id, ids: base.ids,
+                changes, edits, expected });
+        }
+    });
+    if (!patches.length) return;
+    if (callBridge('commitMessageRows', JSON.stringify({ ...rawSource, patches, owner: panelKey() || undefined }))) reflectMessageWrites(patches);
+    else safeWarn('Rejected stale chat snapshot');
 }
 function saveMetadataDebounced() { clearTimeout(tMeta); tMeta = setTimeout(pushChatVars, 800); }
 function saveSettingsDebounced() {
@@ -1255,8 +1295,8 @@ function saveSettingsDebounced() {
     tGlobal = setTimeout(() => { pushGlobalVars(); pushThirdPartySettingsNow(); }, delayMs);
 }
 function flushAll() {
-    clearTimeout(tChat); clearTimeout(tMeta); clearTimeout(tGlobal);
-    pushMessageVars(); pushChatContent(); pushChatVars(); pushGlobalVars(); pushThirdPartySettingsNow();
+    clearTimeout(tMeta); clearTimeout(tGlobal);
+    pushChatContent(); pushChatVars(); pushGlobalVars(); pushThirdPartySettingsNow();
 }
 
 // ---------------------------------------------------------------- ST 常量（对齐 popup.js）
@@ -1594,12 +1634,12 @@ function stUpdateMessageBlock(messageId, message, options) {
             const cur = state.chat[idx];
             if (message && typeof message === 'object') {
                 for (const k of Object.keys(message)) {
-                    if (k === 'variables') continue;
+                    if (['variables', 'id', 'swipe_ids', 'revisions', 'stored_name', 'message_id'].includes(k)) continue;
                     cur[k] = message[k];
                 }
             }
             resolved = cur;
-            try { callBridge('updateChatMessages', JSON.stringify(state.chat)); } catch (_e) { /* noop */ }
+            pushChatContent();
             try { eventSource.emit('message_updated', { message_id: idx, message: cur }); } catch (_e) { /* noop */ }
         }
         // [v236 R1] 同步 `#chat` 楼层 DOM（卡内脚本 / ST-PT 读写楼层节点）
@@ -1823,7 +1863,7 @@ const stCtx = {
         event: String(name == null ? '' : name),
         payload: typeof payload === 'string' ? payload : JSON.stringify(payload == null ? {} : payload),
     }, options && options.timeout),
-    saveChatAsync: () => panelCommand('save_chat', {}),
+    saveChatAsync: () => { saveChat(); return panelCommand('save_chat', {}); },
     stopGenerationAsync: () => panelCommand('stop_generation', {}),
     clearChat: () => {},
     printMessages: () => {},
@@ -1917,8 +1957,7 @@ const stCtx = {
     addOneMessage: () => {},
     deleteLastMessage: async () => {
         try {
-            const n = state.chat ? state.chat.length : 0;
-            if (n > 0) await shimChat.deleteChatMessages([n - 1]);
+            await shimChat.deleteChatMessages([-1]);
         } catch (_e) { /* noop */ }
     },
     deleteMessage: async (index, _swipeId, _confirm, deleteToolCalls = false) => {
@@ -2227,6 +2266,7 @@ const TavernHelper = {
     // [v243 BUGFIX A2] JSR 聊天消息写入面（此前缺失 -> 卡脚本 ReferenceError: createChatMessages is not defined）
     createChatMessages: shimChat.createChatMessages,
     deleteChatMessages: shimChat.deleteChatMessages,
+    rotateChatMessages: shimChat.rotateChatMessages,
     // 世界书
     getLorebookEntries: shimLorebook.getLorebookEntries,
     getCurrentCharPrimaryLorebook: shimLorebook.getCurrentCharPrimaryLorebook,
@@ -2319,6 +2359,24 @@ const TavernHelper = {
 window.TavernHelper = TavernHelper;
 window.__mvu_shims__ = TavernHelper;
 
+// The iframe owns its optimistic reads and async continuations, even on same-chat reload.
+window.__rikkaFrameMessages = valid => {
+    const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites);
+    const owned = {};
+    for (const name of ['getChatMessages', 'setChatMessages', 'setChatMessage', 'getVariables',
+        'replaceVariables', 'updateVariablesWith', 'insertVariables', 'insertOrAssignVariables', 'deleteVariable',
+        'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getLastMessageId', 'saveChat']) {
+        owned[name] = (...args) => {
+            if (!valid()) throw Error('Expired message iframe');
+            const previous = window.__rikkaMessages;
+            window.__rikkaMessages = local;
+            try { return TavernHelper[name](...args); }
+            finally { window.__rikkaMessages = previous; }
+        };
+    }
+    return owned;
+};
+
 // 便捷全局（对齐 JSR iframe 里这些函数是裸全局的行为）
 for (const key of Object.keys(TavernHelper)) {
     if (!(key in window)) {
@@ -2342,7 +2400,7 @@ const CORE_BARE_GLOBALS = [
     'deleteVariable', 'insertOrAssignVariables', 'insertVariables',
     'triggerSlash', 'substitudeMacros', 'getLastMessageId', 'getCurrentMessageId',
     // [v243 BUGFIX A2/A3] 卡脚本按裸全局调用的写入面（JSR predefine 会把 TavernHelper 顶层键全装成裸全局）
-    'createChatMessages', 'deleteChatMessages', 'getChatMessages', 'setChatMessages', 'setChatMessage',
+    'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getChatMessages', 'setChatMessages', 'setChatMessage',
     'createWorldbookEntries', 'createLorebookEntry', 'createLorebookEntries', 'setLorebookEntries',
     'replaceLorebookEntries', 'replaceWorldbook', 'updateLorebookEntriesWith', 'deleteWorldbookEntries',
     'deleteLorebookEntries', 'deleteLorebookEntry', 'getLorebooks', 'getWorldbook', 'getWorldbookNames',
@@ -4059,9 +4117,18 @@ window.__rikkaInstallFrameApi = w => {
         if (name !== 'Mvu') return init(name, value);
         publish(value);
     };
+    const owned = window.__rikkaFrameMessages?.(() =>
+        !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed);
     w.__rikkaRestoreMvuAliases = () => {
         const th = w.TavernHelper;
         if (!th) return;
+        if (owned) {
+            for (const [name, fn] of Object.entries(owned)) {
+                w[name] = th[name] = fn;
+                if (th._bind) th._bind['_' + name] = fn;
+            }
+            w.__mvu_shims__ = th;
+        }
         w.waitGlobalInitialized = th.waitGlobalInitialized = waitForGlobal;
         w.initializeGlobal = th.initializeGlobal = initGlobal;
         if (th._bind?._waitGlobalInitialized === waitForGlobal) return;
@@ -4444,6 +4511,7 @@ function bindChat(reload = false, retry = false) {
         controller: new AbortController(), publishers: new Set(), mvuWaiters: new Set(),
     };
     activeRun = run;
+    window.__rikkaResetMessageApi?.(run);
     if (!reload && !retry) void eventSource.emit('active_conversation_changed', { conversation_id: run.id });
     // Invoke synchronously so iframe mounting starts on the first bind.
     run.done = initializeChat(run).catch(error => {
@@ -4697,20 +4765,7 @@ function installPanelMode() {
      * 属于**假象**，不代表真的没匹配上楼层。
      */
     function panelSelfId() {
-        try {
-            const key = window.__rikkaPanelMessageKey;
-            if (key) {
-                const chat = (window.SillyTavern.getContext().chat) || [];
-                for (let i = 0; i < chat.length; i++) {
-                    if (chat[i] && String(chat[i].id) === String(key)) {
-                        window.__rikkaPanelMessageKeyIndex = i;
-                        return i;
-                    }
-                }
-                if (typeof window.__rikkaPanelMessageKeyIndex === 'number') return window.__rikkaPanelMessageKeyIndex;
-            }
-        } catch (_e) { /* noop */ }
-        return -1;
+        return shimUtil.getCurrentMessageId();
     }
 
     ensurePanelChatDomStubs();
@@ -5049,11 +5104,9 @@ function installPanelMode() {
     //   ② 只重挂一次（整棵面板重新执行）—— 照顾一次性渲染的卡脚本。
     const hasMvuVars = (v) => !!v && typeof v === 'object' && (Object.keys(v).length > 0 || !!v.stat_data);
     const readMvuVars = () => {
-        // 优先通过轻量级 getMessageVariablesJson 同步变量，避免每次轮询触发 218KB 全量 getChatJson 跨桥序列化
-        try { syncMessageVariablesOnly(); } catch (_e) { /* noop */ }
         try {
             if (window.Mvu && typeof window.Mvu.getMvuData === 'function') {
-                return window.Mvu.getMvuData({ type: 'message', message_id: panelSelfId() });
+                return window.Mvu.getMvuData({ type: 'message' });
             }
         } catch (_e) { /* noop */ }
         return null;

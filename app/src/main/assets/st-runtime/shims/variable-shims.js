@@ -9,7 +9,7 @@
  */
 
 import { deepClone } from './clone-util.js';
-import { getCurrentMessageId } from './util-shims.js';
+import { messages } from './message-data.js';
 
 
 const _scopedVarMemory = {};
@@ -74,32 +74,9 @@ function getCtx() {
 
 function get_variables_without_clone(option) {
     const ctx = getCtx();
-    const chat = ctx.chat;
 
     switch (option.type) {
-        case 'message': {
-            // 批次十三：面板模式下，「message 变量」语义上就是本条消息的变量。
-            // 本条消息有变量时优先用自己的；没有才回落 JSR 原语义（最后一条非系统消息）。
-            if (option.message_id === undefined || option.message_id === 'latest') {
-                const selfId = getCurrentMessageId();
-                const selfMsg = (selfId >= 0 && selfId < chat.length) ? chat.at(selfId) : null;
-                const selfVars = selfMsg?.variables?.[selfMsg?.swipe_id ?? 0];
-                if (selfVars && typeof selfVars === 'object' && Object.keys(selfVars).length > 0) {
-                    return selfVars;
-                }
-            }
-            const normalizedId = (option.message_id === undefined || option.message_id === 'latest') ? -1 : option.message_id;
-            if (!_.inRange(normalizedId, -chat.length, chat.length)) {
-                throw Error(`提供的消息楼层号 '${option.message_id}' 超出了范围 [${-chat.length}, ${chat.length})`);
-            }
-            let chatMessage;
-            if (option.message_id === undefined || option.message_id === 'latest') {
-                chatMessage = chat.filter(m => !m.is_system).at(normalizedId);
-            } else {
-                chatMessage = chat.at(normalizedId);
-            }
-            return chatMessage?.variables?.[chatMessage?.swipe_id ?? 0] ?? {};
-        }
+        case 'message': return messages().getVariables(option);
         case 'chat': {
             return _.get(ctx.chatMetadata, 'variables', {});
         }
@@ -120,6 +97,7 @@ function get_variables_without_clone(option) {
 }
 
 export function getVariables(option = { type: 'chat' }) {
+    if (option?.type === 'message') return messages().getVariables(option);
     return deepClone(get_variables_without_clone(option));
 }
 
@@ -133,43 +111,10 @@ export function getAllVariables() {
 }
 
 export function replaceVariables(variables, option = { type: 'chat' }) {
+    if (option?.type === 'message') return messages().replaceVariables(variables, option);
     const ctx = getCtx();
-    const chat = ctx.chat;
 
     switch (option.type) {
-        case 'message': {
-            // 面板模式（批次十三）：写回也要落到「本条消息」。
-            // 读路径已改成「自身优先」，写路径若继续按 JSR 原语义写最后一条，
-            // 就会出现「读的是自己的变量、写的是别人的变量」这种数据错位。
-            let panelMsgId = option.message_id;
-            if (option.message_id === undefined || option.message_id === 'latest') {
-                const selfId = getCurrentMessageId();
-                if (selfId >= 0 && selfId < chat.length) {
-                    panelMsgId = selfId;
-                }
-            }
-            const msgId = (panelMsgId === undefined || panelMsgId === 'latest') ? -1 : panelMsgId;
-            if (!_.inRange(msgId, -chat.length, chat.length)) {
-                throw Error(`提供的消息楼层号 '${option.message_id}' 超出了范围 (${-chat.length}, ${chat.length})`);
-            }
-            const chatMessage = chat.at(msgId);
-            // 确保 variables 是数组
-            if (!_.has(chatMessage, 'variables')) {
-                _.set(chatMessage, 'variables', _.times(chatMessage.swipes?.length ?? 1, _.constant({})));
-            }
-            // 兼容: plain object → array
-            if (_.isPlainObject(_.get(chatMessage, 'variables'))) {
-                _.set(
-                    chatMessage,
-                    'variables',
-                    _.range(0, chatMessage.swipes?.length ?? 1).map(i => chatMessage.variables[i] ?? {}),
-                );
-            }
-            _.set(chatMessage, ['variables', _.get(chatMessage, 'swipe_id', 0)], variables);
-            // debounced save
-            _debouncedSaveChat();
-            break;
-        }
         case 'chat': {
             _.set(ctx.chatMetadata, 'variables', variables);
             if (ctx.saveMetadataDebounced) ctx.saveMetadataDebounced();
@@ -197,18 +142,8 @@ export function replaceVariables(variables, option = { type: 'chat' }) {
     }
 }
 
-// [FIX M2] debounced save — 每次调用时重新获取 ctx，避免 stale closure
-let _saveChatTimer = null;
-function _debouncedSaveChat() {
-    if (_saveChatTimer) clearTimeout(_saveChatTimer);
-    _saveChatTimer = setTimeout(() => {
-        _saveChatTimer = null;
-        const freshCtx = getCtx();
-        if (freshCtx.saveChat) freshCtx.saveChat();
-    }, 1000);
-}
-
 export function updateVariablesWith(updater, option = { type: 'chat' }) {
+    if (option?.type === 'message') return messages().updateVariablesWith(updater, option);
     const variables = getVariables(option);
     const result = updater(variables);
     if (result && typeof result.then === 'function') {

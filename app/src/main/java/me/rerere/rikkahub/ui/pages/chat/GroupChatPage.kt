@@ -668,8 +668,7 @@ fun GroupChatPage(groupId: String) {
                                         // 只有当前代次才负责收尾，旧任务被新消息打断时不碰状态
                                         if (myEpoch == generationEpoch) {
                                             // 持久化群聊会话
-                                            val finalConv = chatService.getConversationFlow(currentConvId).value
-                                            chatService.saveConversation(currentConvId, finalConv)
+                                            chatService.saveLatestConversation(currentConvId)
                                             isGenerating = false
                                             queueStatus = ""
                                             queueMembers = emptyList()
@@ -747,10 +746,7 @@ fun GroupChatPage(groupId: String) {
                                     )
                                 } finally {
                                     if (myEpoch == generationEpoch) {
-                                        chatService.saveConversation(
-                                            currentConvId,
-                                            chatService.getConversationFlow(currentConvId).value,
-                                        )
+                                        chatService.saveLatestConversation(currentConvId)
                                         isGenerating = false
                                         queueStatus = ""
                                         queueMembers = emptyList()

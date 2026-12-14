@@ -1,3 +1,5 @@
+import { createMessageApi } from '../st-runtime/shims/message-data.js';
+
 /**
  * 聊天 WebView 宿主页面（webui 模式）。
  *
@@ -112,7 +114,12 @@
   // 除 local/global/message 外的变量域（character/preset/script/extension…），按名字独立存放
   var extraVariables = {};
   var globalVariables = {};
-  var messageVariables = {};
+  const messageBridge = {
+    readMessageRows: request => window.rikkaNative.syncCall('readMessageRows', request),
+    messageDefaults: () => syncCall('getMessageDefaults', ''),
+    commitMessageRows: request => syncCall('commitMessageRows', request) === true,
+  };
+  const pageMessages = createMessageApi(messageBridge);
   // 外壳版本：setLibs 或 cardStyle 变化时自增，用来把已装配的卡片按新外壳重装一次
   var shellVersion = 0;
   // 生成状态由原生权威下发；streamId 只负责指出是哪一条在生成
@@ -522,7 +529,7 @@
 
   function pushVarsToCards() {
     var frames = document.querySelectorAll('iframe');
-    var scopes = { local: variables, global: globalVariables, message: messageVariables };
+    var scopes = { local: variables, global: globalVariables };
     Object.keys(extraVariables).forEach(function (k) { scopes[k] = extraVariables[k]; });
     Object.keys(scopes).forEach(function (scope) {
       var json = JSON.stringify(scopes[scope] || {});
@@ -811,6 +818,10 @@
     '    userName: USER,',
     '    messageIndex: IDX',
     '  };',
+    '  var alive = true, frame = window.frameElement;',
+    '  window.addEventListener("pagehide", function(){ alive = false; }, {once:true});',
+    '  var bound = parent.__messageMethods(MID, function(){ return alive && frame && frame.isConnected; });',
+    '  Object.assign(api, bound); Object.assign(window, bound);',
     '  window.TavernHelper = window.TavernHelper || api;',
     '  window.SillyTavern = window.SillyTavern || api;',
     '  window.webui = window.webui || api;',
@@ -828,6 +839,7 @@
     '  window.getMessageId = window.getMessageId || api.getMessageId;',
     '  // MVU 变量框架的最小可用环境：状态栏卡的 Mvu.getMvuData/replaceMvuData 直接同步读楼层数据，',
     '  // 没有这一层时这类卡会在第一步就 ReferenceError，整块状态栏渲染不出来',
+    '  function messageOption(id){ return typeof id === "object" && id ? Object.assign({type:"message"}, id) : {type:"message", message_id:id}; }',
     '  window.Mvu = window.Mvu || (function(){',
     '    var ls = {};',
     '    var events = {',
@@ -839,14 +851,10 @@
     '    return {',
     '      events: events,',
     '      getMvuData: function(muid){',
-    '        var p = parentApi(); if (p && p.getMvuData) return p.getMvuData(muid);',
-    '        try {',
-    '          var raw = window.parent.rikkaNative.syncCall("getMvuData", String(muid == null ? MID : muid));',
-    '          return JSON.parse(raw || "{}");',
-    '        } catch (e) { return {}; }',
+    '        return api.getMvuData(messageOption(muid));',
     '      },',
     '      replaceMvuData: function(data, muid){',
-    '        return call("replaceMvuData", JSON.stringify({message_id: (muid == null ? MID : muid), data: (data == null ? {} : data)}));',
+    '        return api.replaceVariables(data, messageOption(muid));',
     '      },',
     '      getVariables: api.getVariables,',
     '      replaceVariables: api.replaceVariables,',
@@ -2196,7 +2204,9 @@
   function scopeStore(scope) {
     var s = normScope(scope);
     if (s === 'global') return globalVariables;
-    if (s === 'message') return messageVariables;
+    if (s === 'message') {
+      try { return pageMessages.getVariables({ type: 'message' }); } catch (_) { return {}; }
+    }
     if (s === 'local') return variables;
     return extraVariables[s] || {};
   }
@@ -2205,7 +2215,7 @@
     var s = normScope(scope);
     var next = obj && typeof obj === 'object' ? obj : {};
     if (s === 'global') globalVariables = next;
-    else if (s === 'message') messageVariables = next;
+    else if (s === 'message') return pageMessages.replaceVariables(next, { type: 'message' });
     else if (s === 'local') {
       variables = next;
       try { localStorage.setItem('rikka.card.vars.local', JSON.stringify(variables)); } catch (e) { /* 忽略 */ }
@@ -2267,27 +2277,6 @@
   var registeredMacros = [];
   // 变量结构注册表（仅用于变量管理器 UI 校验，当前只记录不校验）
   var variableSchemas = {};
-
-  function normalMessage(raw) {
-    if (raw == null) return null;
-    if (typeof raw === 'string') return { mes: raw, is_user: false };
-    var o = raw;
-    return {
-      message_id: o.message_id,
-      mes: o.mes != null ? o.mes : (o.message != null ? o.message : ''),
-      message: o.message != null ? o.message : (o.mes != null ? o.mes : ''),
-      is_user: o.is_user === true || o.role === 'user',
-      role: o.role,
-      name: o.name,
-      data: o.data,
-      is_hidden: o.is_hidden,
-    };
-  }
-
-  function normalMessages(list) {
-    var arr = Array.isArray(list) ? list : [list];
-    return arr.map(normalMessage).filter(function (m) { return m != null; });
-  }
 
   // 同步读原生（酒馆助手里 getWorldbookNames 这类本身是同步 API）
   function syncCall(method, payload) {
@@ -2423,18 +2412,11 @@
     unregisterMacroLike: function (regex) { unregisterMacroLike(regex); },
     getTavernHelperVersion: function () { return TAVERN_HELPER_VERSION; },
     getTavernVersion: function () { return TAVERN_VERSION; },
-    getChatMessages: function (range) { return window.webui.request('getChatMessages', range == null ? '' : String(range)); },
-    setChatMessages: function (messages, options) {
-      return window.webui.request('setChatMessages', JSON.stringify(normalMessages(messages)));
-    },
-    createChatMessages: function (messages, options) {
-      return window.webui.request('createChatMessages', JSON.stringify(normalMessages(messages)));
-    },
-    deleteChatMessages: function (ids) {
-      var arr = Array.isArray(ids) ? ids : [ids];
-      return window.webui.request('deleteChatMessages', JSON.stringify(arr));
-    },
-    getLastMessageId: function () { return (state.messages || []).length - 1; },
+    getChatMessages: pageMessages.getChatMessages,
+    setChatMessages: pageMessages.setChatMessages,
+    createChatMessages: pageMessages.createChatMessages,
+    deleteChatMessages: pageMessages.deleteChatMessages,
+    getLastMessageId: pageMessages.getLastMessageId,
     // ---- 世界书 ----
     getWorldbookNames: function () { return syncCall('getWorldbookNames', '') || []; },
     getGlobalWorldbookNames: function () { return syncCall('getGlobalWorldbookNames', '') || []; },
@@ -2774,6 +2756,39 @@
     iframe_events: IFRAME_EVENTS,
   };
 
+  // A card's default target is its own selected UIMessage UUID, not the last visible floor.
+  const original = { ...tavernApi };
+  window.__messageMethods = function (mid, valid) {
+    const access = mid ? createMessageApi(messageBridge, valid, () => mid) : pageMessages;
+    const methods = {
+      getChatMessages: access.getChatMessages, setChatMessages: access.setChatMessages,
+      createChatMessages: access.createChatMessages,
+      getLastMessageId: access.getLastMessageId,
+      deleteChatMessages: access.deleteChatMessages,
+      rotateChatMessages: access.rotate,
+      getMvuData: opt => optionScope(opt) === 'message' ? access.getMvuData(opt) : original.getVariables(opt),
+    };
+    const messageOps = {
+      getVariables: access.getVariables,
+      replaceVariables: access.replaceVariables,
+      setVariables: access.replaceVariables,
+      updateVariablesWith: access.updateVariablesWith,
+      insertOrAssignVariables: (vars, opt) => access.updateVariablesWith(old => ({ ...old, ...vars }), opt),
+      insertVariables: (vars, opt) => access.updateVariablesWith(old => ({ ...vars, ...old }), opt),
+      getVariable: (path, opt) => deepGet(access.getVariables(opt), path),
+      setVariable: (path, value, opt) => access.updateVariablesWith(old => deepSet(old, path, value), opt),
+      deleteVariable: (path, opt) => {
+        let deleted;
+        const variables = access.updateVariablesWith(old => { deleted = deepUnset(old, path); return old; }, opt);
+        return { variables, delete_occurred: deleted };
+      },
+    };
+    for (const [key, fn] of Object.entries(messageOps)) {
+      methods[key] = (...args) => optionScope(args[fn.length - 1]) === 'message' ? fn(...args) : original[key](...args);
+    }
+    return methods;
+  };
+  Object.assign(tavernApi, window.__messageMethods());
   window.TavernHelper = window.TavernHelper || tavernApi;
   window.SillyTavern = window.SillyTavern || tavernApi;
   // 脚本常直接调用这些全局函数，一并挂到 window
@@ -2840,7 +2855,7 @@
       });
     },
     substituteMacros: function (text) { return macroSubstitute(text); },
-    getChatMessages: function (range) { return window.webui.request('getChatMessages', range == null ? '' : String(range)); },
+    getChatMessages: pageMessages.getChatMessages,
     triggerSlash: function (cmd) { native('slash', cmd == null ? '' : String(cmd)); return Promise.resolve(); },
     sendMessage: function (text) { native('send', text == null ? '' : String(text)); return Promise.resolve(); },
     // 原生下发的卡片运行库（jQuery / toastr / compat，base64 传输避免转义问题）
@@ -2896,7 +2911,7 @@
         var vars = payload[scope] || {};
         if (s === 'local') variables = vars;
         else if (s === 'global') globalVariables = vars;
-        else if (s === 'message') messageVariables = vars;
+        else if (s === 'message') return;
         else extraVariables[s] = vars;
       });
       pushVarsToCards();

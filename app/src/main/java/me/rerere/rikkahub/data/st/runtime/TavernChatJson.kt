@@ -43,7 +43,7 @@ private val tavernChatJson = Json {
  * - 在 200~500 楼长对话中，每次发送消息、`fireEvent` 或流式输出 token 时，`RikkaBridge.getChatJson()`
  *   都会被调用；但绝大部分历史楼层的 `MessageNode` 引用与内容完全未变。
  * - `NodeCacheKey` 完整覆盖被序列化进单楼层 JSON 的全部字段：
- *   `(nodeId, index, selectIndex, messagesSize, currentMsgId, currentText, swipes, sendDate, isUser, isHidden, speakerName, altGreetingCount)`。
+ *   `(nodeId, index, selectIndex, messagesSize, currentMsgId, currentText, swipes, sendDate, isUser, isHidden, speakerName, storedName, swipeIds, variables, revisions)`。
  * - 这样无论是修改未选中的后台分支（non-selected swipe）、修改角色卡 `alternateGreetings` 文本、修改发送时间或发言者角色，
  *   还是遇到相同 32-bit `hashCode()` 的不同字符串（如 `"Aa"` 与 `"BB"`），缓存键均能通过精确相等性比较立即识别并重建，绝不返回陈旧 JSON！
  */
@@ -62,7 +62,10 @@ internal object TavernChatJsonCache {
         val isUser: Boolean,
         val isHidden: Boolean,
         val speakerName: String,
-        val altGreetingCount: Int,
+        val storedName: String?,
+        val swipeIds: List<String>,
+        val variables: List<String?>,
+        val revisions: List<Long>,
     )
 
     private val lock = Any()
@@ -84,14 +87,8 @@ internal object TavernChatJsonCache {
     ): Pair<String, Boolean> {
         val currentText = current.toText()
         val isUser = current.role == MessageRole.USER
-        val effectiveAltCount = if (index == 0 && !isUser && node.messages.size == 1) alternateGreetings.size else 0
-        val swipesList = if (effectiveAltCount > 0) {
-            listOf(currentText) + alternateGreetings
-        } else if (node.messages.size == 1) {
-            listOf(currentText)
-        } else {
-            node.messages.map { it.toText() }
-        }
+        val branches = node.projectGreetings(index, alternateGreetings).messages
+        val swipesList = branches.map { it.toText() }
         val sendDate = current.createdAt.toString()
         val key = NodeCacheKey(
             nodeId = node.id.toString(),
@@ -105,14 +102,25 @@ internal object TavernChatJsonCache {
             isUser = isUser,
             isHidden = current.isHidden,
             speakerName = speakerName,
-            altGreetingCount = effectiveAltCount,
+            storedName = current.name,
+            swipeIds = branches.map { it.id.toString() },
+            variables = branches.map { it.mvuData },
+            revisions = branches.map { it.mvuRevision },
         )
         synchronized(lock) {
             nodeMap[key]?.let { return it to true }
         }
         val built = buildJsonObject {
             put("message_id", index)
+            put("id", key.nodeId)
+            put("swipe_ids", JsonArray(key.swipeIds.map { JsonPrimitive(it) }))
+            put("revisions", JsonArray(key.revisions.map { JsonPrimitive(it.toString()) }))
+            put("variables", JsonArray(key.variables.map { it.messageVariables() }))
+            put("variables_present", JsonArray(key.variables.mapIndexed { i, value ->
+                JsonPrimitive(value != null || key.revisions[i] != 0L)
+            }))
             put("name", speakerName)
+            put("stored_name", JsonPrimitive(current.name))
             put("is_user", isUser)
             put("is_system", current.isHidden)
             put("send_date", sendDate)
@@ -143,6 +151,7 @@ internal object TavernChatJsonCache {
 fun buildTavernChatJson(
     conversation: Conversation?,
     settings: Settings?,
+    indices: List<Int>? = null,
 ): String {
     if (conversation == null || conversation.messageNodes.isEmpty()) return "[]"
     val assistant = settings?.getAssistantById(conversation.assistantId)
@@ -159,11 +168,12 @@ fun buildTavernChatJson(
         ?.filter { it.isNotBlank() }
         .orEmpty()
 
-    val sb = StringBuilder(conversation.messageNodes.size * 256)
+    val sb = StringBuilder((indices?.size ?: conversation.messageNodes.size) * 256)
     sb.append('[')
     var first = true
     var hits = 0
-    conversation.messageNodes.forEachIndexed { index, node ->
+    for (index in indices ?: conversation.messageNodes.indices) {
+        val node = conversation.messageNodes.getOrNull(index) ?: continue
         val current = node.messages.getOrNull(node.selectIndex) ?: node.messages.firstOrNull()
         if (current != null) {
             val isUser = current.role == MessageRole.USER
@@ -230,25 +240,8 @@ fun applyTavernChatUpdates(
             continue
         }
 
-        val baseMessages: List<UIMessage> = if (
-            swipesArr == null &&
-            mesText == null &&
-            swipeId != null &&
-            swipeId >= node.messages.size &&
-            messageId == 0 &&
-            currentMsg.role == MessageRole.ASSISTANT &&
-            alternateGreetings.isNotEmpty()
-        ) {
-            val firstText = node.messages.firstOrNull()?.toText().orEmpty()
-            val allGreetingTexts = listOf(firstText) + alternateGreetings.filter { it.isNotBlank() }
-            allGreetingTexts.mapIndexed { idx, gText ->
-                val existing = node.messages.getOrNull(idx)
-                existing?.copy(parts = replaceTextParts(existing.parts, gText))
-                    ?: currentMsg.copy(
-                        id = kotlin.uuid.Uuid.random(),
-                        parts = listOf(UIMessagePart.Text(gText)),
-                    )
-            }
+        val baseMessages = if (swipesArr != null || (swipeId != null && swipeId >= node.messages.size)) {
+            node.projectGreetings(messageId, alternateGreetings).messages
         } else {
             node.messages
         }
@@ -259,7 +252,9 @@ fun applyTavernChatUpdates(
                 val targetSwipeIdx = (swipeId ?: node.selectIndex).coerceIn(0, swipeTexts.lastIndex)
                 swipeTexts.mapIndexed { idx, sText ->
                     val effectiveText = if (idx == targetSwipeIdx && mesText != null) mesText else sText
-                    val baseMsg = baseMessages.getOrNull(idx) ?: currentMsg.copy(id = kotlin.uuid.Uuid.random())
+                    val baseMsg = baseMessages.getOrNull(idx) ?: currentMsg.copy(
+                        id = kotlin.uuid.Uuid.random(), mvuData = null, mvuRevision = 0, pendingGreetingNode = null,
+                    )
                     baseMsg.withUpdatedFields(
                         newText = effectiveText,
                         isSystem = if (idx == targetSwipeIdx) isSystem else null,
@@ -403,9 +398,14 @@ fun exportConversationToStJsonl(
     lines += header.toString()
     val chatArrayJson = buildTavernChatJson(conversation, null)
     val arr = runCatching { Json.parseToJsonElement(chatArrayJson) as? JsonArray }.getOrNull() ?: JsonArray(emptyList())
-    for (el in arr) {
+    for ((index, el) in arr.withIndex()) {
         val obj = el as? JsonObject ?: continue
-        lines += obj.toString()
+        val fields = obj - setOf("id", "swipe_ids", "revisions", "variables", "variables_present", "stored_name")
+        val branches = conversation.messageNodes[index].messages
+        val values = branches.map { msg -> msg.mvuData?.messageVariables() ?: kotlinx.serialization.json.JsonNull }
+        lines += JsonObject(
+            if (branches.none { it.mvuData != null }) fields else fields + ("variables" to JsonArray(values))
+        ).toString()
     }
     return lines.joinToString("\n")
 }
@@ -438,11 +438,13 @@ fun importConversationFromStJsonl(
         val swipeTexts = if (!swipesArr.isNullOrEmpty()) swipesArr else listOf(mes)
         val swipeId = ((obj["swipe_id"] as? JsonPrimitive)?.intOrNull ?: 0).coerceIn(0, (swipeTexts.size - 1).coerceAtLeast(0))
         val role = if (isUser) MessageRole.USER else MessageRole.ASSISTANT
-        val messages = swipeTexts.map { text ->
+        val variables = obj["variables"] as? JsonArray
+        val messages = swipeTexts.mapIndexed { swipe, text ->
             val base = UIMessage(
                 role = role,
                 parts = listOf(UIMessagePart.Text(text)),
                 name = name,
+                mvuData = (variables?.getOrNull(swipe) as? JsonObject)?.toString(),
             )
             if (isSystemHidden) base.withHidden() else base.withoutHidden()
         }

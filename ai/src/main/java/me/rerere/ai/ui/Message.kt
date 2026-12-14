@@ -36,7 +36,7 @@ data class UIMessage(
     val stepCount: Int? = null,
     val translation: String? = null,
     /**
-     * 该楼层的 MVU 变量快照（`stat_data` 整棵树，JSON 文本）。
+     * 该 Swipe 的完整消息变量对象（含 MVU 的 stat_data 和 schema，JSON 文本）。
      *
      * 酒馆前端卡的状态栏是 **MVU 的只读视图**，且按楼渲染：
      * 「状态栏读取当前消息楼层的 MVU 快照，因此旧楼显示旧状态、新楼显示新状态」。
@@ -49,6 +49,10 @@ data class UIMessage(
     // 请求期间生成的内部消息；该标记仅在内存中使用
     @Transient
     val isSynthetic: Boolean = false,
+    // 每次替换该分支的消息变量时递增。旧 Room JSON 缺此字段时从 0 开始。
+    val mvuRevision: Long = 0,
+    // Only the original preset may project alternate greetings, once per node.
+    val pendingGreetingNode: Uuid? = null,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->

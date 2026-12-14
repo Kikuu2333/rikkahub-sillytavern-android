@@ -35,6 +35,9 @@ interface MessageNodeDAO {
     @Update
     suspend fun update(node: MessageNodeEntity)
 
+    @Query("UPDATE message_node SET messages = :messages WHERE conversation_id = :chat AND id = :node")
+    suspend fun updateBranchData(chat: String, node: String, messages: String): Int
+
     @Query("DELETE FROM message_node WHERE conversation_id = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
 

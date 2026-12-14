@@ -23,7 +23,7 @@ import me.rerere.rikkahub.data.st.macro.JsNumberNormalizer
  * 作用域对齐 SillyTavern：
  * - global → `extension_settings.variables.global`
  * - chat   → `chat_metadata.variables`（键为 conversationId）
- * - message 级（`chat[i].variables[swipe]`）由消息桥在 JS 侧按只读视图提供。
+ * - message 级已迁往 Room 的 UIMessage，仅保留旧索引树用于核实和恢复。
  *
  * 形态为 JSON 树（支持嵌套对象/数组，JSON Patch 可作用于任意路径），
  * 内存同步读写（宏引擎/输出变压器直接调用）+ 去抖异步落盘
@@ -137,9 +137,11 @@ object TavernVariableStore {
         messageVars[chatKey] ?: JsonArray(emptyList())
     }
 
-    fun replaceMessageVars(chatKey: String, element: JsonElement) = synchronized(lock) {
-        messageVars[chatKey] = element
-        markDirtyLocked()
+    /** Optional recovery evidence. Never infer historical identities from today's array lengths. */
+    internal fun legacyMessageProof(context: Context, chat: kotlin.uuid.Uuid): JsonObject? {
+        val file = File(varsFile(context).parentFile, "message-bindings/$chat.json")
+        if (!file.isFile) return null
+        return json.parseToJsonElement(file.readText()) as? JsonObject
     }
 
     /** 供提示词渲染等场景使用：树 → 字符串化视图（顶层键）。 */

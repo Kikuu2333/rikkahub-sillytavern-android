@@ -589,7 +589,7 @@ class ProactiveMessageRunner(
      *      成功的数据库读取，不是凭空造的空壳
      *   2. 节点只增不减 —— 结果不得少于读到的节点数。本功能只会追加、
      *      或在 AI 选择沉默时删掉自己刚追加的那一条，永远不会让对话变小
-     *   3. 期间没被别人改过 —— update_at 与读入时一致。否则说明用户正在
+     *   3. 期间没被别人改过 —— 在写事务内校验 update_at 和消息节点（含分支变量）。否则说明用户正在
      *      这个对话里聊天，我们手里的内容已经过时，写回会覆盖他的新消息
      *
      * 放弃保存的代价只是这一轮主动消息没出现；写错一次的代价是整段历史。
@@ -612,19 +612,10 @@ class ProactiveMessageRunner(
             return false
         }
 
-        // 校验 3：期间数据库没被改过（用户没在聊天）
-        val latest = runCatching { conversationRepository.getConversationById(conversationId) }
-            .getOrNull()
-        if (latest == null) {
-            Log.e(TAG, "Refusing to save: conversation $conversationId vanished")
-            return false
-        }
-        if (latest.updateAt != base.updateAt) {
-            Log.w(
-                TAG,
-                "Skipping proactive save for $conversationId: conversation changed underneath " +
-                    "(updateAt ${base.updateAt} -> ${latest.updateAt}); user is probably chatting.",
-            )
+        // 校验 3：单独保存变量不会改变 update_at，不能用旧快照覆盖分支。
+        val updated = conversationRepository.updateIfUnchanged(base, nodes)
+        if (updated == null) {
+            Log.w(TAG, "Skipping proactive save for $conversationId: conversation changed or removed")
             ProactiveMessageLog.log(
                 appContext, ProactiveMessageLog.Outcome.SKIPPED, "保存校验",
                 "生成期间该对话有了新消息（你可能正在聊天），为避免覆盖你的内容，" +
@@ -633,11 +624,6 @@ class ProactiveMessageRunner(
             return false
         }
 
-        val updated = latest.copy(
-            messageNodes = nodes,
-            updateAt = java.time.Instant.now(),
-        )
-        conversationRepository.updateConversation(updated)
         // 对话可能正开着：session 是内存里的那份，只写库页面不会刷新，
         // 于是「执行日志显示已发送」但聊天窗口里什么都没有
         chatService.publishConversationUpdate(updated)
