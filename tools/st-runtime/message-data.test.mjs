@@ -641,3 +641,87 @@ test('R01 removing a whole dirty node reports the rejected edit', t => {
     assert.equal(f.requests.length, 0);
     assert.match(f.warnings[0], /deleted node/);
 });
+
+function revisionFixture(t) {
+    const f = fixture(t);
+    Object.assign(f.raw, { swipe_id: 0, mes: 'first', variables: [{ x: 1 }, { y: 2 }], revisions: ['0', '0'] });
+    const record = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = request => {
+        record(request);
+        for (const { id, revision, value } of f.last().changes) {
+            const i = f.raw.swipe_ids.indexOf(id);
+            assert.equal(revision, f.raw.revisions[i]);
+            f.raw.variables[i] = value;
+            f.raw.revisions[i] = String(+revision + 1);
+        }
+        return true;
+    };
+    const api = window.__rikkaMessages;
+    const read = () => api.getChatMessages(0, { include_swipes: true })[0];
+    const detach = () => read().swipes_data.map(v => ({ ...v, schema: {} }));
+    const submit = swipes_data => api.setChatMessages([{ message_id: 0, swipes_data }]);
+    return { ...f, api, read, detach, submit };
+}
+
+for (const reread of [true, false]) test('R02.1 old clone after local write, reread=' + reread, async t => {
+    const f = revisionFixture(t);
+    const detached = f.detach();
+    f.api.replaceVariables({ x: 999 }, { message_id: 0 });
+    if (reread) f.read();
+    await assert.rejects(f.submit(detached), /Ambiguous/);
+    assert.deepEqual(f.raw.variables, [{ x: 999 }, { y: 2 }]);
+    assert.deepEqual(f.raw.revisions, ['1', '0']);
+    assert.equal(f.requests.length, 1);
+});
+
+test('R02.1 successive writes preserve guards across implicit reads and remote changes', async t => {
+    const f = revisionFixture(t);
+    const first = f.detach();
+    f.api.replaceVariables({ x: 5 }, message);
+    const second = f.detach();
+    f.api.replaceVariables({ x: 6 }, message);
+    f.raw.variables[1] = { y: 20 };
+    f.raw.revisions[1] = '1';
+    f.api.replaceVariables({ x: 999 }, message);
+    await assert.rejects(f.submit(first), /Ambiguous/);
+    await assert.rejects(f.submit(second), /Ambiguous/);
+    assert.deepEqual(f.raw.variables, [{ x: 999 }, { y: 20 }]);
+    await initialize(f.read());
+    await initialize(f.read());
+    await initialize(f.read());
+    const fresh = f.read();
+    fresh.swipes_data[0] = { x: 42 };
+    await f.api.setChatMessages([fresh]);
+    assert.deepEqual(f.raw.variables[0], { x: 42 });
+    await f.api.deleteChatMessages([0]);
+    assert.equal(f.requests.at(-1).delete, true);
+});
+
+test('R02.1 local clear cannot be undone by a detached clone', async t => {
+    const f = revisionFixture(t);
+    const old = f.detach();
+    f.api.replaceVariables({}, message);
+    await assert.rejects(f.submit(old), /Ambiguous/);
+    assert.deepEqual(f.raw.variables[0], {});
+});
+
+test('R02.1 implicit relative lookup respects the absolute guard after a local write', async t => {
+    const f = revisionFixture(t);
+    const old = f.detach();
+    f.api.replaceVariables({ x: 999 }, message);
+    await assert.rejects(f.api.setChatMessages([{ message_id: -1, swipes_data: old }]), /Ambiguous/);
+    assert.equal(f.raw.variables[0].x, 999);
+});
+
+test('R02.1 remote change between local acknowledgement and implicit read protects both branches', async t => {
+    const f = revisionFixture(t);
+    const old = f.detach();
+    f.api.replaceVariables({ x: 999 }, message);
+    f.raw.variables[1].y = 20;
+    f.raw.revisions[1] = '1';
+    old[0].x = 999;
+    await assert.rejects(f.submit(old), /Ambiguous/);
+    assert.equal(f.raw.variables[1].y, 20);
+    await f.submit(f.detach());
+    assert.equal(f.raw.variables[1].y, 20);
+});
