@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
@@ -88,15 +89,24 @@ class ConversationSession(
         contentTrusted = true
     }
 
-    fun updateConversation(conversation: Conversation) = publishSavedConversation(conversation, allowShrink = false)
+    fun updateConversation(conversation: Conversation) {
+        publishSavedConversation(conversation, allowShrink = false)
+    }
 
     // Native edits are based on the active snapshot. Fence late completions after
     // a deliberate deletion so a pre-deletion list cannot resurrect its targets.
     @Synchronized
-    internal fun publishSavedConversation(conversation: Conversation, allowShrink: Boolean) {
-        require(conversation.id == id)
+    internal fun publishSavedConversation(
+        snapshot: Conversation,
+        allowShrink: Boolean,
+        change: ((Conversation) -> Conversation)? = null,
+    ): Boolean {
+        require(snapshot.id == id)
         val latest = state.value
-        if (conversation.messageEpoch != latest.messageEpoch) return
+        // Only a named local intent may be re-evaluated against a newer epoch.
+        val conversation = change?.invoke(latest) ?: snapshot
+        require(conversation.id == id)
+        if (conversation.messageEpoch != latest.messageEpoch) return false
         val first = conversation.messageNodes.firstOrNull()
         val current = if (first != null && first.messages.size > 1 && first.messages.first().pendingGreetingNode != null) {
             val branches = first.messages.map { it.copy(pendingGreetingNode = null) }
@@ -107,6 +117,7 @@ class ConversationSession(
             merged.copy(messageEpoch = latest.messageEpoch + 1)
         } else merged
         initialized = true
+        return true
     }
 
     // 未初始化时只改内存不置初始化标记，否则 initialize 整段跳过、开场白插不进来
@@ -279,4 +290,47 @@ internal class GenerationMessageTargets(initial: Conversation) {
         }
         return latest.copy(messageNodes = nodes)
     }
+}
+
+// Local intents are applied under the session monitor after any suspending work.
+// Never interpret a captured index in a newer snapshot.
+internal fun Conversation.editBranch(nodeId: Uuid, original: UIMessage, parts: List<UIMessagePart>): Conversation {
+    val node = checkNotNull(messageNodes.find { it.id == nodeId }) { "Edited node was deleted" }
+    val branch = checkNotNull(node.messages.find { it.id == original.id }) { "Edited branch was deleted" }
+    check(branch.parts == original.parts) { "Message changed during edit" }
+    val updated = if (branch.isContextCheckpoint) {
+        node.copy(messages = node.messages.map { if (it.id == branch.id) it.copy(parts = parts) else it })
+    } else {
+        val edit = UIMessage(
+            role = node.role, parts = parts, modelId = branch.modelId, modelSnapshot = branch.modelSnapshot,
+        )
+        node.copy(messages = node.messages + edit, selectIndex = node.messages.size)
+    }
+    return copy(messageNodes = messageNodes.map { if (it.id == nodeId) updated else it })
+}
+
+internal fun Conversation.selectBranch(nodeId: Uuid, branchId: Uuid): Conversation {
+    val node = checkNotNull(messageNodes.find { it.id == nodeId }) { "Selected node was deleted" }
+    val index = node.messages.indexOfFirst { it.id == branchId }
+    check(index >= 0) { "Selected branch was deleted" }
+    return copy(messageNodes = messageNodes.map { if (it.id == nodeId) it.copy(selectIndex = index) else it })
+}
+
+internal fun Conversation.deleteBranches(targets: Map<Uuid, Set<Uuid>>): Conversation {
+    val missing = targets.keys.toMutableSet()
+    val removed = mutableSetOf<Uuid>()
+    val nodes = messageNodes.mapNotNull { node ->
+        val ids = targets[node.id] ?: return@mapNotNull node
+        missing.remove(node.id)
+        val keep = node.messages.filterNot { it.id in ids }
+        check(node.messages.size - keep.size == ids.size) { "Deleted branch no longer exists" }
+        if (keep.isEmpty()) {
+            removed += node.id
+            return@mapNotNull null
+        }
+        val selected = keep.indexOfFirst { it.id == node.currentMessage.id }
+        node.copy(messages = keep, selectIndex = if (selected >= 0) selected else node.selectIndex.coerceAtMost(keep.lastIndex))
+    }
+    check(missing.isEmpty()) { "Deleted node no longer exists" }
+    return copy(messageNodes = nodes, speakerMap = speakerMap - removed)
 }

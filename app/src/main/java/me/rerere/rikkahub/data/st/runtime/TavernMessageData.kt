@@ -151,6 +151,15 @@ internal fun Conversation.patchMessages(
         val node = original.projectGreetings(index, greetings)
         require(node.selectIndex == patch.getValue("selected").jsonPrimitive.intOrNull)
         require(node.messages.map { it.id.toString() } == patch.getValue("ids").jsonArray.map { it.jsonPrimitive.content })
+        // Raw ST saves may arrive before the next refresh. Compare only the
+        // fields being overwritten, independently of the variable revision.
+        patch["expected"]?.jsonObject?.let { base ->
+            val selected = node.currentMessage
+            base["mes"]?.let { require(it == JsonPrimitive(selected.toText())) }
+            base["swipes"]?.let { require(it == JsonArray(node.messages.map { m -> JsonPrimitive(m.toText()) })) }
+            base["name"]?.let { require(it == JsonPrimitive(selected.name)) }
+            base["is_system"]?.let { require(it == JsonPrimitive(selected.isHidden)) }
+        }
         val edits = patch["edits"]?.jsonObject
         val target = edits?.get("swipe_id")?.jsonPrimitive?.intOrNull ?: node.selectIndex
         val length = (edits?.get("swipes") as? JsonArray)?.size ?: node.messages.size

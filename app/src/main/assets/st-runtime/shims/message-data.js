@@ -2,6 +2,7 @@ import { deepClone } from './clone-util.js';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const origins = new WeakMap();
+const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 
 function projection(row, includeSwipes) {
     const { raw, index } = row;
@@ -77,15 +78,58 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
     const seen = new Map();
     const ambiguous = new Set();
     const replaced = new Set();
+    // A successful stamped write rebinds structural operations. It cannot vouch
+    // for detached Promise.all results still in flight. Keep those fences separate.
+    const arrayGuards = new Map();
+    function blockDetachedArrays(key) {
+        ambiguous.add(key);
+        arrayGuards.set(key, null);
+    }
+    function identity(row) {
+        return JSON.stringify([row.chat, row.token, row.raw.id, row.raw.swipe_id, row.raw.swipe_ids]);
+    }
     function remember(key, row) {
         const prior = seen.get(key);
         if (prior && !sameSnapshot(prior, row)) {
-            ambiguous.add(key);
-            if (prior.raw.id !== row.raw.id || prior.token !== row.token || prior.chat !== row.chat) {
-                replaced.add(key);
+            if (identity(prior) !== identity(row)) {
+                blockDetachedArrays(key);
+                if (prior.raw.id !== row.raw.id || prior.token !== row.token || prior.chat !== row.chat) {
+                    replaced.add(key);
+                }
+            } else if (!prior.acknowledged) {
+                ambiguous.add(key);
+                // A deletion or identical rewrite cannot be distinguished
+                // from an old clone by checking the remaining fields.
+                const distinguishable = row.raw.revisions.every((revision, i) => {
+                    if (revision === prior.raw.revisions[i]) return true;
+                    const before = prior.raw.variables[i] ?? {};
+                    const after = row.raw.variables[i] ?? {};
+                    return Object.keys(before).every(k => hasOwn(after, k)) &&
+                        Object.keys(after).some(k => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+                });
+                if (arrayGuards.get(key) !== null) arrayGuards.set(key, distinguishable ? identity(row) : null);
             }
         }
         seen.set(key, row);
+    }
+    // MVU clones each object, merges defaults and builds a new array. On
+    // revision divergence only allow extensions retaining all current fields
+    // of every branch. Destructive replacements need a stamped read.
+    function reconstructedTarget(key, values) {
+        const row = seen.get(key);
+        const guard = arrayGuards.get(key);
+        if (!row || row.acknowledged || !guard || guard !== identity(row) ||
+            !Array.isArray(values) || values.length !== row.raw.swipe_ids.length) {
+            throw Error('Ambiguous swipe array, use a freshly returned message');
+        }
+        for (const i of row.raw.swipe_ids.keys()) {
+            const current = Object.entries(row.raw.variables[i] ?? {});
+            if (!object(values[i]) || !current.every(([k, v]) =>
+                hasOwn(values[i], k) && JSON.stringify(values[i][k]) === JSON.stringify(v))) {
+                throw Error('Ambiguous swipe replacement, use a freshly returned message');
+            }
+        }
+        return row;
     }
     function sameSnapshot(a, b) {
         return a.owner === b.owner && a.chat === b.chat && a.token === b.token &&
@@ -95,7 +139,8 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
     }
     function previousTarget(key) {
         if (ambiguous.has(key)) throw Error('Ambiguous message snapshot, use the returned message object');
-        return seen.get(key);
+        const prior = seen.get(key);
+        return prior?.acknowledged ? undefined : prior;
     }
     function check() {
         if (!valid()) throw Error('Expired message context');
@@ -160,17 +205,31 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             const last = entries[entries.length - 1].row.index;
             for (const [key, prior] of seen) {
                 if (prior.index >= first && (remove || prior.index <= last)) {
-                    ambiguous.add(key);
+                    blockDetachedArrays(key);
                     seen.delete(key);
                 }
             }
         }
-        for (const { row } of entries) {
-            for (const key of [row.index, row.query.range, row.query.self, 'latest', -1]) {
-                if (seen.get(key) === row) seen.delete(key);
-            }
-        }
         if (rotate || remove) lastAddress = undefined;
+        else entries.forEach(({ row }, i) => {
+            const { edits } = patches[i];
+            // Only a validated write to the most recently observed target can
+            // retire its address conflict. Never rebind from a rejected batch.
+            for (const key of [row.index, row.query.range, row.query.self, 'latest', -1]) {
+                const latest = seen.get(key);
+                if (!latest || !sameSnapshot(latest, row)) continue;
+                if (lastAddress?.index === row.index) lastAddress = undefined;
+                // Retire the variable snapshot, but retain a small structural
+                // stamp so deletion cannot drift onto the next occupant.
+                const { id, swipe_ids, swipe_id } = row.raw;
+                seen.set(key, {
+                    ...row, acknowledged: true,
+                    raw: { id, message_id: row.raw.message_id, swipe_ids, swipe_id: edits.swipe_id ?? swipe_id },
+                });
+                ambiguous.delete(key);
+                replaced.delete(key);
+            }
+        });
         onWrite(patches, rotate || remove);
     }
     function target(option, usePrevious = false) {
@@ -186,7 +245,8 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         const [row] = read(query);
         if (!row) throw RangeError('Unknown message');
         if (query.self || query.latest) remember(query.self ?? 'latest', row);
-        return row;
+        // A post-commit lookup can itself discover a replacement.
+        return usePrevious ? previousTarget(query.range ?? query.self ?? 'latest') : row;
     }
     function variables(row) {
         const value = deepClone(row.raw.variables[row.raw.swipe_id] ?? {});
@@ -212,10 +272,9 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 // A value can be copied. Only an origin addressing the requested slot
                 // can supply its optimistic stamp, including relative addresses.
                 const same = source && (source.index === id || source.query.range === id);
-                if (!source && m.swipes_data !== undefined && replaced.has(id)) {
-                    throw Error('Ambiguous swipe array after message replacement');
-                }
-                const row = same ? source : previousTarget(id) || read({ range: id })[0];
+                const detached = !source && m.swipes_data !== undefined && arrayGuards.has(id);
+                const row = same ? source : detached ? reconstructedTarget(id, m.swipes_data) :
+                    target({ message_id: id }, true);
                 if (!row || (id >= 0 && row.index !== id)) throw RangeError('Unknown message');
                 const previous = merged.get(row.index);
                 if (previous && !sameSnapshot(previous.row, row)) {
@@ -252,7 +311,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             if (!bridge.commitMessageRows(request)) throw Error('Rejected message insertion');
             for (const [key, prior] of seen) {
                 if (key === 'latest' || key < 0 || (at !== 'end' && prior.raw.message_id >= rows[0].message_id)) {
-                    ambiguous.add(key);
+                    blockDetachedArrays(key);
                 }
             }
             lastAddress = undefined;

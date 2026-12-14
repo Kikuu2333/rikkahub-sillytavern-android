@@ -12,6 +12,7 @@ import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
@@ -308,11 +309,10 @@ class ChatVM(
     fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid) {
         if (parts.isEmptyInputMessage()) return
         analytics?.logEvent("ai_edit_message", null)
-        val index = conversation.value.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
-
-        viewModelScope.launch {
+        launchMessageOperation {
             chatService.editMessage(_conversationId, messageId, parts)
-            fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_EDITED)
+            val index = conversation.value.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+            if (index >= 0) fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_EDITED)
         }
     }
 
@@ -401,16 +401,29 @@ class ChatVM(
         chatService.updateDraftConversationFolder(_conversationId, folderId)
     }
 
-    // 切换备选回复（swipe）
-    fun selectMessageNode(nodeId: Uuid, selectIndex: Int) {
+    private fun launchMessageOperation(operation: suspend () -> Unit) {
         viewModelScope.launch {
-            runCatching { chatService.selectMessageNode(_conversationId, nodeId, selectIndex) }
+            try {
+                operation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(e, _conversationId, title = context.getString(R.string.error_title_operation))
+            }
+        }
+    }
+
+    // 在启动协程前固定切换目标，避免复用已过期的分支序号。
+    fun selectMessageNode(nodeId: Uuid, selectIndex: Int) {
+        val branch = conversation.value.messageNodes.find { it.id == nodeId }?.messages?.getOrNull(selectIndex)
+        launchMessageOperation {
+            chatService.selectMessageBranch(_conversationId, nodeId, checkNotNull(branch) { "Invalid swipe" }.id)
         }
     }
 
     fun deleteMessage(message: UIMessage) {
-        viewModelScope.launch {
-            chatService.deleteMessage(_conversationId, message)
+        launchMessageOperation {
+            chatService.deleteMessage(_conversationId, message.id)
         }
     }
 
@@ -421,7 +434,7 @@ class ChatVM(
             if (node.messages.any { it.id in deleteIds }) idx else null
         }
 
-        viewModelScope.launch {
+        launchMessageOperation {
             chatService.deleteMessages(_conversationId, deleteIds)
             indices.sortedDescending().forEach { fireMessageEvent(it, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED) }
         }
@@ -525,15 +538,15 @@ class ChatVM(
         val texts = targets.mapNotNull { node ->
             (node.messages.getOrNull(node.selectIndex) ?: node.messages.firstOrNull())
         }.map { it.toText() }
-        viewModelScope.launch {
+        launchMessageOperation {
             chatService.deleteMessages(_conversationId, targets.flatMap { node -> node.messages.map { it.id } })
         }
         return texts
     }
 
     fun saveConversationAsync() {
-        viewModelScope.launch {
-            chatService.saveConversation(_conversationId, conversation.value)
+        launchMessageOperation {
+            chatService.saveLatestConversation(_conversationId)
         }
     }
 

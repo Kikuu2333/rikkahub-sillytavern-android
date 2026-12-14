@@ -924,28 +924,32 @@ function rememberVariables(raw) {
 }
 
 const contentFields = ['mes', 'swipes', 'swipe_id', 'is_system', 'name'];
+const sameList = (a, b) => Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+function changedFields(raw, base) {
+    return contentFields.filter(k => k === 'swipes' ? !sameList(raw.swipes, base.swipes) : raw[k] !== base[k]);
+}
 
-// A refresh may race raw ST mutations. Retain their original CAS versions and
-// content baselines, even when another window has since updated that branch.
+// Pending ST fields belong to the original selected branch and ordered UUIDs.
+// Discard conflicts explicitly, without acknowledging unrelated variable writes.
 function mergeFreshRow(raw, fresh, confirmed = {}) {
     const old = variableSnapshots.get(raw);
     const next = variableSnapshots.get(fresh);
-    const previous = chatFingerprintParts[raw.message_id];
-    const local = chatFingerprintPart(raw);
-    let fingerprint = chatFingerprintPart(fresh);
-    if (local !== previous) {
-        const baseline = JSON.parse(previous);
-        const incoming = JSON.parse(fingerprint);
-        const fields = JSON.parse(local);
-        contentFields.forEach((field, i) => {
-            if (!(field in confirmed) && JSON.stringify(fields[i]) !== JSON.stringify(baseline[i])) {
-                fresh[field] = raw[field];
-                incoming[i] = baseline[i];
-            }
-        });
-        fingerprint = JSON.stringify(incoming);
+    const base = chatFingerprintParts[raw.message_id];
+    const fingerprint = chatFingerprintPart(fresh);
+    const sameTarget = raw.id === base.id && fresh.id === base.id &&
+        sameList(raw.swipe_ids, base.ids) && sameList(fresh.swipe_ids, base.ids) &&
+        fresh.swipe_id === base.swipe_id;
+    for (const field of changedFields(raw, base)) {
+        if (field in confirmed && JSON.stringify(confirmed[field]) === JSON.stringify(raw[field])) continue;
+        if (!sameTarget || field in confirmed ||
+            (field === 'swipes' ? !sameList(fingerprint.swipes, base.swipes) : fingerprint[field] !== base[field]) ||
+            (field === 'name' && fingerprint.stored_name !== base.stored_name)) {
+            safeWarn('Rejected stale ST edit: ' + field);
+            continue;
+        }
+        fresh[field] = raw[field];
     }
-    raw.swipe_ids.forEach((id, i) => {
+    base.ids.forEach((id, i) => {
         if (old[i] === JSON.stringify(raw.variables[i])) return;
         const pos = fresh.swipe_ids.indexOf(id);
         if (pos < 0) return;
@@ -975,7 +979,7 @@ function reflectMessageWrites(patches, rotate) {
         if (!Object.keys(patch.edits).length) continue;
         const reply = JSON.parse(callBridge('readMessageRows', JSON.stringify({ range: patch.message_id })) || 'null');
         const fresh = reply?.snapshot.rows[0];
-        if (fresh?.id !== raw.id || reply.token !== rawSource?.token) continue;
+        if (fresh?.id !== raw.id || reply.token !== rawSource?.token || reply.snapshot.chat !== rawSource?.chat) continue;
         rememberVariables(fresh);
         chatFingerprintParts[patch.message_id] = mergeFreshRow(raw, fresh, patch.edits);
         Object.assign(raw, fresh);
@@ -1011,10 +1015,16 @@ function pullChat(force) {
     chat.forEach(rememberVariables);
     const same = previous && previous.chat === rawSource?.chat && previous.token === rawSource.token;
     const prior = same ? new Map(state.chat.map(raw => [raw.id, raw])) : null;
-    chatFingerprintParts = chat.map(fresh => {
+    const fingerprints = chat.map(fresh => {
         const raw = prior?.get(fresh.id);
+        prior?.delete(fresh.id);
         return raw && variableSnapshots.has(raw) ? mergeFreshRow(raw, fresh) : chatFingerprintPart(fresh);
     });
+    prior?.forEach(raw => {
+        const base = chatFingerprintParts[raw.message_id];
+        if (base && changedFields(raw, base).length) safeWarn('Rejected ST edit on deleted node');
+    });
+    chatFingerprintParts = fingerprints;
     state.chat = chat;
 }
 
@@ -1227,13 +1237,11 @@ function saveChat() {
     pushChatContent();
 }
 function chatFingerprintPart(m) {
-    return JSON.stringify([
-        m && m.mes != null ? String(m.mes) : '',
-        m && Array.isArray(m.swipes) ? m.swipes : [],
-        m && typeof m.swipe_id === 'number' ? m.swipe_id : 0,
-        !!(m && m.is_system),
-        m && m.name != null ? String(m.name) : '',
-    ]);
+    return {
+        id: m.id, ids: m.swipe_ids.slice(), swipe_id: m.swipe_id,
+        mes: m.mes, swipes: m.swipes.slice(), name: m.name, stored_name: m.stored_name,
+        is_system: m.is_system,
+    };
 }
 /**
  * 把 JS 侧对聊天记录内容的修改（swipes / swipe_id / mes / is_system / name）回写宿主。
@@ -1244,25 +1252,30 @@ function pushChatContent() {
     const patches = [];
     state.chat.forEach((raw, index) => {
         const old = variableSnapshots.get(raw);
-        if (!old || raw.message_id !== index) return;
+        const base = chatFingerprintParts[index];
+        if (!old || raw.message_id !== index || !base || raw.id !== base.id || !sameList(raw.swipe_ids, base.ids)) {
+            safeWarn('Rejected ST edit with changed identities');
+            return;
+        }
         const changes = [];
         raw.variables.forEach((value, i) => {
             if (JSON.stringify(value) !== old[i]) {
                 changes.push({ id: raw.swipe_ids[i], revision: raw.revisions[i], value });
             }
         });
-        const edits = {};
-        if (chatFingerprintPart(raw) !== chatFingerprintParts[index]) {
-            const [text, swipes, selected, hidden, name] = JSON.parse(chatFingerprintParts[index]);
-            if (text !== raw.mes) edits.mes = raw.mes;
-            if (JSON.stringify(swipes) !== JSON.stringify(raw.swipes)) edits.swipes = raw.swipes;
-            if (selected !== raw.swipe_id) edits.swipe_id = raw.swipe_id;
-            if (hidden !== raw.is_system) edits.is_system = raw.is_system;
-            if (name !== raw.name) edits.name = raw.name;
+        const edits = {}, expected = {};
+        for (const field of changedFields(raw, base)) {
+            if (raw.swipe_id !== base.swipe_id && ['mes', 'name', 'is_system'].includes(field)) {
+                safeWarn('Rejected ambiguous ST edit during swipe change: ' + field);
+                continue;
+            }
+            edits[field] = raw[field];
+            if (field === 'name') expected.name = base.stored_name ?? null;
+            else if (field !== 'swipe_id') expected[field] = base[field];
         }
         if (changes.length || Object.keys(edits).length) {
-            const selected = JSON.parse(chatFingerprintParts[index])[2];
-            patches.push({ message_id: index, node: raw.id, selected, ids: raw.swipe_ids, changes, edits });
+            patches.push({ message_id: index, node: base.id, selected: base.swipe_id, ids: base.ids,
+                changes, edits, expected });
         }
     });
     if (!patches.length) return;
@@ -1621,7 +1634,7 @@ function stUpdateMessageBlock(messageId, message, options) {
             const cur = state.chat[idx];
             if (message && typeof message === 'object') {
                 for (const k of Object.keys(message)) {
-                    if (['variables', 'id', 'swipe_ids', 'revisions', 'message_id'].includes(k)) continue;
+                    if (['variables', 'id', 'swipe_ids', 'revisions', 'stored_name', 'message_id'].includes(k)) continue;
                     cur[k] = message[k];
                 }
             }

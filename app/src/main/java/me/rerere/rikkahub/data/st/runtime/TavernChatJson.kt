@@ -43,7 +43,7 @@ private val tavernChatJson = Json {
  * - 在 200~500 楼长对话中，每次发送消息、`fireEvent` 或流式输出 token 时，`RikkaBridge.getChatJson()`
  *   都会被调用；但绝大部分历史楼层的 `MessageNode` 引用与内容完全未变。
  * - `NodeCacheKey` 完整覆盖被序列化进单楼层 JSON 的全部字段：
- *   `(nodeId, index, selectIndex, messagesSize, currentMsgId, currentText, swipes, sendDate, isUser, isHidden, speakerName, swipeIds, variables, revisions)`。
+ *   `(nodeId, index, selectIndex, messagesSize, currentMsgId, currentText, swipes, sendDate, isUser, isHidden, speakerName, storedName, swipeIds, variables, revisions)`。
  * - 这样无论是修改未选中的后台分支（non-selected swipe）、修改角色卡 `alternateGreetings` 文本、修改发送时间或发言者角色，
  *   还是遇到相同 32-bit `hashCode()` 的不同字符串（如 `"Aa"` 与 `"BB"`），缓存键均能通过精确相等性比较立即识别并重建，绝不返回陈旧 JSON！
  */
@@ -62,6 +62,7 @@ internal object TavernChatJsonCache {
         val isUser: Boolean,
         val isHidden: Boolean,
         val speakerName: String,
+        val storedName: String?,
         val swipeIds: List<String>,
         val variables: List<String?>,
         val revisions: List<Long>,
@@ -101,6 +102,7 @@ internal object TavernChatJsonCache {
             isUser = isUser,
             isHidden = current.isHidden,
             speakerName = speakerName,
+            storedName = current.name,
             swipeIds = branches.map { it.id.toString() },
             variables = branches.map { it.mvuData },
             revisions = branches.map { it.mvuRevision },
@@ -118,6 +120,7 @@ internal object TavernChatJsonCache {
                 JsonPrimitive(value != null || key.revisions[i] != 0L)
             }))
             put("name", speakerName)
+            put("stored_name", JsonPrimitive(current.name))
             put("is_user", isUser)
             put("is_system", current.isHidden)
             put("send_date", sendDate)
@@ -397,7 +400,7 @@ fun exportConversationToStJsonl(
     val arr = runCatching { Json.parseToJsonElement(chatArrayJson) as? JsonArray }.getOrNull() ?: JsonArray(emptyList())
     for ((index, el) in arr.withIndex()) {
         val obj = el as? JsonObject ?: continue
-        val fields = obj - setOf("id", "swipe_ids", "revisions", "variables", "variables_present")
+        val fields = obj - setOf("id", "swipe_ids", "revisions", "variables", "variables_present", "stored_name")
         val branches = conversation.messageNodes[index].messages
         val values = branches.map { msg -> msg.mvuData?.messageVariables() ?: kotlinx.serialization.json.JsonNull }
         lines += JsonObject(
