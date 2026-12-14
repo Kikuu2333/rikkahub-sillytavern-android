@@ -410,6 +410,13 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - `node --test --test-isolation=none tools/st-runtime/*.test.mjs` 原 83 加新增 6，共 **89/89**，失败及跳过均为 0。新增覆盖有无显式重读、连续提交、远端交错、清空、相对地址，兼验连续 MVU 初始化调用形状、带来源更新及删除。两文件 node --check 和 git diff --check 通过。Kotlin 与桥协议未变，未重跑 Kotlin 或 Android 编译，未构建 APK。
 - 业务 `249e9bc97fd2bb1316e548df3938657388885c05`，回归 `36b73b4ffa048c05cf1d7cd0c592a8fdd2927c42`，开发记录单独提交。
 
+### HD-G2A.1 · 2026-12-14 Android 集成构建准备
+
+- HD-2A.3 已通过最终独立源码复核，F03 源码审查通过。独立 JS 探针在 R02.1 修订前成功复现旧匿名数组覆盖，修订后确认有无重新读取、负数寻址、显式清空及本地与远端交错场景均正确拒绝旧数组。正常连续初始化、带来源写入及合法删除通过独立 JS 探针。
+- 开发侧累计核心回归为 Node 89/89、独立 Kotlin 33/33。Android 编译、真实 Room、完整 MVU 初始化及真机持久化仍待验证。
+- 测试分支从 `32df75ab58bbfbc8520a2d2a831549f37d97fc53` 合并候选版本 `3286fa5a827ece19006c0ff9ad4ae7603babf3d6`，保留双方历史。测试构建沿用固定证书、`MVU_DEBUG_KEYSTORE_BASE64`、独立应用包名 `me.rerere.rikkahub.huadeng.debug`、基于 applicationId 的 Provider authority、既有签名因子检查放宽和原 Actions 配置。
+- 在 Fork 的 MVU Debug APK 工作流手动选择 `test/mvu-debug`，stage 填 `HD-G2A.1`。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
