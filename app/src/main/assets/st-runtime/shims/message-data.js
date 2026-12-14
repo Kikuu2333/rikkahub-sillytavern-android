@@ -96,18 +96,21 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 if (prior.raw.id !== row.raw.id || prior.token !== row.token || prior.chat !== row.chat) {
                     replaced.add(key);
                 }
-            } else if (!prior.acknowledged) {
-                ambiguous.add(key);
-                // A deletion or identical rewrite cannot be distinguished
-                // from an old clone by checking the remaining fields.
-                const distinguishable = row.raw.revisions.every((revision, i) => {
+            } else {
+                // Acknowledgement retires the write target, not the evidence
+                // needed to recognize clones detached before that write.
+                if (!prior.acknowledged) ambiguous.add(key);
+                // Repeated local initialization can write identical values.
+                // Still require the rebuilt array to retain all current fields.
+                const canExtend = row.raw.revisions.every((revision, i) => {
                     if (revision === prior.raw.revisions[i]) return true;
                     const before = prior.raw.variables[i] ?? {};
                     const after = row.raw.variables[i] ?? {};
-                    return Object.keys(before).every(k => hasOwn(after, k)) &&
+                    if (Object.keys(before).some(k => !hasOwn(after, k))) return false;
+                    return prior.acknowledged ||
                         Object.keys(after).some(k => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
                 });
-                if (arrayGuards.get(key) !== null) arrayGuards.set(key, distinguishable ? identity(row) : null);
+                if (arrayGuards.get(key) !== null) arrayGuards.set(key, canExtend ? identity(row) : null);
             }
         }
         seen.set(key, row);
@@ -116,9 +119,18 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
     // revision divergence only allow extensions retaining all current fields
     // of every branch. Destructive replacements need a stamped read.
     function reconstructedTarget(key, values) {
-        const row = seen.get(key);
+        // Refresh a consumed address BEFORE deciding whether the array is safe.
+        // A relative address also has to respect its absolute floor's guard.
+        const previous = seen.get(key);
+        const row = !previous || previous.acknowledged ? read({ range: key })[0] : previous;
+        if (!row) throw RangeError('Unknown message');
+        if (arrayGuards.has(key)) validateArray(key, row, values);
+        if (key !== row.index && arrayGuards.has(row.index)) validateArray(row.index, row, values);
+        return row;
+    }
+    function validateArray(key, row, values) {
         const guard = arrayGuards.get(key);
-        if (!row || row.acknowledged || !guard || guard !== identity(row) ||
+        if (!guard || guard !== identity(row) ||
             !Array.isArray(values) || values.length !== row.raw.swipe_ids.length) {
             throw Error('Ambiguous swipe array, use a freshly returned message');
         }
@@ -129,7 +141,6 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 throw Error('Ambiguous swipe replacement, use a freshly returned message');
             }
         }
-        return row;
     }
     function sameSnapshot(a, b) {
         return a.owner === b.owner && a.chat === b.chat && a.token === b.token &&
@@ -219,12 +230,15 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 const latest = seen.get(key);
                 if (!latest || !sameSnapshot(latest, row)) continue;
                 if (lastAddress?.index === row.index) lastAddress = undefined;
-                // Retire the variable snapshot, but retain a small structural
-                // stamp so deletion cannot drift onto the next occupant.
-                const { id, swipe_ids, swipe_id } = row.raw;
+                // Preserve the immutable read baseline through the next lookup.
+                // Only the structural selection is rebound immediately.
+                const { id, message_id, swipe_ids, swipe_id, variables, revisions } = row.raw;
+                if (edits.swipe_id !== undefined || (edits.swipes && edits.swipes.length !== swipe_ids.length)) {
+                    arrayGuards.set(key, null);
+                }
                 seen.set(key, {
                     ...row, acknowledged: true,
-                    raw: { id, message_id: row.raw.message_id, swipe_ids, swipe_id: edits.swipe_id ?? swipe_id },
+                    raw: { id, message_id, swipe_ids, swipe_id: edits.swipe_id ?? swipe_id, variables, revisions },
                 });
                 ambiguous.delete(key);
                 replaced.delete(key);
@@ -272,7 +286,11 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 // A value can be copied. Only an origin addressing the requested slot
                 // can supply its optimistic stamp, including relative addresses.
                 const same = source && (source.index === id || source.query.range === id);
-                const detached = !source && m.swipes_data !== undefined && arrayGuards.has(id);
+                // Explicit sparse patches address individual branches. A rebuilt
+                // full array has no such intent and must pass the clone guard.
+                const values = m.swipes_data;
+                const detached = !source && Array.isArray(values) && values.length > 0 &&
+                    !values.includes(undefined);
                 const row = same ? source : detached ? reconstructedTarget(id, m.swipes_data) :
                     target({ message_id: id }, true);
                 if (!row || (id >= 0 && row.index !== id)) throw RangeError('Unknown message');
