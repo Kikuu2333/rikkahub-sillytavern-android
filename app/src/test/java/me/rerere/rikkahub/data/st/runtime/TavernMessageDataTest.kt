@@ -19,6 +19,9 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.GenerationMessageTargets
+import me.rerere.rikkahub.service.deleteBranches
+import me.rerere.rikkahub.service.editBranch
+import me.rerere.rikkahub.service.selectBranch
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -435,5 +438,126 @@ class TavernMessageDataTest {
             .jsonObject.getValue("rows").jsonArray.single().jsonObject
         assertEquals("[false,true]", row["variables_present"].toString())
         assertEquals("[{},{}]", row["variables"].toString())
+    }
+
+    @Test fun staleNativePublicationReportsConflictAfterBridgeInsert() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        val preparing = CompletableDeferred<Unit>()
+        val inserted = CompletableDeferred<Unit>()
+        val edit = launch {
+            val stale = session.state.value.upsertMessage(first.id, UIMessage.assistant("edit"))
+            preparing.complete(Unit)
+            inserted.await()
+            assertFalse(session.publishSavedConversation(stale, true))
+        }
+        preparing.await()
+        val change = chat.patchMessages(Json.parseToJsonElement("""
+            {"chat":"${chat.id}", "inserts":[{"message":"new","data":{"v":1}}]}
+        """).jsonObject, emptyList())
+        session.publishMessageChange(change)
+        inserted.complete(Unit)
+        edit.join()
+        assertEquals(change.conversation.messageNodes, session.state.value.messageNodes)
+    }
+
+    private fun Conversation.content(edits: String, expected: String = "{}"): JsonObject {
+        val stamp = deletion(0)
+        val row = stamp.getValue("patches").jsonArray.single().jsonObject
+        val update = JsonObject(row + mapOf(
+            "edits" to Json.parseToJsonElement(edits),
+            "expected" to Json.parseToJsonElement(expected),
+        ))
+        return JsonObject((stamp - "delete") + ("patches" to JsonArray(listOf(update))))
+    }
+
+    @Test fun rawContentChecksOriginalFieldsEvenWithoutRefresh() {
+        val text = chat.content("""{"mes":"mine"}""", """{"mes":"b"}""")
+        val swipes = chat.content("""{"swipes":["one","two"]}""", """{"swipes":["a","b"]}""")
+        val rename = chat.content("""{"name":"new"}""", """{"name":null}""")
+        val hide = chat.content("""{"is_system":true}""", """{"is_system":false}""")
+        val remote = chat.apply(chat.content("""{"mes":"remote"}"""))
+        remote.reject(text)
+        remote.reject(swipes)
+        remote.apply(rename).reject(rename)
+        remote.apply(hide).reject(hide)
+        assertEquals("mine", chat.apply(hide).apply(text).currentMessages.first().toText())
+        chat.apply(chat.content("""{"swipe_id":0}""")).reject(text)
+        chat.apply(chat.content("""{"swipes":["a","b","c"]}""")).reject(text)
+    }
+
+    @Test fun editAfterSuspensionKeepsBridgeInsertionAndVariables() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        val preparing = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val edit = launch {
+            val base = session.state.value
+            val target = base.messageNodes.first()
+            preparing.complete(Unit)
+            resume.await()
+            session.saveMutex.withLock {
+                assertTrue(session.publishSavedConversation(base, true) {
+                    it.editBranch(target.id, target.currentMessage, UIMessage.assistant("edited").parts)
+                })
+            }
+        }
+        preparing.await()
+        val insertion = Json.parseToJsonElement("""
+            {"chat":"${chat.id}","before":"${first.id}","inserts":[{"message":"new","data":{"v":1}}]}
+        """).jsonObject
+        session.publishMessageChange(chat.patchMessages(insertion, emptyList()))
+        val now = session.state.value
+        session.publishMessageChange(now.patchMessages(now.patch(1), emptyList()))
+        resume.complete(Unit)
+        edit.join()
+        val saved = session.state.value
+        assertEquals("""{"v":1}""", saved.currentMessages[0].mvuData)
+        assertEquals("edited", saved.currentMessages[1].toText())
+        assertEquals("""{"score":7}""", saved.messageNodes[1].messages[1].mvuData)
+        assertEquals(second, saved.messageNodes.last())
+    }
+
+    @Test fun selectionAndDeletionResolveBranchIdsAfterBridgeChanges() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        val add = chat.content("""{"swipes":["a","b","c"],"swipe_id":2}""")
+        session.publishMessageChange(chat.patchMessages(add, emptyList()))
+        val third = session.state.value.currentMessages.first()
+        assertTrue(session.publishSavedConversation(chat, true) {
+            it.deleteBranches(mapOf(first.id to setOf(a.id)))
+        })
+        assertEquals(third.id, session.state.value.currentMessages.first().id)
+        assertTrue(session.publishSavedConversation(chat, true) { it.selectBranch(first.id, b.id) })
+        assertEquals(b.id, session.state.value.currentMessages.first().id)
+        assertEquals(0, session.state.value.messageNodes.first().selectIndex)
+        val current = session.state.value
+        session.publishMessageChange(current.patchMessages(current.deletion(0), emptyList(), deleteSelectedOnly = true))
+        assertThrows(IllegalStateException::class.java) {
+            session.publishSavedConversation(chat, true) { it.selectBranch(first.id, b.id) }
+        }
+        assertEquals(third.id, session.state.value.currentMessages.first().id)
+    }
+
+    @Test fun staleSnapshotsAndInvalidLocalIntentsNeverReviveDeletedMessages() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        session.publishMessageChange(chat.patchMessages(chat.deletion(0), emptyList()))
+        assertFalse(session.publishSavedConversation(chat, false))
+        assertThrows(IllegalStateException::class.java) {
+            session.publishSavedConversation(chat, true) { it.editBranch(first.id, b, a.parts) }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            session.publishSavedConversation(chat, true) {
+                it.deleteBranches(mapOf(first.id to setOf(b.id), second.id to setOf(second.currentMessage.id)))
+            }
+        }
+        assertTrue(session.publishSavedConversation(chat, false) { it })
+        assertEquals(listOf(second), session.state.value.messageNodes)
+    }
+
+    @Test fun concurrentTextChangeRefusesStaleNativeEdit() = runBlocking {
+        val session = ConversationSession(chat.id, chat, this, {})
+        session.publishMessageChange(chat.patchMessages(chat.content("""{"mes":"remote"}"""), emptyList()))
+        assertThrows(IllegalStateException::class.java) {
+            session.publishSavedConversation(chat, true) { it.editBranch(first.id, b, a.parts) }
+        }
+        assertEquals("remote", session.state.value.currentMessages.first().toText())
     }
 }

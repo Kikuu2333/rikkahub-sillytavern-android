@@ -436,3 +436,208 @@ test('P01/P05 deleting a read floor invalidates a pending reconstructed swipe ar
     await assert.rejects(api.setChatMessages([{ message_id: 0, swipes_data: await pending }]), /Ambiguous/);
     assert.equal(f.requests.length, 1);
 });
+
+test('R01 pending A text never follows an API switch to B', async t => {
+    const f = rawChat(t);
+    Object.assign(f.raw, { swipe_id: 0, mes: 'first' });
+    f.pullChat(true);
+    f.state.chat[0].mes = 'edited A';
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = request => {
+        Object.assign(f.raw, { swipe_id: 1, mes: 'second' });
+        return commit(request);
+    };
+    await setChatMessages([{ message_id: 0, swipe_id: 1 }], { refresh: 'none' });
+    f.saveChat();
+    assert.equal(f.last().edits.mes, undefined);
+    assert.equal(f.last().changes[0].id, 'a');
+    assert.match(f.warnings[0], /Rejected/);
+});
+
+async function initialize(row) {
+    const swipes_data = await Promise.all(row.swipes.map(async (_, i) => ({
+        ...structuredClone(row.swipes_data[i]), schema: {}, stat_data: { i },
+    })));
+    return setChatMessages([{ message_id: 0, swipes_data }]);
+}
+
+test('R02 MVU initialization after observing a new revision keeps fresh evidence', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0, { include_swipes: true });
+    f.raw.variables[1].b = 3;
+    f.raw.revisions[1] = '5';
+    const [fresh] = getChatMessages(0, { include_swipes: true });
+    await initialize(fresh);
+    assert.equal(f.last().changes[1].revision, '5');
+    await assert.rejects(initialize(old));
+    assert.equal(f.requests.length, 1);
+});
+
+test('R02 stamped rebind of a replaced floor permits deletion', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0);
+    f.raw.id = 'next';
+    f.raw.swipe_ids = ['c', 'd'];
+    const [fresh] = getChatMessages(0);
+    fresh.data.v = 1;
+    await setChatMessages([fresh]);
+    await window.__rikkaMessages.deleteChatMessages([0]);
+    assert.equal(f.last().node, 'next');
+    await assert.rejects(initialize(old));
+});
+
+for (const [action, ids, selected] of [
+    ['delete', ['a'], 0], ['append', ['a', 'b', 'c'], 1], ['reorder', ['b', 'a'], 1],
+]) test('R01 rejects branch content on ' + action + ' while following variable UUID', t => {
+    const f = rawChat(t);
+    const row = f.state.chat[0];
+    Object.assign(row, { mes: 'edit', name: 'nick', is_system: true });
+    row.swipes[0] = 'dirty';
+    const swipes = ids.map(id => ({ a: 'first', b: 'second', c: 'third' })[id]);
+    Object.assign(f.raw, { swipe_ids: ids, swipe_id: selected, mes: swipes[selected], swipes,
+        variables: ids.map(() => ({})), revisions: ids.map(() => '0') });
+    f.pullChat(true);
+    f.saveChat();
+    assert.deepEqual(f.last().edits, {});
+    assert.equal(f.last().changes[0].id, 'a');
+    assert.equal(f.warnings.length, 4);
+});
+
+test('R01 conflicting remote text rejects only the pending text on refresh', t => {
+    const f = rawChat(t);
+    Object.assign(f.state.chat[0], { mes: 'local', name: 'nick' });
+    f.raw.mes = f.raw.swipes[1] = 'remote';
+    f.pullChat(true);
+    f.saveChat();
+    assert.deepEqual(f.last().edits, { name: 'nick' });
+    assert.deepEqual(f.last().expected, { name: null });
+    assert.match(f.warnings[0], /mes/);
+    assert.equal(f.state.chat[0].mes, 'remote');
+});
+
+test('R01 pending selection and swipe texts reject conflicting JSR refresh', async t => {
+    const f = rawChat(t);
+    f.state.chat[0].swipe_id = 0;
+    f.state.chat[0].swipes[0] = 'mine';
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = request => {
+        f.raw.swipes[0] = 'remote';
+        return commit(request);
+    };
+    await setChatMessages([{ message_id: 0, swipes: ['remote', 'second'] }]);
+    f.saveChat();
+    assert.deepEqual(f.last().edits, { swipe_id: 0 });
+    assert.match(f.warnings[0], /swipes/);
+});
+
+test('R01 direct mixed selection cannot redirect name, hidden or text', t => {
+    const f = rawChat(t);
+    Object.assign(f.state.chat[0], { swipe_id: 0, name: 'local', is_system: true, mes: 'edit' });
+    f.saveChat();
+    assert.deepEqual(f.last().edits, { swipe_id: 0 });
+    assert.ok(f.warnings.length >= 3);
+});
+
+test('R01 failed raw content save retains its original compare value', t => {
+    const f = rawChat(t);
+    f.state.chat[0].mes = 'local';
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = req => { commit(req); return false; };
+    f.saveChat();
+    f.pullChat(true);
+    f.saveChat();
+    assert.deepEqual(f.requests[0], f.requests[1]);
+    assert.deepEqual(f.last().expected, { mes: 'second' });
+    assert.equal(f.last().selected, 1);
+});
+
+test('R02 consecutive fresh reads and rebuilt writes after a remote update', async t => {
+    const f = fixture(t);
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = req => {
+        const ok = commit(req);
+        for (const change of f.last().changes) {
+            const i = f.raw.swipe_ids.indexOf(change.id);
+            f.raw.variables[i] = change.value;
+            f.raw.revisions[i] = String(+change.revision + 1);
+        }
+        return ok;
+    };
+    const read = () => getChatMessages(0, { include_swipes: true })[0];
+    await initialize(read());
+    const old = read();
+    f.raw.variables[1].b = 4;
+    f.raw.revisions[1] = '6';
+    await initialize(read());
+    await initialize(read());
+    read();
+    await assert.rejects(initialize(old), /Ambiguous/);
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.raw.variables[1].b, 4);
+});
+
+test('R02 explicit clear requires stamped recovery and rejects detached legacy values', async t => {
+    const f = fixture(t);
+    const [old] = getChatMessages(0);
+    f.raw.variables[1] = {};
+    f.raw.revisions[1] = '5';
+    const [fresh] = getChatMessages(0, { include_swipes: true });
+    await assert.rejects(initialize(old), /Ambiguous/);
+    fresh.swipes_data[1].confirmed = true;
+    await setChatMessages([fresh]);
+    assert.equal(f.last().changes[0].revision, '5');
+    await assert.rejects(initialize(old), /Ambiguous/);
+});
+
+test('R02 failed rebind retains last address, success protects replacement against another reuse', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: 'node' });
+    api.getLastMessageId();
+    api.getChatMessages(-1);
+    f.raw.id = 'new';
+    const [fresh] = api.getChatMessages(-1);
+    fresh.data.answer = 42;
+    const commit = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = () => false;
+    await assert.rejects(api.setChatMessages([fresh]), /Stale/);
+    await assert.rejects(api.deleteChatMessages([-1]), /Stale/);
+    f.bridge.commitMessageRows = commit;
+    await api.setChatMessages([fresh]);
+    f.raw.id = 'newer';
+    await assert.rejects(api.deleteChatMessages([0]), /Stale/);
+    f.raw.id = 'new';
+    await api.deleteChatMessages([-1]);
+    assert.equal(f.last().node, 'new');
+});
+
+test('R02 refreshed selection on the same node does not block rotation', t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    api.getChatMessages(0);
+    f.raw.swipe_id = 0;
+    api.getChatMessages(0);
+    Object.assign(f.source.snapshot, { count: 2, last: 'other' });
+    f.source.snapshot.rows.push({ ...f.raw, id: 'other', message_id: 1 });
+    api.rotate(0, 1, 2);
+    assert.equal(f.requests[0].rotate, 1);
+});
+
+test('R02 a post-commit lookup discovering a different occupant cannot auto-rebind', async t => {
+    const f = fixture(t);
+    await setChatMessages([{ message_id: 0, data: { v: 1 } }]);
+    f.raw.id = 'replacement';
+    f.raw.swipe_ids = ['x', 'y'];
+    await assert.rejects(setChatMessages([{ message_id: 0, swipes_data: [{ old: true }, {}] }]), /Ambiguous/);
+    assert.equal(f.requests.length, 1);
+});
+
+test('R01 removing a whole dirty node reports the rejected edit', t => {
+    const f = rawChat(t);
+    f.state.chat[0].mes = 'local';
+    f.source.snapshot.rows = [];
+    f.pullChat(true);
+    f.saveChat();
+    assert.equal(f.requests.length, 0);
+    assert.match(f.warnings[0], /deleted node/);
+});
