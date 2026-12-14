@@ -531,7 +531,18 @@ class ChatService(
     fun publishConversationUpdate(conversation: Conversation) {
         val session = sessionManager.get(conversation.id) ?: return
         if (session.isGenerating) return
-        synchronized(session) { session.updateConversation(conversation) }
+        synchronized(session) {
+            // Background append has already passed the Room baseline check. Only
+            // accept it if its prefix still coincides with the current session.
+            val current = session.state.value
+            if (conversation.messageNodes.size < current.messageNodes.size ||
+                conversation.messageNodes.subList(0, current.messageNodes.size) != current.messageNodes
+            ) return
+            session.updateConversation(current.copy(
+                messageNodes = conversation.messageNodes,
+                updateAt = conversation.updateAt,
+            ))
+        }
     }
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> {
@@ -615,7 +626,15 @@ class ChatService(
                         folderId = draftFolderId,
                     )
                 } else {
-                    conversation.copy(folderId = draftFolderId).updateCurrentMessages(presetMessages)
+                    val draft = conversation.copy(folderId = draftFolderId).updateCurrentMessages(presetMessages)
+                    val first = draft.messageNodes.firstOrNull()
+                    val greeting = assistant.tavernData?.firstMessage
+                    if (first != null && first.role == MessageRole.ASSISTANT && !greeting.isNullOrBlank() &&
+                        assistant.presetMessages.first().toText() == greeting
+                    ) {
+                        val primary = first.currentMessage.copy(pendingGreetingNode = first.id)
+                        draft.copy(messageNodes = listOf(first.copy(messages = listOf(primary))) + draft.messageNodes.drop(1))
+                    } else draft
                 }
             }
         }
@@ -1562,7 +1581,7 @@ class ChatService(
         runCatching {
 
             // reset suggestions
-            updateConversation(conversationId, initialConversation.copy(chatSuggestions = emptyList()))
+            updateConversationState(conversationId) { it.copy(chatSuggestions = emptyList()) }
 
             // memory tool
             // 酒馆模式且不保留工具：请求里没有任何工具，能力告警与 MCP 校验都不适用
@@ -1641,6 +1660,7 @@ class ChatService(
                 }
             } else null
 
+            val targets = GenerationMessageTargets(conversation)
             generationLoop.generateText(
                 conversationId = conversationId,
                 settings = settings,
@@ -1670,13 +1690,16 @@ class ChatService(
                 stopGenerationForeground()
 
                 // 可能被取消了，或者意外结束，兜底更新
-                val updatedConversation = getConversationFlow(conversationId).value.copy(
-                    messageNodes = getConversationFlow(conversationId).value.messageNodes.map { node ->
-                        node.copy(messages = node.messages.map { it.finishReasoning() })
-                    },
-                    updateAt = Instant.now()
-                )
-                updateConversation(conversationId, updatedConversation)
+                val updatedConversation = synchronized(session) {
+                    val current = session.state.value
+                    session.updateConversation(current.copy(
+                        messageNodes = current.messageNodes.map { node ->
+                            node.copy(messages = node.messages.map { it.finishReasoning() })
+                        },
+                        updateAt = Instant.now(),
+                    ))
+                    session.state.value
+                }
 
                 // 生成结束：取消 Live Update 通知，后台时发送完成通知
                 appEventBus.emit(
@@ -1690,9 +1713,9 @@ class ChatService(
             }.collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        val updatedConversation = getConversationFlow(conversationId).value
-                            .updateCurrentMessages(chunk.messages)
-                        updateConversation(conversationId, updatedConversation)
+                        synchronized(session) {
+                            session.updateConversation(targets.merge(session.state.value, chunk.messages))
+                        }
 
                         // 前台时停止前台 Service（用户切回来了）
                         if (isForeground.value) {
@@ -2196,13 +2219,7 @@ class ChatService(
                 params = backgroundTextGenerationParams(model, conversationId, settings.titleReasoningLevel),
             )
 
-            // 生成完，conversation可能不是最新了，因此需要重新获取
-            conversationRepo.getConversationById(conversation.id)?.let {
-                saveConversation(
-                    conversationId,
-                    it.copy(title = result.message.toText().trim())
-                )
-            }
+            updateTitle(conversationId, result.message.toText().trim())
         }.onFailure {
             it.printStackTrace()
             addError(
@@ -2251,16 +2268,10 @@ class ChatService(
                 result.message.toText().split("\n").map { it.trim() }
                     .filter { it.isNotBlank() }
 
-            val latestConversation = conversationRepo.getConversationById(conversationId)
-                ?: sessionManager.get(conversationId)?.state?.value
-                ?: conversation
-            saveConversation(
+            updateConversationMetadata(
                 conversationId,
-                latestConversation.copy(
-                    chatSuggestions = suggestions.take(
-                        10
-                    )
-                )
+                update = { it.copy(chatSuggestions = suggestions.take(10)) },
+                persist = { conversationRepo.updateChatSuggestions(conversationId, it.chatSuggestions) },
             )
         }.onFailure {
             it.printStackTrace()
@@ -2765,8 +2776,8 @@ class ChatService(
      * 改写成「当时的当前助手」。
      */
     fun updateConversationState(conversationId: Uuid, update: (Conversation) -> Conversation) {
-        val current = getConversationFlow(conversationId).value
-        updateConversation(conversationId, update(current))
+        val session = sessionManager.getOrCreate(conversationId)
+        synchronized(session) { session.updateConversation(update(session.state.value)) }
     }
 
     private suspend fun updateConversationMetadata(
@@ -2779,8 +2790,18 @@ class ChatService(
                 loadConversation(conversationId)
                     ?: throw NotFoundException("Conversation not found")
             }
-            session.updateMetadata(update, persist)
+            session.saveMutex.withLock {
+                session.updateMetadata(update, persist)
+            }
         }
+    }
+
+    suspend fun updateTitle(conversationId: Uuid, title: String) {
+        updateConversationMetadata(
+            conversationId,
+            update = { it.copy(title = title) },
+            persist = { conversationRepo.updateTitle(conversationId, it.title) },
+        )
     }
 
     suspend fun toggleConversationPinned(conversationId: Uuid) {
@@ -2963,15 +2984,17 @@ class ChatService(
                                     ?: snapshot.messageNodes.firstOrNull { it.id == nodeId }
                             }
                         }
-                        if (targets.isEmpty()) return@withLock
+                        if (targets.isEmpty() && !content) return@withLock
+                        val deleted = synchronized(session) { session.pendingDeletes.intersect(ids) }
                         if (!conversationRepo.existsConversationById(id)) {
                             check(current.newConversation)
                             conversationRepo.insertConversation(current.bindConfig(settingsStore.awaitLoaded()))
                         } else if (content) {
-                            check(saveConversationLocked(id, current, false, publish = false))
+                            check(saveConversationLocked(id, current, deleted.isNotEmpty(), publish = false))
                         } else {
                             conversationRepo.saveBranchData(id, targets)
                         }
+                        if (deleted.isNotEmpty()) synchronized(session) { session.pendingDeletes.removeAll(deleted) }
                     }
                 }
             } finally {
@@ -3071,7 +3094,10 @@ class ChatService(
         val updatedConversation = conversation.bindConfig(settings).fillModelSnapshots(settings)
         val toSave = if (publish && session != null) {
             synchronized(session) {
-                session.updateConversation(updatedConversation)
+                if (session.state.value.messageEpoch != updatedConversation.messageEpoch) {
+                    Log.w(TAG, "Saving current session instead of stale message snapshot for $conversationId")
+                }
+                session.publishSavedConversation(updatedConversation, allowShrink)
                 session.state.value
             }
         } else updatedConversation

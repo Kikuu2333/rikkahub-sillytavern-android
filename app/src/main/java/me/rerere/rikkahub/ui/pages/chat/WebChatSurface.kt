@@ -30,6 +30,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.st.runtime.TavernMessagePort
+import me.rerere.rikkahub.ui.components.richtext.MvuStore
 import me.rerere.rikkahub.ui.components.richtext.TrackWebViewPresence
 import me.rerere.ui.webview.WEB_VIEW_ASSET_URL
 import me.rerere.ui.webview.WEB_VIEW_BASE_URL
@@ -82,7 +83,6 @@ fun WebChatSurface(
     // 被原生标题栏与输入栏遮住的区域：页面据此让出上下留白（WebView 本身铺满全
     safeAreaTop: androidx.compose.ui.unit.Dp = 0.dp,
     safeAreaBottom: androidx.compose.ui.unit.Dp = 0.dp,
-    onDeleteChatMessages: (String) -> Unit = {},
     onMessageAction: (String) -> Unit = {},
     onOpenImage: (String) -> Unit = {},
     onClipboard: (String) -> Unit = {},
@@ -103,6 +103,15 @@ fun WebChatSurface(
     val iconCache = remember(assetsManager) { mutableMapOf<String, String?>() }
     val iconText: (String) -> String? = { path ->
         if (iconCache.containsKey(path)) iconCache[path] else readCardIcon(assetsManager, path).also { iconCache[path] = it }
+    }
+    val mvuInitVarsJson = remember(assistant, settings) {
+        val userName = settings.displaySetting.userNickname.ifBlank { "user" }
+        val entries = settings.lorebooks
+            .filter { it.id in assistant.lorebookIds }
+            .asSequence()
+            .flatMap { it.entries.asSequence() }
+            .map { it.name to it.content }
+        MvuStore.encode(MvuStore.wrap(MvuStore.fromLorebook(entries, userName))) ?: "{}"
     }
     val placeholder = stringResource(R.string.chat_input_placeholder)
     val labels = WebLabels(stringResource(R.string.translating), stringResource(R.string.translation_text))
@@ -273,6 +282,7 @@ fun WebChatSurface(
                     val localBridge = RikkaNativeBridge()
                     localBridge.webView = this
                     localBridge.pageApi = "webui"
+                    localBridge.messageDefaults = mvuInitVarsJson
                     val token = kotlin.uuid.Uuid.random().toString()
                     localBridge.messages = { method, payload ->
                         if (method == "readMessageRows") messagePort.rows(payload, token)
@@ -286,6 +296,7 @@ fun WebChatSurface(
                 }
             },
             update = { view ->
+                (view.tag as? RikkaNativeBridge)?.messageDefaults = mvuInitVarsJson
                 val url = view.url
                 if (url.isNullOrEmpty() || url == "about:blank" || url.startsWith("chrome-error")) {
                     view.loadUrl(WEBUI_URL)
@@ -445,11 +456,6 @@ fun WebChatSurface(
                         bridge?.resolve(requestId, result)
                     }
                     job.invokeOnCompletion { }
-                }
-
-                "deleteChatMessages" -> {
-                    onDeleteChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
                 }
 
                 "selectSwipe" -> {

@@ -51,6 +51,8 @@ data class UIMessage(
     val isSynthetic: Boolean = false,
     // 每次替换该分支的消息变量时递增。旧 Room JSON 缺此字段时从 0 开始。
     val mvuRevision: Long = 0,
+    // Only the original preset may project alternate greetings, once per node.
+    val pendingGreetingNode: Uuid? = null,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->

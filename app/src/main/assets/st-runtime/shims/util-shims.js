@@ -2,6 +2,7 @@
  * MVU Standalone — 工具函数 Shim
  */
 
+import { messages } from './message-data.js';
 import { eventEmit, eventOn } from './event-shims.js';
 
 // 伪装版本号（>= 4.0.14 以启用所有 MVU 功能）
@@ -31,8 +32,7 @@ export function substitudeMacros(text) {
 
 export function getLastMessageId() {
     try {
-        const chat = window.SillyTavern.getContext().chat;
-        return chat.length - 1;
+        return messages().getLastMessageId();
     } catch {
         return -1;
     }
@@ -43,7 +43,7 @@ export function getCurrentMessageId() {
     const key = window.__rikkaPanelMessageKey?.split('#').slice(0, 2).join('#');
     if (key) {
         try {
-            const reply = JSON.parse(window.RikkaBridge.readMessageRows(JSON.stringify({ self: key })));
+            const reply = JSON.parse(window.RikkaBridge.readMessageRows(JSON.stringify({ self: key, identities: true })));
             return reply?.snapshot.rows[0]?.message_id ?? -1;
         } catch (_e) { return -1; }
     }

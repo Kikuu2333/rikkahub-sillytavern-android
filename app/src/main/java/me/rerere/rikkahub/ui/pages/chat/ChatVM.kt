@@ -324,10 +324,17 @@ class ChatVM(
             current.messageRows(latestSettingsSnapshot(), request, offset)
         },
         commit = { payload, valid ->
-            chatService.commitMessageData(_conversationId, { !cleared && conversationReady.value && valid() }) { current ->
+            val accepted = chatService.commitMessageData(_conversationId, { !cleared && conversationReady.value && valid() }) { current ->
                 val greetings = latestSettingsSnapshot().getAssistantOf(current).tavernData?.alternateGreetings.orEmpty()
-                current.patchMessages(payload, greetings)
+                current.patchMessages(payload, greetings, deleteSelectedOnly = visibleOnly)
             }
+            if (accepted && !visibleOnly && payload["delete"] == JsonPrimitive(true)) {
+                (payload["patches"] as? JsonArray)?.forEach { patch ->
+                    val index = (patch as? JsonObject)?.get("message_id")?.toString()?.toIntOrNull()
+                    if (index != null) fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED)
+                }
+            }
+            accepted
         },
     )
 
@@ -532,8 +539,7 @@ class ChatVM(
 
     fun updateTitle(title: String) {
         viewModelScope.launch {
-            val updatedConversation = conversation.value.copy(title = title)
-            chatService.saveConversation(_conversationId, updatedConversation)
+            chatService.updateTitle(_conversationId, title)
         }
     }
 
@@ -631,23 +637,6 @@ class ChatVM(
         val index = conversation.value.messageNodes.indexOfFirst { it.id == node.id }
         fireMessageEvent(index, node.selectIndex, TavernRuntimeManager.EVENT_MESSAGE_SWIPED)
         fireMessageEvent(index, node.selectIndex, TavernRuntimeManager.EVENT_MESSAGE_UPDATED)
-    }
-
-    /** JS deleteChatMessages(idsJson)：按 0 基楼层下标删除，变量随对应分支删除。 */
-    fun deleteRuntimeChatMessages(idsJson: String): Boolean {
-        val ids = runCatching {
-            (Json.parseToJsonElement(idsJson) as? JsonArray)
-                ?.mapNotNull { (it as? JsonPrimitive)?.content?.toIntOrNull() }
-                ?.toSet()
-                .orEmpty()
-        }.getOrDefault(emptySet())
-        if (ids.isEmpty()) return false
-        val nodes = conversation.value.messageNodes
-        val valid = ids.filter { it in nodes.indices }.toSet()
-        if (valid.isEmpty()) return false
-        val deleted = deleteChatMessageIndices(valid).isNotEmpty()
-        if (deleted) valid.forEach { fireMessageEvent(it, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED) }
-        return deleted
     }
 
     /** JS upsertLorebookEntries：卡内嵌世界书优先，其次全局世界书库。 */

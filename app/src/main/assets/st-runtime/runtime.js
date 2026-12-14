@@ -923,26 +923,63 @@ function rememberVariables(raw) {
     variableSnapshots.set(raw, raw.variables.map(value => JSON.stringify(value)));
 }
 
+const contentFields = ['mes', 'swipes', 'swipe_id', 'is_system', 'name'];
+
+// A refresh may race raw ST mutations. Retain their original CAS versions and
+// content baselines, even when another window has since updated that branch.
+function mergeFreshRow(raw, fresh, confirmed = {}) {
+    const old = variableSnapshots.get(raw);
+    const next = variableSnapshots.get(fresh);
+    const previous = chatFingerprintParts[raw.message_id];
+    const local = chatFingerprintPart(raw);
+    let fingerprint = chatFingerprintPart(fresh);
+    if (local !== previous) {
+        const baseline = JSON.parse(previous);
+        const incoming = JSON.parse(fingerprint);
+        const fields = JSON.parse(local);
+        contentFields.forEach((field, i) => {
+            if (!(field in confirmed) && JSON.stringify(fields[i]) !== JSON.stringify(baseline[i])) {
+                fresh[field] = raw[field];
+                incoming[i] = baseline[i];
+            }
+        });
+        fingerprint = JSON.stringify(incoming);
+    }
+    raw.swipe_ids.forEach((id, i) => {
+        if (old[i] === JSON.stringify(raw.variables[i])) return;
+        const pos = fresh.swipe_ids.indexOf(id);
+        if (pos < 0) return;
+        fresh.variables[pos] = raw.variables[i];
+        fresh.revisions[pos] = raw.revisions[i];
+        next[pos] = old[i];
+    });
+    return fingerprint;
+}
+
 function reflectMessageWrites(patches, rotate) {
-    if (rotate) { pullChat(true); return; }
+    if (rotate) {
+        if (!window.RikkaPanel) pullChat(true);
+        return;
+    }
     for (const patch of patches) {
         const raw = state.chat[patch.message_id];
         if (!raw || raw.id !== patch.node) continue;
-        if (Object.keys(patch.edits).length) {
-            const reply = JSON.parse(callBridge('readMessageRows', JSON.stringify({ range: patch.message_id })) || 'null');
-            const fresh = reply?.snapshot.rows[0];
-            if (fresh?.id !== raw.id || reply.token !== rawSource?.token) continue;
-            Object.assign(raw, fresh);
-            chatFingerprintParts[patch.message_id] = chatFingerprintPart(raw);
-        } else {
-            for (const change of patch.changes) {
-                const i = raw.swipe_ids.indexOf(change.id);
-                if (i < 0 || raw.revisions[i] !== change.revision) continue;
-                raw.variables[i] = JSON.parse(JSON.stringify(change.value));
-                raw.revisions[i] = String(Number(change.revision) + 1);
-            }
+        const old = variableSnapshots.get(raw);
+        for (const change of patch.changes) {
+            const i = raw.swipe_ids.indexOf(change.id);
+            if (i < 0 || raw.revisions[i] !== change.revision) continue;
+            old[i] = JSON.stringify(change.value);
+            raw.variables[i] = JSON.parse(old[i]);
+            raw.revisions[i] = String(Number(change.revision) + 1);
         }
-        rememberVariables(raw);
+        if (!Object.keys(patch.edits).length) continue;
+        const reply = JSON.parse(callBridge('readMessageRows', JSON.stringify({ range: patch.message_id })) || 'null');
+        const fresh = reply?.snapshot.rows[0];
+        if (fresh?.id !== raw.id || reply.token !== rawSource?.token) continue;
+        rememberVariables(fresh);
+        chatFingerprintParts[patch.message_id] = mergeFreshRow(raw, fresh, patch.edits);
+        Object.assign(raw, fresh);
+        variableSnapshots.set(raw, variableSnapshots.get(fresh));
     }
 }
 
@@ -968,11 +1005,17 @@ function pullChat(force) {
     let reply;
     try { reply = JSON.parse(callBridge('readMessageRows', '{"range":"all"}') || 'null'); } catch (_e) { /* unbound */ }
     const chat = reply?.snapshot.rows ?? [];
+    const previous = rawSource;
     rawSource = reply && { chat: reply.snapshot.chat, token: reply.token };
     lastPullChatAt = now;
     chat.forEach(rememberVariables);
+    const same = previous && previous.chat === rawSource?.chat && previous.token === rawSource.token;
+    const prior = same ? new Map(state.chat.map(raw => [raw.id, raw])) : null;
+    chatFingerprintParts = chat.map(fresh => {
+        const raw = prior?.get(fresh.id);
+        return raw && variableSnapshots.has(raw) ? mergeFreshRow(raw, fresh) : chatFingerprintPart(fresh);
+    });
     state.chat = chat;
-    rebuildChatFingerprint();
 }
 
 function pullMetadata() {
@@ -1182,9 +1225,6 @@ function pushThirdPartySettingsNow() {
 
 function saveChat() {
     pushChatContent();
-}
-function rebuildChatFingerprint() {
-    chatFingerprintParts = state.chat.map(chatFingerprintPart);
 }
 function chatFingerprintPart(m) {
     return JSON.stringify([
@@ -1904,8 +1944,7 @@ const stCtx = {
     addOneMessage: () => {},
     deleteLastMessage: async () => {
         try {
-            const n = state.chat ? state.chat.length : 0;
-            if (n > 0) await shimChat.deleteChatMessages([n - 1]);
+            await shimChat.deleteChatMessages([-1]);
         } catch (_e) { /* noop */ }
     },
     deleteMessage: async (index, _swipeId, _confirm, deleteToolCalls = false) => {
@@ -2214,6 +2253,7 @@ const TavernHelper = {
     // [v243 BUGFIX A2] JSR 聊天消息写入面（此前缺失 -> 卡脚本 ReferenceError: createChatMessages is not defined）
     createChatMessages: shimChat.createChatMessages,
     deleteChatMessages: shimChat.deleteChatMessages,
+    rotateChatMessages: shimChat.rotateChatMessages,
     // 世界书
     getLorebookEntries: shimLorebook.getLorebookEntries,
     getCurrentCharPrimaryLorebook: shimLorebook.getCurrentCharPrimaryLorebook,
@@ -2312,7 +2352,7 @@ window.__rikkaFrameMessages = valid => {
     const owned = {};
     for (const name of ['getChatMessages', 'setChatMessages', 'setChatMessage', 'getVariables',
         'replaceVariables', 'updateVariablesWith', 'insertVariables', 'insertOrAssignVariables', 'deleteVariable',
-        'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'saveChat']) {
+        'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getLastMessageId', 'saveChat']) {
         owned[name] = (...args) => {
             if (!valid()) throw Error('Expired message iframe');
             const previous = window.__rikkaMessages;
@@ -2347,7 +2387,7 @@ const CORE_BARE_GLOBALS = [
     'deleteVariable', 'insertOrAssignVariables', 'insertVariables',
     'triggerSlash', 'substitudeMacros', 'getLastMessageId', 'getCurrentMessageId',
     // [v243 BUGFIX A2/A3] 卡脚本按裸全局调用的写入面（JSR predefine 会把 TavernHelper 顶层键全装成裸全局）
-    'createChatMessages', 'deleteChatMessages', 'getChatMessages', 'setChatMessages', 'setChatMessage',
+    'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getChatMessages', 'setChatMessages', 'setChatMessage',
     'createWorldbookEntries', 'createLorebookEntry', 'createLorebookEntries', 'setLorebookEntries',
     'replaceLorebookEntries', 'replaceWorldbook', 'updateLorebookEntriesWith', 'deleteWorldbookEntries',
     'deleteLorebookEntries', 'deleteLorebookEntry', 'getLorebooks', 'getWorldbook', 'getWorldbookNames',

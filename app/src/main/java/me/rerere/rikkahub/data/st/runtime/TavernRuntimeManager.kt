@@ -805,9 +805,6 @@ object TavernRuntimeManager {
     /** 面板 saveChat() 的宿主落点；未接线时视为成功（消息变量有独立的落盘队列）。 */
     @Volatile var chatSaver: (() -> Boolean)? = null
 
-    /** JS `deleteChatMessages` 的宿主落点（idsJson = [0, 1, ...] → 是否受理）。 */
-    @Volatile var chatDeleter: ((String) -> Boolean)? = null
-
     /**
      * [v243 BUGFIX A3] 由 UI 层注入：JSR 世界书条目写入
      * （bookName, payloadJson = {upsert:[...],delete:[uid],replaceAll:bool} → 是否受理）。
@@ -3458,21 +3455,6 @@ object TavernRuntimeManager {
         /** JS `SillyTavern.getContext().stopGeneration()` / `stopGeneration()` 宿主桥。 */
         @JavascriptInterface
         fun stopGeneration(): Boolean = dispatchStopGeneration()
-
-        /** JSR `deleteChatMessages(messageIds)` 的宿主桥：按 0 基楼层下标数组同步删除。 */
-        @JavascriptInterface
-        fun deleteChatMessages(idsJson: String): Boolean {
-            val deleter = chatDeleter ?: run {
-                appendLog("warn", "[chat] deleteChatMessages: deleter not wired")
-                return false
-            }
-            return try {
-                deleter(idsJson)
-            } catch (e: Exception) {
-                appendLog("error", "[chat] deleteChatMessages failed: ${e.message}")
-                false
-            }
-        }
 
         /**
          * [v243 BUGFIX A3] JS `createWorldbookEntries` 等 JSR 世界书写入 API 的宿主桥。

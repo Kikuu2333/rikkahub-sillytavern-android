@@ -13,6 +13,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.toMessageNode
@@ -26,19 +27,21 @@ internal fun String?.messageVariables(): JsonObject =
 internal fun MessageNode.projectGreetings(index: Int, greetings: List<String>): MessageNode {
     if (index != 0 || messages.size != 1 || role != MessageRole.ASSISTANT || greetings.isEmpty()) return this
     val first = messages.single()
+    if (first.pendingGreetingNode != id) return this
+    val materialized = first.copy(pendingGreetingNode = null)
     val occurrences = mutableMapOf<String, Int>()
     val alternatives = greetings.filter(String::isNotBlank).map { text ->
         val occurrence = occurrences.getOrDefault(text, 0)
         occurrences[text] = occurrence + 1
         val key = "$id/${first.id}/$occurrence/$text"
-        first.copy(
+        materialized.copy(
             id = Uuid.parse(UUID.nameUUIDFromBytes(key.toByteArray()).toString()),
             parts = listOf(UIMessagePart.Text(text)),
             mvuData = null,
             mvuRevision = 0,
         )
     }
-    return copy(messages = messages + alternatives)
+    return copy(messages = listOf(materialized) + alternatives)
 }
 
 private val rangePattern = Regex("""(-?\d+)\s*-\s*(-?\d+)""")
@@ -56,16 +59,27 @@ private fun List<MessageNode>.ownerIndex(key: String): Int {
 internal fun Conversation.messageRows(settings: Settings?, request: String, offset: Int = 0): String {
     val query = Json.parseToJsonElement(request).jsonObject
     val size = messageNodes.size - offset
+    if ("count" in query) {
+        val last = messageNodes.lastOrNull()?.takeIf { size > 0 }
+        return """{"chat":"$id","offset":$offset,"count":$size,"last":"${last?.id ?: ""}","rows":[]}"""
+    }
     fun index(value: Int) = if (value < 0) size + value else value
     fun resolve(range: JsonElement): List<Int> {
         if (range is JsonArray) return range.flatMap(::resolve).distinct().sorted()
         val text = range.jsonPrimitive.content.trim().replace("{{lastMessageId}}", (size - 1).toString(), true)
         if (size <= 0) return emptyList()
         if (text == "all" || text.isEmpty()) return (0 until size).toList()
-        text.toIntOrNull()?.let { return listOf(index(it)) }
+        text.toIntOrNull()?.let {
+            val resolved = index(it)
+            if ("identities" in query) require(resolved in 0 until size)
+            return listOf(resolved)
+        }
         val match = rangePattern.matchEntire(text) ?: return emptyList()
-        val start = index(match.groupValues[1].toInt()).coerceIn(0, size - 1)
-        val end = index(match.groupValues[2].toInt()).coerceIn(0, size - 1)
+        val from = index(match.groupValues[1].toInt())
+        val to = index(match.groupValues[2].toInt())
+        if ("identities" in query) require(from in 0 until size && to in 0 until size)
+        val start = from.coerceIn(0, size - 1)
+        val end = to.coerceIn(0, size - 1)
         return (minOf(start, end)..maxOf(start, end)).toList()
     }
     val self = query["self"]?.jsonPrimitive?.content
@@ -74,14 +88,34 @@ internal fun Conversation.messageRows(settings: Settings?, request: String, offs
         "latest" in query -> listOf(messageNodes.indexOfLast { !it.currentMessage.isHidden } - offset)
         else -> resolve(query.getValue("range"))
     }.filter { it in 0 until size }.map { it + offset }
-    val rows = buildTavernChatJson(this, settings, indices)
+    val rows = if ("identities" in query) {
+        val greetings = settings?.getAssistantById(assistantId)?.tavernData?.alternateGreetings.orEmpty()
+        JsonArray(indices.map { index ->
+            val node = messageNodes[index].projectGreetings(index, greetings)
+            JsonObject(mapOf(
+                "id" to JsonPrimitive(node.id.toString()),
+                "message_id" to JsonPrimitive(index),
+                "swipe_id" to JsonPrimitive(node.selectIndex),
+                "swipe_ids" to JsonArray(node.messages.map { JsonPrimitive(it.id.toString()) }),
+            ))
+        }).toString()
+    } else buildTavernChatJson(this, settings, indices)
     return """{"chat":"$id","offset":$offset,"rows":$rows}"""
 }
 
-internal data class MessageChange(val conversation: Conversation, val nodes: Set<Uuid>, val content: Boolean)
+internal data class MessageChange(
+    val conversation: Conversation,
+    val nodes: Set<Uuid>,
+    val content: Boolean,
+    val deleted: Set<Uuid> = emptySet(),
+)
 
 /** Validate the entire batch before publishing any changes. Never trust a floor or swipe ordinal alone. */
-internal fun Conversation.patchMessages(payload: JsonObject, greetings: List<String>): MessageChange {
+internal fun Conversation.patchMessages(
+    payload: JsonObject,
+    greetings: List<String>,
+    deleteSelectedOnly: Boolean = false,
+): MessageChange {
     require(payload["chat"]?.jsonPrimitive?.content == id.toString())
     payload["owner"]?.jsonPrimitive?.content?.let { key ->
         require(messageNodes.ownerIndex(key) >= 0)
@@ -111,6 +145,7 @@ internal fun Conversation.patchMessages(payload: JsonObject, greetings: List<Str
     for (item in patches) {
         val patch = item.jsonObject
         val index = patch.getValue("message_id").jsonPrimitive.intOrNull ?: error("Invalid floor")
+        patch["relative"]?.jsonPrimitive?.intOrNull?.let { require(it < 0 && index == nodes.size + it) }
         val original = nodes[index]
         require(original.id.toString() == patch.getValue("node").jsonPrimitive.content)
         val node = original.projectGreetings(index, greetings)
@@ -156,6 +191,24 @@ internal fun Conversation.patchMessages(payload: JsonObject, greetings: List<Str
         }
         java.util.Collections.rotate(nodes.subList(from, from + patches.size), -distance)
         return MessageChange(copy(messageNodes = nodes), changed, true)
+    }
+    if (payload["delete"] == JsonPrimitive(true)) {
+        require(content.isEmpty() && changed.isEmpty() && patches.isNotEmpty())
+        val targets = patches.mapTo(mutableSetOf()) { it.jsonObject.getValue("message_id").jsonPrimitive.content.toInt() }
+        val removed = mutableSetOf<Uuid>()
+        val remaining = nodes.mapIndexedNotNull { index, node ->
+            if (index !in targets) return@mapIndexedNotNull node
+            changed += node.id
+            if (deleteSelectedOnly && node.messages.size > 1) {
+                // Whole-page cards historically delete just the visible UIMessage.
+                val keep = node.messages.filterIndexed { i, _ -> i != node.selectIndex }
+                node.copy(messages = keep, selectIndex = node.selectIndex.coerceAtMost(keep.lastIndex))
+            } else {
+                removed += node.id
+                null
+            }
+        }
+        return MessageChange(copy(messageNodes = remaining, speakerMap = speakerMap - removed), changed, true, removed)
     }
     val updated = copy(messageNodes = nodes)
     val result = if (content.isEmpty()) updated else {

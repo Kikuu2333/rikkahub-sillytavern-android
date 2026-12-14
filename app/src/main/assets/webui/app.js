@@ -116,6 +116,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   var globalVariables = {};
   const messageBridge = {
     readMessageRows: request => window.rikkaNative.syncCall('readMessageRows', request),
+    messageDefaults: () => syncCall('getMessageDefaults', ''),
     commitMessageRows: request => syncCall('commitMessageRows', request) === true,
   };
   const pageMessages = createMessageApi(messageBridge);
@@ -838,7 +839,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     '  window.getMessageId = window.getMessageId || api.getMessageId;',
     '  // MVU 变量框架的最小可用环境：状态栏卡的 Mvu.getMvuData/replaceMvuData 直接同步读楼层数据，',
     '  // 没有这一层时这类卡会在第一步就 ReferenceError，整块状态栏渲染不出来',
-    '  function messageOption(id){ return typeof id === "object" && id ? id : {type:"message", message_id:id}; }',
+    '  function messageOption(id){ return typeof id === "object" && id ? Object.assign({type:"message"}, id) : {type:"message", message_id:id}; }',
     '  window.Mvu = window.Mvu || (function(){',
     '    var ls = {};',
     '    var events = {',
@@ -850,7 +851,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     '    return {',
     '      events: events,',
     '      getMvuData: function(muid){',
-    '        return api.getVariables(messageOption(muid));',
+    '        return api.getMvuData(messageOption(muid));',
     '      },',
     '      replaceMvuData: function(data, muid){',
     '        return api.replaceVariables(data, messageOption(muid));',
@@ -2414,11 +2415,8 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     getChatMessages: pageMessages.getChatMessages,
     setChatMessages: pageMessages.setChatMessages,
     createChatMessages: pageMessages.createChatMessages,
-    deleteChatMessages: function (ids) {
-      var arr = Array.isArray(ids) ? ids : [ids];
-      return window.webui.request('deleteChatMessages', JSON.stringify(arr));
-    },
-    getLastMessageId: function () { return (state.messages || []).length - 1; },
+    deleteChatMessages: pageMessages.deleteChatMessages,
+    getLastMessageId: pageMessages.getLastMessageId,
     // ---- 世界书 ----
     getWorldbookNames: function () { return syncCall('getWorldbookNames', '') || []; },
     getGlobalWorldbookNames: function () { return syncCall('getGlobalWorldbookNames', '') || []; },
@@ -2765,6 +2763,10 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     const methods = {
       getChatMessages: access.getChatMessages, setChatMessages: access.setChatMessages,
       createChatMessages: access.createChatMessages,
+      getLastMessageId: access.getLastMessageId,
+      deleteChatMessages: access.deleteChatMessages,
+      rotateChatMessages: access.rotate,
+      getMvuData: opt => optionScope(opt) === 'message' ? access.getMvuData(opt) : original.getVariables(opt),
     };
     const messageOps = {
       getVariables: access.getVariables,

@@ -537,7 +537,6 @@ private fun ChatPageContent(
         TavernRuntimeManager.lorebookRebinder = { scopeName, namesJson ->
             vm.rebindLorebooks(scopeName, namesJson)
         }
-        TavernRuntimeManager.chatDeleter = { idsJson -> vm.deleteRuntimeChatMessages(idsJson) }
         TavernRuntimeManager.chatSaver = {
             vm.saveConversationAsync()
             true
@@ -1128,18 +1127,6 @@ private fun ChatPageContent(
                             vm.updateSettings { s ->
                                 val current = s.huadengSettings.webviewVariables
                                 s.copy(huadengSettings = s.huadengSettings.copy(webviewVariables = current + (scope to stored)))
-                            }
-                        }
-                    },
-                    onDeleteChatMessages = { payload ->
-                        runCatching {
-                            val list = conversation.currentMessages
-                            val ids = kotlinx.serialization.json.Json
-                                .parseToJsonElement(payload) as? kotlinx.serialization.json.JsonArray
-                                ?: return@runCatching
-                            ids.forEach { element ->
-                                val index = element.toString().trim('"').toIntOrNull() ?: return@forEach
-                                list.getOrNull(index + webHiddenPrefixCount)?.let { vm.deleteMessage(it) }
                             }
                         }
                     },

@@ -12,13 +12,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.st.runtime.MessageChange
 import me.rerere.rikkahub.data.st.runtime.MessageFlush
 import me.rerere.rikkahub.data.st.runtime.preserveMessageData
-import java.lang.ref.WeakReference
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
@@ -55,19 +55,19 @@ class ConversationSession(
     // Index hints are never authoritative. Validate both node and message UUIDs on use.
     internal val variableNodes = mutableMapOf<Uuid, Int>()
 
-    // A generation may still hold the pre-materialization greeting. Only that exact
-    // object is obsolete. A fresh single-branch node may be an intentional deletion.
-    private var previousGreeting: WeakReference<MessageNode>? = null
+    internal val pendingDeletes = mutableSetOf<Uuid>()
 
     @Synchronized
     internal fun publishMessageChange(change: MessageChange) {
-        val first = state.value.messageNodes.firstOrNull()
-        val next = change.conversation.messageNodes.firstOrNull()
-        if (first != null && first.messages.size == 1 && next?.id == first.id && next.messages.size > 1) {
-            previousGreeting = WeakReference(first)
-        }
+        val current = state.value
+        require(change.conversation.id == id && change.conversation.messageEpoch == current.messageEpoch)
+        pendingDeletes += change.deleted
         change.nodes.forEach { variableNodes.putIfAbsent(it, -1) }
-        updateConversation(change.conversation)
+        val expanded = current.messageNodes.firstOrNull()?.currentMessage?.pendingGreetingNode != null &&
+            change.conversation.messageNodes.firstOrNull()?.messages?.size != 1
+        val next = change.conversation.preserveMessageData(current, variableNodes)
+        _state.value = if (change.content || expanded) next.copy(messageEpoch = current.messageEpoch + 1) else next
+        initialized = true
     }
 
     // 页面切换和 SSE 重连只加载一次；活跃 session 的内存状态始终优先。
@@ -88,15 +88,24 @@ class ConversationSession(
         contentTrusted = true
     }
 
+    fun updateConversation(conversation: Conversation) = publishSavedConversation(conversation, allowShrink = false)
+
+    // Native edits are based on the active snapshot. Fence late completions after
+    // a deliberate deletion so a pre-deletion list cannot resurrect its targets.
     @Synchronized
-    fun updateConversation(conversation: Conversation) {
+    internal fun publishSavedConversation(conversation: Conversation, allowShrink: Boolean) {
         require(conversation.id == id)
-        val old = previousGreeting?.get()
-        val first = _state.value.messageNodes.firstOrNull()
-        val current = if (old != null && conversation.messageNodes.firstOrNull() === old && first?.id == old.id) {
-            conversation.copy(messageNodes = conversation.messageNodes.toMutableList().apply { this[0] = first })
+        val latest = state.value
+        if (conversation.messageEpoch != latest.messageEpoch) return
+        val first = conversation.messageNodes.firstOrNull()
+        val current = if (first != null && first.messages.size > 1 && first.messages.first().pendingGreetingNode != null) {
+            val branches = first.messages.map { it.copy(pendingGreetingNode = null) }
+            conversation.copy(messageNodes = listOf(first.copy(messages = branches)) + conversation.messageNodes.drop(1))
         } else conversation
-        _state.value = current.preserveMessageData(_state.value, variableNodes)
+        val merged = current.preserveMessageData(latest, variableNodes)
+        _state.value = if (allowShrink && latest.messageNodes !== conversation.messageNodes) {
+            merged.copy(messageEpoch = latest.messageEpoch + 1)
+        } else merged
         initialized = true
     }
 
@@ -229,5 +238,45 @@ internal suspend fun afterPreviousGeneration(previous: Job?, block: suspend () -
         previous?.cancel()
         withContext(NonCancellable) { previous?.join() }
         throw e
+    }
+}
+
+// Slot numbers belong to the generator's starting snapshot, not to the current list.
+// Once a branch disappears, later chunks may not recreate it.
+internal class GenerationMessageTargets(initial: Conversation) {
+    private val slots = initial.messageNodes.map { it.id }.toMutableList()
+    private val known = initial.messageNodes.flatMap { it.messages }.mapTo(mutableSetOf()) { it.id }
+
+    fun merge(latest: Conversation, chunk: List<UIMessage>): Conversation {
+        val nodes = latest.messageNodes.toMutableList()
+        val positions by lazy { nodes.indices.associateBy { nodes[it].id } }
+        chunk.forEachIndexed { slot, incoming ->
+            val newBranch = known.add(incoming.id)
+            if (slot == slots.size) {
+                val node = MessageNode(messages = listOf(incoming))
+                slots.add(node.id)
+                if (newBranch) nodes.add(node)
+                return@forEachIndexed
+            }
+            val id = slots[slot]
+            val index = if (nodes.getOrNull(slot)?.id == id) slot else positions[id] ?: return@forEachIndexed
+            val node = nodes[index]
+            val branch = node.messages.indexOfFirst { it.id == incoming.id }
+            if (branch >= 0) {
+                val old = node.messages[branch]
+                if (old === incoming) return@forEachIndexed
+                val updated = incoming.copy(
+                    mvuData = old.mvuData,
+                    mvuRevision = old.mvuRevision,
+                    pendingGreetingNode = old.pendingGreetingNode,
+                )
+                if (updated != old) nodes[index] = node.copy(messages = node.messages.toMutableList().apply {
+                    this[branch] = updated
+                })
+            } else if (newBranch) {
+                nodes[index] = node.copy(messages = node.messages + incoming, selectIndex = node.messages.size)
+            }
+        }
+        return latest.copy(messageNodes = nodes)
     }
 }

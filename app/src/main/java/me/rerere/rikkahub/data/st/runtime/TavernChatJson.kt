@@ -114,6 +114,9 @@ internal object TavernChatJsonCache {
             put("swipe_ids", JsonArray(key.swipeIds.map { JsonPrimitive(it) }))
             put("revisions", JsonArray(key.revisions.map { JsonPrimitive(it.toString()) }))
             put("variables", JsonArray(key.variables.map { it.messageVariables() }))
+            put("variables_present", JsonArray(key.variables.mapIndexed { i, value ->
+                JsonPrimitive(value != null || key.revisions[i] != 0L)
+            }))
             put("name", speakerName)
             put("is_user", isUser)
             put("is_system", current.isHidden)
@@ -246,7 +249,9 @@ fun applyTavernChatUpdates(
                 val targetSwipeIdx = (swipeId ?: node.selectIndex).coerceIn(0, swipeTexts.lastIndex)
                 swipeTexts.mapIndexed { idx, sText ->
                     val effectiveText = if (idx == targetSwipeIdx && mesText != null) mesText else sText
-                    val baseMsg = baseMessages.getOrNull(idx) ?: currentMsg.copy(id = kotlin.uuid.Uuid.random(), mvuData = null, mvuRevision = 0)
+                    val baseMsg = baseMessages.getOrNull(idx) ?: currentMsg.copy(
+                        id = kotlin.uuid.Uuid.random(), mvuData = null, mvuRevision = 0, pendingGreetingNode = null,
+                    )
                     baseMsg.withUpdatedFields(
                         newText = effectiveText,
                         isSystem = if (idx == targetSwipeIdx) isSystem else null,
@@ -392,7 +397,7 @@ fun exportConversationToStJsonl(
     val arr = runCatching { Json.parseToJsonElement(chatArrayJson) as? JsonArray }.getOrNull() ?: JsonArray(emptyList())
     for ((index, el) in arr.withIndex()) {
         val obj = el as? JsonObject ?: continue
-        val fields = obj - setOf("id", "swipe_ids", "revisions", "variables")
+        val fields = obj - setOf("id", "swipe_ids", "revisions", "variables", "variables_present")
         val branches = conversation.messageNodes[index].messages
         val values = branches.map { msg -> msg.mvuData?.messageVariables() ?: kotlinx.serialization.json.JsonNull }
         lines += JsonObject(
