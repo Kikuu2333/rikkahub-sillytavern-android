@@ -19,6 +19,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.st.runtime.MessageChange
 import me.rerere.rikkahub.data.st.runtime.MessageFlush
+import me.rerere.rikkahub.data.st.runtime.TavernReceipts
 import me.rerere.rikkahub.data.st.runtime.preserveMessageData
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -53,6 +54,7 @@ class ConversationSession(
     // 会话保存互斥锁：后台触发源与用户操作并发"读-改-存"同一会话时序列化保存动作。
     val saveMutex = Mutex()
     internal val messageFlush = MessageFlush()
+    internal val eventReceipts = TavernReceipts()
     // Index hints are never authoritative. Validate both node and message UUIDs on use.
     internal val variableNodes = mutableMapOf<Uuid, Int>()
 

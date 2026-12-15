@@ -155,6 +155,7 @@ internal fun Conversation.patchMessages(
         // fields being overwritten, independently of the variable revision.
         patch["expected"]?.jsonObject?.let { base ->
             val selected = node.currentMessage
+            base["revision"]?.let { require(it == JsonPrimitive(selected.mvuRevision.toString())) }
             base["mes"]?.let { require(it == JsonPrimitive(selected.toText())) }
             base["swipes"]?.let { require(it == JsonArray(node.messages.map { m -> JsonPrimitive(m.toText()) })) }
             base["name"]?.let { require(it == JsonPrimitive(selected.name)) }

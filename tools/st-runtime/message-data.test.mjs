@@ -725,3 +725,114 @@ test('R02.1 remote change between local acknowledgement and implicit read protec
     await f.submit(f.detach());
     assert.equal(f.raw.variables[1].y, 20);
 });
+
+const runtimeSource = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
+function section(start, end) {
+    const pos = runtimeSource.indexOf(start);
+    return runtimeSource.slice(pos, runtimeSource.indexOf(end, pos) + end.length);
+}
+
+function publisher(raw) {
+    Function('createMessageApi', 'TavernHelper', 'panelKey', 'reflectMessageWrites',
+        section('window.__rikkaFrameMessages =', '\n};'))(
+        createMessageApi, { getChatMessages, setChatMessages, updateVariablesWith }, () => null, () => {});
+    const frame = {};
+    const owner = { publishers: new Set([frame]), updatingMessage: true };
+    const api = window.__rikkaFrameMessages(() => true, owner, frame);
+    return {
+        enter() {
+            owner.eventTarget = { index: 0, node: raw.id, branch: raw.swipe_ids[raw.swipe_id],
+                revision: raw.revisions[raw.swipe_id], text: raw.mes };
+        },
+        read: () => api.getChatMessages(0, { include_swipes: true })[0],
+        write: swipes_data => api.setChatMessages([{ message_id: 0, swipes_data }]),
+        api,
+    };
+}
+
+for (const scenario of ['A external write', 'B acknowledged write', 'C node replacement', 'C swipe replacement']) {
+    test('P01-' + scenario + ' cannot rebind detached data on publisher entry', async t => {
+        const f = fixture(t, 1);
+        const p = publisher(f.raw);
+        const first = p.read();
+        const old = first.swipes_data.map(v => ({ ...v }));
+        if (scenario.startsWith('C')) {
+            if (scenario.includes('node')) f.raw.id = 'replacement';
+            else f.raw.swipe_ids[0] = 'replacement';
+        } else {
+            if (scenario.startsWith('B')) {
+                await p.write([{ nested: { a: 999 } }]);
+                assert.equal(f.requests.length, 1);
+            }
+            f.raw.revisions[0] = '1';
+        }
+        f.raw.variables[0] = { nested: { a: 999 } };
+        if (!scenario.startsWith('C')) {
+            p.read();
+            await assert.rejects(p.write(old), /Ambiguous swipe/);
+        }
+        const count = f.requests.length;
+        p.enter();
+        const fresh = p.read();
+        await assert.rejects(p.write(old), /Ambiguous swipe/);
+        await assert.rejects(p.write(first.swipes_data), /Mixed message contexts/);
+        assert.equal(f.requests.length, count);
+        fresh.swipes_data[0].nested.a++;
+        await p.write(fresh.swipes_data);
+        assert.equal(f.last().changes[0].value.nested.a, 1000);
+        assert.equal(f.last().expected.revision, f.raw.revisions[0]);
+    });
+}
+
+test('P01 old event array cannot acquire a newer revision via a relative address', async t => {
+    const f = fixture(t, 1);
+    const p = publisher(f.raw);
+    p.enter();
+    const old = p.read().swipes_data.map(v => ({ ...v }));
+    f.raw.revisions[0] = '1';
+    f.raw.variables[0] = { nested: { a: 999 } };
+    p.enter();
+    await assert.rejects(p.api.setChatMessages([{ message_id: -1, swipes_data: old }]), /Ambiguous swipe/);
+    assert.equal(f.requests.length, 0);
+});
+
+test('P01 pending updater cannot move to a later event on the same branch', async t => {
+    const f = fixture(t, 1);
+    const p = publisher(f.raw);
+    p.enter();
+    const pending = p.api.updateVariablesWith(async v => v, message);
+    p.enter();
+    p.read();
+    await assert.rejects(pending, /Expired/);
+    assert.equal(f.requests.length, 0);
+});
+
+for (const operation of ['swipe', 'update']) {
+    for (const result of ['accepted', 'rejected', 'unchanged']) {
+        test('P02 ' + operation + ' ' + result + ' leaves business events to native receipts', async t => {
+            const { raw } = fixture(t);
+            const calls = [], events = [], dom = [];
+            const { swipe, update } = Function('state', 'callBridge', 'eventSource', 'chatDom', `
+                const rawSource = { token: '1', chat: 'A' };
+                const panelKey = () => null, reflectMessageWrites = () => {}, safeWarn = () => {};
+                const chatFingerprintParts = [{ ...state.chat[0], ids: state.chat[0].swipe_ids }];
+                ${section('const variableSnapshots =', '\n}')}
+                rememberVariables(state.chat[0]);
+                ${section('const contentFields =', '\n}')}
+                ${section('function pushChatContent()', '\n}')}
+                ${section('const stSwipeFacade =', '\n};')}
+                ${section('function stUpdateMessageBlock(', '\n}')}
+                return { swipe: stSwipeFacade, update: stUpdateMessageBlock };
+            `)({ chat: [raw] }, (method, request) => {
+                calls.push([method, JSON.parse(request).patches[0].edits]);
+                return result === 'accepted';
+            }, { emit: (...args) => events.push(args) }, { updateMessageBlock: (...args) => dom.push(args) });
+            const noop = result === 'unchanged';
+            if (operation === 'swipe') await swipe.to(noop ? 1 : 0);
+            else update(0, { mes: noop ? raw.mes : 'edited' });
+            assert.deepEqual(calls, noop ? [] : [['commitMessageRows', operation === 'swipe' ? { swipe_id: 0 } : { mes: 'edited' }]]);
+            assert.equal(dom.length, operation === 'update' ? 1 : 0);
+            assert.deepEqual(events, []);
+        });
+    }
+}

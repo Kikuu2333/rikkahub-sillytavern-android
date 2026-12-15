@@ -25,6 +25,8 @@ import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.st.runtime.TavernEvents
+import me.rerere.rikkahub.data.st.runtime.TavernOperation
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.sendNotification
 import org.koin.core.component.KoinComponent
@@ -131,6 +133,7 @@ class ProactiveMessageRunner(
     suspend fun run(): Boolean {
         var conversationId: Uuid? = null
         var reachedGeneration = false
+        var events: TavernOperation? = null
         localNodes = emptyList()
         loadedConversation = null
 
@@ -323,11 +326,16 @@ class ProactiveMessageRunner(
                 // 不做 takeLast 硬滑窗：交给 GenerationLoop 的 limitContext 滞回裁剪，裁剪点才与前台相同
                 val requestMessages = filterInvalidToolMessages(conversation.currentMessages) + triggerMessage
 
+                val operation = TavernEvents.operation(conversation.id)
+                events = operation
+                operation.start("normal")
+                var terminal: Uuid? = null
                 var aiMessage: UIMessage? = null
                 chatService.generateProactiveMessage(
                     conversation = conversation,
                     messages = requestMessages,
                     maxSteps = MAX_TOOL_STEPS,
+                    onFinalReply = { terminal = it.id },
                 ).collect { chunk ->
                     when (chunk) {
                         is GenerationChunk.Messages -> {
@@ -397,7 +405,7 @@ class ProactiveMessageRunner(
                 } else {
                     // 有效回复：把本轮内存里累积的节点一次性写回数据库。
                     // 只有写回成功后（并且校验通过）才算真正发送，也才提交时间戳。
-                    val saved = saveProactiveMessage(conversationId)
+                    val saved = saveProactiveMessage(conversationId, operation, terminal)
                     if (!saved) {
                         Log.w(TAG, "Proactive message generated but not persisted; not stamping trigger")
                         return false
@@ -436,6 +444,7 @@ class ProactiveMessageRunner(
                     }
                 }
             } catch (e: CancellationException) {
+                events?.cancel()
                 // 协程被取消。**原因不一定是用户操作。**
                 //
                 // 原来的文案写死成「生成过程中你开始发新消息」，把一次
@@ -595,7 +604,7 @@ class ProactiveMessageRunner(
      * 放弃保存的代价只是这一轮主动消息没出现；写错一次的代价是整段历史。
      * 这个取舍方向必须是明确的。
      */
-    private suspend fun saveProactiveMessage(conversationId: Uuid): Boolean {
+    private suspend fun saveProactiveMessage(conversationId: Uuid, events: TavernOperation, terminal: Uuid?): Boolean {
         val base = loadedConversation ?: run {
             Log.e(TAG, "Refusing to save: no loaded baseline for $conversationId")
             return false
@@ -627,6 +636,8 @@ class ProactiveMessageRunner(
         // 对话可能正开着：session 是内存里的那份，只写库页面不会刷新，
         // 于是「执行日志显示已发送」但聊天窗口里什么都没有
         chatService.publishConversationUpdate(updated)
+        updated.currentMessages.lastOrNull()?.takeIf { it.id == terminal }?.let(events::terminal)
+        events.complete(updated)
         Log.d(TAG, "Saved proactive message to $conversationId (${nodes.size} nodes)")
         return true
     }

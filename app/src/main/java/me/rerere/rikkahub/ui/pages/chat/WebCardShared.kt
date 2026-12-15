@@ -93,6 +93,7 @@ internal class RikkaNativeBridge {
         }
     }
 
+    @Volatile var events: me.rerere.rikkahub.data.st.runtime.TavernInbox? = null
     @Volatile var messageDefaults: String = "{}"
     @Volatile var messages: ((String, String) -> String)? = null
 
@@ -100,6 +101,8 @@ internal class RikkaNativeBridge {
     @JavascriptInterface
     fun syncCall(method: String, payload: String): String =
         when (method) {
+            "openTavernEvents" -> events?.open().orEmpty()
+            "takeTavernEvent" -> events?.take(payload) ?: "null"
             "getMessageDefaults" -> messageDefaults
             "readMessageRows", "commitMessageRows" -> messages?.invoke(method, payload) ?: "null"
             else -> onSyncRequest?.invoke(method, payload) ?: "null"

@@ -1,3 +1,4 @@
+import { createTavernDrain } from '../st-runtime/shims/native-events.js';
 import { createMessageApi } from '../st-runtime/shims/message-data.js';
 
 /**
@@ -119,7 +120,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     messageDefaults: () => syncCall('getMessageDefaults', ''),
     commitMessageRows: request => syncCall('commitMessageRows', request) === true,
   };
-  const pageMessages = createMessageApi(messageBridge);
+  const pageMessages = createMessageApi(messageBridge, undefined, undefined, undefined, () => messageBridge.eventTarget);
   // 外壳版本：setLibs 或 cardStyle 变化时自增，用来把已装配的卡片按新外壳重装一次
   var shellVersion = 0;
   // 生成状态由原生权威下发；streamId 只负责指出是哪一条在生成
@@ -2130,12 +2131,12 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     pageListeners[name] = arr.filter(function (fn) { return fn !== listener; });
   }
 
-  function emitPageEvent(name, args) {
+  async function emitPageEvent(name, args) {
     var arr = pageListeners[name];
     if (!arr || !arr.length) return;
     var snapshot = arr.slice();
     for (var i = 0; i < snapshot.length; i++) {
-      try { snapshot[i].apply(window, args || []); } catch (e) { /* 单个监听器失败不影响其余 */ }
+      try { await snapshot[i].apply(window, args || []); } catch (e) { /* 单个监听器失败不影响其余 */ }
     }
   }
 
@@ -2149,6 +2150,8 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   var EVENT_ALIAS = {
     GENERATION_STARTED: TAVERN_EVENTS.GENERATION_STARTED,
     GENERATION_ENDED: TAVERN_EVENTS.GENERATION_ENDED,
+    GENERATION_STOPPED: TAVERN_EVENTS.GENERATION_STOPPED,
+    MESSAGE_SWIPE_DELETED: TAVERN_EVENTS.MESSAGE_SWIPE_DELETED,
     MESSAGE_RECEIVED: TAVERN_EVENTS.MESSAGE_RECEIVED,
     MESSAGE_SENT: TAVERN_EVENTS.MESSAGE_SENT,
     MESSAGE_UPDATED: TAVERN_EVENTS.MESSAGE_UPDATED,
@@ -2163,25 +2166,19 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     message_received: TAVERN_EVENTS.CHARACTER_MESSAGE_RENDERED,
     message_sent: TAVERN_EVENTS.USER_MESSAGE_RENDERED,
   };
-  var IFRAME_ALIAS = {
-    GENERATION_STARTED: IFRAME_EVENTS.GENERATION_STARTED,
-    GENERATION_ENDED: IFRAME_EVENTS.GENERATION_ENDED,
-  };
 
   // 原生事件 → 页面脚本与卡片 iframe
-  function dispatchPageEvent(name, payloadJson) {
+  async function dispatchPageEvent(name, payloadJson) {
     var args;
     try { args = typeof payloadJson === 'string' ? JSON.parse(payloadJson) : payloadJson; } catch (e) { args = []; }
     if (!Array.isArray(args)) args = [args];
-    emitPageEvent(name, args);
+    await emitPageEvent(name, args);
     var alias = EVENT_ALIAS[name];
     if (alias) {
-      emitPageEvent(alias, args);
+      await emitPageEvent(alias, args);
       var render = RENDER_ALIAS[alias];
-      if (render) emitPageEvent(render, args);
+      if (render) await emitPageEvent(render, args);
     }
-    var iframeAlias = IFRAME_ALIAS[name];
-    if (iframeAlias) emitPageEvent(iframeAlias, args);
   }
 
   function normScope(scope) {
@@ -2733,9 +2730,9 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       });
     },
     eventClearAll: function () { pageListeners = {}; },
-    eventEmit: function (name) { emitPageEvent(name, Array.prototype.slice.call(arguments, 1)); return Promise.resolve(); },
-    eventEmitAndWait: function (name) { emitPageEvent(name, Array.prototype.slice.call(arguments, 1)); return Promise.resolve(); },
-    emitEvent: function (name) { emitPageEvent(name, Array.prototype.slice.call(arguments, 1)); return Promise.resolve(); },
+    eventEmit: function (name) { return emitPageEvent(name, Array.prototype.slice.call(arguments, 1)); },
+    eventEmitAndWait: function (name) { return emitPageEvent(name, Array.prototype.slice.call(arguments, 1)); },
+    emitEvent: function (name) { return emitPageEvent(name, Array.prototype.slice.call(arguments, 1)); },
     waitGlobalInitialized: function (name, timeout) {
       var limit = Number(timeout) > 0 ? Number(timeout) : 10000;
       return new Promise(function (resolve) {
@@ -2759,7 +2756,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   // A card's default target is its own selected UIMessage UUID, not the last visible floor.
   const original = { ...tavernApi };
   window.__messageMethods = function (mid, valid) {
-    const access = mid ? createMessageApi(messageBridge, valid, () => mid) : pageMessages;
+    const access = mid ? createMessageApi(messageBridge, valid, () => mid, undefined, () => messageBridge.eventTarget) : pageMessages;
     const methods = {
       getChatMessages: access.getChatMessages, setChatMessages: access.setChatMessages,
       createChatMessages: access.createChatMessages,
@@ -2893,6 +2890,8 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       if (!payload) return;
       var scripts = Array.isArray(payload) ? payload : (payload.scripts || []);
       scripts.forEach(injectPluginScript);
+      pluginsReady = true;
+      void window.__rikkaDrain?.();
     },
 
     // 朗读状态：与原生那排按钮共用同一个 TTS 单例
@@ -2933,8 +2932,8 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     },
 
     // 原生事件 → 页面脚本 → 所有卡片
-    emitEvent: function (name, payloadJson) {
-      dispatchPageEvent(name, payloadJson);
+    emitEvent: async function (name, payloadJson) {
+      await dispatchPageEvent(name, payloadJson);
       var frames = document.querySelectorAll('iframe');
       for (var i = 0; i < frames.length; i++) {
         try {
@@ -3152,4 +3151,18 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   window.API = window.API || window.webui;
   window.TavernHelper = window.TavernHelper || window.webui;
   window.SillyTavern = window.SillyTavern || window.webui;
+  let pluginsReady = false;
+  const eventKey = window.rikkaNative?.syncCall('openTavernEvents', '');
+  if (eventKey) {
+    window.__rikkaDrain = createTavernDrain({
+      valid: () => pluginsReady,
+      take: () => JSON.parse(window.rikkaNative.syncCall('takeTavernEvent', eventKey)),
+      snapshot: () => JSON.parse(messageBridge.readMessageRows('{"range":"all"}'))?.snapshot,
+      async emit(name, args, target) {
+        messageBridge.eventTarget = target;
+        try { await window.webui.emitEvent(name.toUpperCase(), JSON.stringify(args)); }
+        finally { messageBridge.eventTarget = null; }
+      },
+    });
+  }
 })();

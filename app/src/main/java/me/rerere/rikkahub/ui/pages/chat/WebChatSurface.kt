@@ -29,6 +29,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.st.runtime.TavernEvents
+import me.rerere.rikkahub.data.st.runtime.TavernInbox
 import me.rerere.rikkahub.data.st.runtime.TavernMessagePort
 import me.rerere.rikkahub.ui.components.richtext.MvuStore
 import me.rerere.rikkahub.ui.components.richtext.TrackWebViewPresence
@@ -39,9 +41,6 @@ import me.rerere.ui.webview.WebViewLocalAssets
 // 页面走虚拟域名而不是 file://：同源 https 才能用 ES module、相对路径 import 和同源 fetch，
 // 卡片脚本里的 localStorage 也不再落进不透明源；资源由 WebViewLocalAssets 从 assets 映射
 private const val WEBUI_URL = "$WEB_VIEW_ASSET_URL/webui/index.html"
-
-// 原生 → 页面的事件（酒馆事件名 + 参数 JSON 数组）
-data class WebUiEvent(val name: String, val payloadJson: String)
 
 // 界面 WebView 化：消息区与输入框上方那排功能按钮交给 WebView 渲
 @SuppressLint("SetJavaScriptEnabled")
@@ -79,7 +78,6 @@ fun WebChatSurface(
     // 消息预览跳转：按消息 id 让页面滚动到对应行
     scrollToMessageId: String? = null,
     onScrollToMessageConsumed: () -> Unit = {},
-    events: kotlinx.coroutines.flow.SharedFlow<WebUiEvent>? = null,
     // 被原生标题栏与输入栏遮住的区域：页面据此让出上下留白（WebView 本身铺满全
     safeAreaTop: androidx.compose.ui.unit.Dp = 0.dp,
     safeAreaBottom: androidx.compose.ui.unit.Dp = 0.dp,
@@ -239,6 +237,14 @@ fun WebChatSurface(
                     this.settings.allowFileAccess = false
                     this.settings.mediaPlaybackRequiresUserGesture = false
                     webViewClient = object : WebViewClient() {
+                        private var firstNavigation = true
+
+                        override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                            if (!firstNavigation) (view.tag as? RikkaNativeBridge)?.events?.reset()
+                            firstNavigation = false
+                            ready = false
+                        }
+
                         override fun shouldInterceptRequest(
                             view: WebView,
                             request: WebResourceRequest,
@@ -258,6 +264,7 @@ fun WebChatSurface(
                                 "WebChatSurface",
                                 "renderer crashed=${detail.didCrash()}",
                             )
+                            (view.tag as? RikkaNativeBridge)?.events?.close()
                             bridge?.takeIf { it.webView === view }?.webView = null
                             ready = false
                             rendererEpoch += 1
@@ -282,6 +289,15 @@ fun WebChatSurface(
                     val localBridge = RikkaNativeBridge()
                     localBridge.webView = this
                     localBridge.pageApi = "webui"
+                    val page = this
+                    val inbox = TavernInbox(messagePort.chat) {
+                        page.post {
+                            if (localBridge.webView === page) page.evaluateJavascript("window.__rikkaDrain?.()", null)
+                        }
+                    }
+                    localBridge.events = inbox
+                    TavernEvents.page?.close()
+                    TavernEvents.page = inbox
                     localBridge.messageDefaults = mvuInitVarsJson
                     val token = kotlin.uuid.Uuid.random().toString()
                     localBridge.messages = { method, payload ->
@@ -305,6 +321,10 @@ fun WebChatSurface(
             // 页面离开即销毁，避免 WebView 残留在渲染层
             onRelease = { view ->
                 (view.parent as? android.view.ViewGroup)?.removeView(view)
+                (view.tag as? RikkaNativeBridge)?.events?.let {
+                    it.close()
+                    if (TavernEvents.page === it) TavernEvents.page = null
+                }
                 (view.tag as? RikkaNativeBridge)?.webView = null
                 if (view === webViewRef) {
                     bridge = null
@@ -530,22 +550,6 @@ fun WebChatSurface(
         webViewRef?.evaluateJavascript("window.webui.setState(${quoteJs(stateJson)});", null)
         webViewRef?.evaluateJavascript("window.webui.setToolbar(${quoteJs(toolbarJson)});", null)
     }
-
-    // 原生事件 → 页面 → 卡片（生成开始/结束、消息增删改）
-    LaunchedEffect(events, ready) {
-        val flow = events ?: return@LaunchedEffect
-        flow.collect { event ->
-            val payload = event.payloadJson
-                .replace("\\", "\\\\")
-                .replace("'", "\\'")
-                .replace("\n", "\\n")
-            webViewRef?.evaluateJavascript(
-                "window.webui.emitEvent('${event.name}', '$payload');",
-                null,
-            )
-        }
-    }
-
 
     // 卡片运行环境：jQuery 与 toastr 随包内置
     LaunchedEffect(ready) {

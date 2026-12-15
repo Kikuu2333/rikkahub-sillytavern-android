@@ -84,7 +84,6 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
@@ -661,52 +660,6 @@ private fun ChatPageContent(
     val webVisibleMessages = remember(displayMessages, webHiddenPrefixCount) {
         displayMessages.drop(webHiddenPrefixCount.coerceAtMost(displayMessages.size))
     }
-    // 原生事件总线：把生成与消息变化按酒馆事件名推给页面与卡片
-    val webEvents = remember { MutableSharedFlow<WebUiEvent>(extraBufferCapacity = 64) }
-    var lastEventKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(conversation.messageNodes, loadingJob != null) {
-        val list = conversation.currentMessages
-        val branches = conversation.messageNodes.joinToString(",") { "${it.id}:${it.selectIndex}" }
-        val key = list.joinToString(",") { it.id.toString() } + "|" + branches + "|" + (loadingJob != null)
-        if (lastEventKey == key) return@LaunchedEffect
-        val previous = lastEventKey
-        lastEventKey = key
-        if (previous == null) return@LaunchedEffect
-        val previousIds = previous.substringBefore("|")
-        val previousBranches = previous.substringAfter("|").substringBeforeLast("|")
-        val previouslyLoading = previous.endsWith("|true")
-        val nowLoading = loadingJob != null
-        val previousCount = previousIds.split(",").count { it.isNotBlank() }
-        val visibleStart = webHiddenPrefixCount.coerceAtMost(list.size)
-        val visibleLastIndex = list.lastIndex - visibleStart
-        if (!previouslyLoading && nowLoading) {
-            webEvents.tryEmit(WebUiEvent("GENERATION_STARTED", "[]"))
-        }
-        if (previouslyLoading && !nowLoading) {
-            webEvents.tryEmit(WebUiEvent("GENERATION_ENDED", "[${visibleLastIndex}]"))
-            webEvents.tryEmit(WebUiEvent("MESSAGE_RECEIVED", "[${visibleLastIndex}]"))
-        }
-        if (list.size > previousCount && !nowLoading) {
-            webEvents.tryEmit(WebUiEvent("MESSAGE_SENT", "[${visibleLastIndex}]"))
-        }
-        if (list.size < previousCount) {
-            webEvents.tryEmit(WebUiEvent("MESSAGE_DELETED", "[${list.size - visibleStart}]"))
-        } else if (list.size == previousCount && !nowLoading && !previouslyLoading) {
-            val currentIds = list.map { it.id.toString() }
-            val previousIdList = previousIds.split(",")
-            val changedIndex = currentIds.indices.firstOrNull { i ->
-                i >= previousIdList.size || currentIds[i] != previousIdList[i]
-            }
-            when {
-                changedIndex != null -> webEvents.tryEmit(
-                    WebUiEvent("MESSAGE_SWIPED", "[\"${currentIds[changedIndex]}\"]"),
-                )
-                branches != previousBranches -> webEvents.tryEmit(WebUiEvent("MESSAGE_SWIPED", "[${visibleLastIndex}]"))
-                else -> webEvents.tryEmit(WebUiEvent("MESSAGE_UPDATED", "[${visibleLastIndex}]"))
-            }
-        }
-    }
-
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
@@ -1135,7 +1088,6 @@ private fun ChatPageContent(
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
                             .substituteGreetingMacros(context, setting, chatAssistant, text)
                     },
-                    events = webEvents,
                     // 卡片里的本地路由请求走 App 的网络栈（代理/证书与 App 一致）
                     onHttpRequest = { payload, done ->
                         pageScope.launch {
@@ -1715,23 +1667,7 @@ private fun ChatPageContent(
                     }
                 },
 
-                onUpdateMessage = { newNode ->
-                    val previousNode = conversation.messageNodes.firstOrNull { it.id == newNode.id }
-                    vm.updateConversation(
-                        conversation.copy(
-                            messageNodes = conversation.messageNodes.map { node ->
-                                if (node.id == newNode.id) {
-                                    newNode
-                                } else {
-                                    node
-                                }
-                            }
-                        ))
-                    vm.saveConversationAsync()
-                    if (previousNode?.selectIndex != newNode.selectIndex) {
-                        vm.notifyMessageSwiped(newNode)
-                    }
-                },
+                onUpdateMessage = { node -> vm.selectBranch(node) },
                 onClickSuggestion = { suggestion ->
                     inputState.editingMessage = null
                     inputState.setMessageText(suggestion)

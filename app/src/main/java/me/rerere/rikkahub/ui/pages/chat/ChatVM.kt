@@ -31,8 +31,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
@@ -311,8 +309,6 @@ class ChatVM(
         analytics?.logEvent("ai_edit_message", null)
         launchMessageOperation {
             chatService.editMessage(_conversationId, messageId, parts)
-            val index = conversation.value.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
-            if (index >= 0) fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_EDITED)
         }
     }
 
@@ -324,17 +320,15 @@ class ChatVM(
             current.messageRows(latestSettingsSnapshot(), request, offset)
         },
         commit = { payload, valid ->
-            val accepted = chatService.commitMessageData(_conversationId, { !cleared && conversationReady.value && valid() }) { current ->
+            chatService.commitMessageData(
+                _conversationId,
+                { !cleared && conversationReady.value && valid() },
+                notify = payload["silent"] != JsonPrimitive(true),
+                refreshVariables = payload["refreshVariables"] == JsonPrimitive(true),
+            ) { current ->
                 val greetings = latestSettingsSnapshot().getAssistantOf(current).tavernData?.alternateGreetings.orEmpty()
                 current.patchMessages(payload, greetings, deleteSelectedOnly = visibleOnly)
             }
-            if (accepted && !visibleOnly && payload["delete"] == JsonPrimitive(true)) {
-                (payload["patches"] as? JsonArray)?.forEach { patch ->
-                    val index = (patch as? JsonObject)?.get("message_id")?.toString()?.toIntOrNull()
-                    if (index != null) fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED)
-                }
-            }
-            accepted
         },
     )
 
@@ -430,13 +424,8 @@ class ChatVM(
     fun deleteMessages(messages: List<UIMessage>) {
         if (messages.isEmpty()) return
         val deleteIds = messages.map { it.id }.toSet()
-        val indices = conversation.value.messageNodes.mapIndexedNotNull { idx, node ->
-            if (node.messages.any { it.id in deleteIds }) idx else null
-        }
-
         launchMessageOperation {
             chatService.deleteMessages(_conversationId, deleteIds)
-            indices.sortedDescending().forEach { fireMessageEvent(it, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED) }
         }
     }
 
@@ -635,21 +624,10 @@ class ChatVM(
 
     // ==================== 酒馆运行时桥：ChatPage 绑定的落点（JS 侧回写） ====================
 
-    private fun fireMessageEvent(index: Int, swipeId: Int?, eventName: String) {
-        if (index < 0) return
-        val payload = buildJsonObject {
-            put("message_id", JsonPrimitive(index))
-            if (swipeId != null) put("swipe_id", JsonPrimitive(swipeId))
-            put("args", buildJsonArray { add(JsonPrimitive(index)) })
-        }.toString()
-        TavernRuntimeManager.fireConversationEvent(_conversationId.toString(), eventName, payload)
-    }
-
-    /** 手机端切换备选回复 → 补发消息事件，脚本侧 listChatMessages 之外也可即时感知。 */
-    fun notifyMessageSwiped(node: MessageNode) {
-        val index = conversation.value.messageNodes.indexOfFirst { it.id == node.id }
-        fireMessageEvent(index, node.selectIndex, TavernRuntimeManager.EVENT_MESSAGE_SWIPED)
-        fireMessageEvent(index, node.selectIndex, TavernRuntimeManager.EVENT_MESSAGE_UPDATED)
+    fun selectBranch(node: MessageNode) {
+        launchMessageOperation {
+            chatService.selectMessageBranch(_conversationId, node.id, node.currentMessage.id)
+        }
     }
 
     /** JS upsertLorebookEntries：卡内嵌世界书优先，其次全局世界书库。 */

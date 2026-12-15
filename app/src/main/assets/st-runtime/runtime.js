@@ -18,6 +18,7 @@ import * as shimConstants from './shims/constants.js';
 import * as shimEvent from './shims/event-shims.js';
 import * as shimVariable from './shims/variable-shims.js';
 import * as shimChat from './shims/chat-shims.js';
+import { createTavernDrain } from './shims/native-events.js';
 import { createMessageApi } from './shims/message-data.js';
 import * as shimLorebook from './shims/lorebook-shims.js';
 import * as shimButton from './shims/button-shims.js';
@@ -993,7 +994,7 @@ function panelKey() {
 
 window.__rikkaResetMessageApi = run => {
     window.__rikkaMessages = createMessageApi(window.RikkaBridge,
-        () => !run || isCurrent(run), panelKey, reflectMessageWrites);
+        () => !run || isCurrent(run), panelKey, reflectMessageWrites, () => run?.eventTarget);
 };
 window.__rikkaResetMessageApi(null);
 
@@ -1556,7 +1557,7 @@ const stVariablesFacade = { local: makeStVariableScope('chat'), global: makeStVa
  * 含「左=切换上一变体 / 右=切换下一变体 / 右越界=重新生成」全套 ST 语义），零宿主改动：
  *   - left/right() 经 RikkaBridge.triggerSlash("/swipe direction=..|await=..") 走真桥；
  *   - to() 在 JS 侧直接改最后楼层 swipe_id -> pushChatContent() 走既有写回链持久化，
- *     并广播 message_swiped（对齐 ST ctx.swipe.to 的本地切换语义）；
+ *     由原生保存回执统一分发 message_swiped；
  *   - show/hide/refresh 是纯 DOM 面板操作（宿主消息 UI 自绘，无 DOM 面板可操作），保持 no-op；
  *   - isAllowed 对齐 ST：最后一条 AI 消息才允许 swipe；
  *   - state() 返回当前楼层真实 swipe_id（从 state.chat 取，不再恒 0）。
@@ -1585,7 +1586,6 @@ const stSwipeFacade = {
             if (!m || !Array.isArray(m.swipes) || id < 0 || id >= m.swipes.length) return false;
             m.swipe_id = id;
             pushChatContent();
-            try { eventSource.emit('message_swiped', n - 1); } catch (_e) { /* noop */ }
             return true;
         } catch (_e) { return false; }
     },
@@ -1625,7 +1625,7 @@ window.__rikkaRunMessageFormatterStage = function (seq, stage, text, contextJson
 const ST_SYMBOL_IGNORE = Symbol('ST.ignore');
 const ST_SYMBOL_UNSET = Symbol('ST.unset');
 
-/** [v214] 千纱卡编辑消息后的写回链：改 state.chat → 桥持久化 → 广播事件。 */
+/** [v214] 千纱卡编辑消息后的写回链：改 state.chat → 桥持久化 → 原生保存回执。 */
 function stUpdateMessageBlock(messageId, message, options) {
     try {
         const idx = Number(messageId);
@@ -1640,7 +1640,6 @@ function stUpdateMessageBlock(messageId, message, options) {
             }
             resolved = cur;
             pushChatContent();
-            try { eventSource.emit('message_updated', { message_id: idx, message: cur }); } catch (_e) { /* noop */ }
         }
         // [v236 R1] 同步 `#chat` 楼层 DOM（卡内脚本 / ST-PT 读写楼层节点）
         chatDom.updateMessageBlock(Number.isFinite(idx) ? idx : messageId, resolved, options);
@@ -1842,7 +1841,6 @@ const stCtx = {
             }
         } catch (_e) { /* noop */ }
         try { callBridge('stopGeneration'); } catch (_e) { /* noop */ }
-        try { eventSource.emit(event_types.GENERATION_STOPPED); } catch (_e) { /* noop */ }
         return true;
     },
     // ---- 面板/卡脚本统一命令面：全部返回 { ok, result, error }，不再是“发后即忘” ----
@@ -2360,8 +2358,22 @@ window.TavernHelper = TavernHelper;
 window.__mvu_shims__ = TavernHelper;
 
 // The iframe owns its optimistic reads and async continuations, even on same-chat reload.
-window.__rikkaFrameMessages = valid => {
-    const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites);
+window.__rikkaFrameMessages = (valid, owner, frame) => {
+    // Each event gets its own write authority. Detached arrays can outlive
+    // that authority, so their read history follows the frame across events.
+    const arrayHistory = { guards: new Map(), reads: new Map() };
+    const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites,
+        () => owner?.eventTarget, arrayHistory);
+    const scoped = new WeakMap();
+    function currentApi() {
+        const target = owner?.eventTarget;
+        if (!target || !owner.publishers.has(frame) || !owner.updatingMessage) return local;
+        if (!scoped.has(target)) {
+            scoped.set(target, createMessageApi(window.RikkaBridge,
+                () => valid() && owner.eventTarget === target, panelKey, reflectMessageWrites, () => target, arrayHistory));
+        }
+        return scoped.get(target);
+    }
     const owned = {};
     for (const name of ['getChatMessages', 'setChatMessages', 'setChatMessage', 'getVariables',
         'replaceVariables', 'updateVariablesWith', 'insertVariables', 'insertOrAssignVariables', 'deleteVariable',
@@ -2369,7 +2381,7 @@ window.__rikkaFrameMessages = valid => {
         owned[name] = (...args) => {
             if (!valid()) throw Error('Expired message iframe');
             const previous = window.__rikkaMessages;
-            window.__rikkaMessages = local;
+            window.__rikkaMessages = currentApi();
             try { return TavernHelper[name](...args); }
             finally { window.__rikkaMessages = previous; }
         };
@@ -2804,7 +2816,6 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
                 } catch (_eImg) { /* noop */ }
             });
         }
-        try { eventSource.emit('generation_stopped', { reason: String(reason || 'manual') }); } catch (_e) { /* noop */ }
         return true;
     } catch (_e) {
         return false;
@@ -3005,6 +3016,32 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
         settle(null);
         return null;
     }
+};
+
+window.__rikkaOpenEvents = run => {
+    const key = callBridge('openTavernEvents', run.generation);
+    if (!key) return;
+    const drain = createTavernDrain({
+        valid: () => run.ready && isCurrent(run),
+        take: () => JSON.parse(callBridge('takeTavernEvent', key) || 'null'),
+        gap: () => run.mvu ? 3050 : 0,
+        snapshot() {
+            pullChat(true);
+            return rawSource?.token === run.generation && { chat: rawSource.chat, rows: state.chat };
+        },
+        async emit(name, args, target) {
+            run.eventTarget = target;
+            run.updatingMessage = name === 'message_sent' || name === 'message_received';
+            try {
+                await eventSource.emit(name, ...args);
+            } finally {
+                run.eventTarget = null;
+                run.updatingMessage = false;
+            }
+        },
+        warn: safeWarn,
+    });
+    run.drain = window.__rikkaDrain = drain;
 };
 
 window.__rikkaEmit = function __rikkaEmit(name, payload, generation) {
@@ -4118,7 +4155,7 @@ window.__rikkaInstallFrameApi = w => {
         publish(value);
     };
     const owned = window.__rikkaFrameMessages?.(() =>
-        !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed);
+        !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed, run, frame);
     w.__rikkaRestoreMvuAliases = () => {
         const th = w.TavernHelper;
         if (!th) return;
@@ -4481,6 +4518,7 @@ async function initializeChat(run) {
     if (!isCurrent(run)) return;
     run.ready = true;
     run.status = run.mvu ? 'ready' : 'degraded';
+    void run.drain?.();
 }
 
 function scheduleMvuRecovery(run) {
@@ -4511,6 +4549,7 @@ function bindChat(reload = false, retry = false) {
         controller: new AbortController(), publishers: new Set(), mvuWaiters: new Set(),
     };
     activeRun = run;
+    window.__rikkaOpenEvents?.(run);
     window.__rikkaResetMessageApi?.(run);
     if (!reload && !retry) void eventSource.emit('active_conversation_changed', { conversation_id: run.id });
     // Invoke synchronously so iframe mounting starts on the first bind.
@@ -5099,9 +5138,7 @@ function installPanelMode() {
     // 现场：真机日志 probe(mount+1500) 报 vars=keys=[]，而 MVU 变量要到 ~6 秒后才就绪 ——
     // 面板脚本（状态栏类）在挂载那一刻读到的是空变量，之后也没有任何人再通知它，于是面板一直是空壳。
     // 面板模式下的 Mvu 只是 stub（见本文件末尾的 Mvu stub），Mvu.events.* 从来没有被派发过。
-    // 处理：挂载后短时轮询变量（400ms × 最多 20 次 ≈ 8 秒），一旦非空就
-    //   ① 派发 Mvu 事件（mag_variable_initialized / mag_variable_update_ended）—— 照顾监听式卡脚本；
-    //   ② 只重挂一次（整棵面板重新执行）—— 照顾一次性渲染的卡脚本。
+    // 变量可读后只重挂一次。Panel 不能从非空快照推断 MVU 初始化或更新完成。
     const hasMvuVars = (v) => !!v && typeof v === 'object' && (Object.keys(v).length > 0 || !!v.stat_data);
     const readMvuVars = () => {
         try {
@@ -5138,8 +5175,6 @@ function installPanelMode() {
                             Object.keys(v).slice(0, 8).join(',') + '] → remount');
                     }
                 } catch (_e) { /* noop */ }
-                try { window.dispatchEvent(new CustomEvent('mag_variable_initialized', { detail: v })); } catch (_e) { /* noop */ }
-                try { window.dispatchEvent(new CustomEvent('mag_variable_update_ended', { detail: v })); } catch (_e) { /* noop */ }
                 // 只重挂一次：整棵面板重新执行，让「一次性渲染」的卡脚本拿到变量
                 try { if (lastPanelHtml && window.__rikkaPanelMount) window.__rikkaPanelMount(lastPanelHtml, 'remount'); } catch (_e) { /* noop */ }
                 return;
