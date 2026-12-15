@@ -30,6 +30,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.handleTextGenerationResult
@@ -139,6 +140,7 @@ class GenerationLoop(
         workspaceCwd: String? = null,
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
         maxTokensOverride: Int? = null,
+        onFinalReply: (UIMessage) -> Unit = {},
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
@@ -386,6 +388,7 @@ class GenerationLoop(
 
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
+                val previous = messages.lastOrNull()
                 generateInternal(
                     assistant = assistant,
                     settings = settings,
@@ -482,6 +485,10 @@ class GenerationLoop(
                     }
                 }
                 if (toolCalls.isEmpty()) {
+                    val reply = messages.last()
+                    if (reply.role == MessageRole.ASSISTANT && !reply.parts.isEmptyInputMessage() &&
+                        (previous == null || previous.id != reply.id || previous.parts != reply.parts)
+                    ) onFinalReply(reply)
                     break
                 }
 

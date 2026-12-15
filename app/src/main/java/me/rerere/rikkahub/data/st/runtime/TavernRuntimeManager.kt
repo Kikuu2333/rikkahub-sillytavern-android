@@ -586,6 +586,8 @@ object TavernRuntimeManager {
                     if (res == null && webView === hostWv) {
                         appendLog("warn", "[webview] host runtime unresponsive after panel renderer gone -> recovering host")
                         val gen = bumpRendererGeneration()
+                        TavernEvents.host?.close()
+                        TavernEvents.host = null
                         webView = null
                         pageReady = false
                         isMvuActive = false
@@ -1533,6 +1535,14 @@ object TavernRuntimeManager {
         wv.settings.blockNetworkImage = false
         wv.settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         wv.webViewClient = object : WebViewClient() {
+            private var firstNavigation = true
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (view !== webView) return
+                if (!firstNavigation) TavernEvents.host?.reset()
+                firstNavigation = false
+            }
+
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest,
@@ -1569,6 +1579,8 @@ object TavernRuntimeManager {
                 )
                 mainHandler.post {
                     if (webView === view) {
+                        TavernEvents.host?.close()
+                        TavernEvents.host = null
                         webView = null
                         pageReady = false
                         isMvuActive = false
@@ -1591,6 +1603,7 @@ object TavernRuntimeManager {
         wv.webChromeClient = RikkaWebChromeClient(context, sourceTag = "host-runtime")
         wv.addJavascriptInterface(TavernJsBridge(wv), "RikkaBridge")
         webView = wv
+        bindEventInbox(binding)
         recordWebViewBootStage("host-runtime", "main", "webview_create", "created offscreen host WebView")
         flushPendingFloatingAttachment()
         recordWebViewBootStage("host-runtime", "main", "first_navigation", "url=${BASE_URL}index.html")
@@ -2326,11 +2339,25 @@ object TavernRuntimeManager {
         setActiveConversation(conversationId, if (conversationId == null) null else binding.assistantId)
     }
 
+    private fun bindEventInbox(owner: RuntimeBinding) {
+        TavernEvents.host?.close()
+        val view = webView
+        val chat = owner.chatId
+        TavernEvents.host = if (view == null || chat == null) null else TavernInbox(chat) {
+            mainHandler.post {
+                if (owner.accepts(binding, view, webView)) {
+                    view.evaluateJavascript("window.__rikkaDrain?.()", null)
+                }
+            }
+        }
+    }
+
     fun setActiveConversation(conversationId: String?, assistantId: String?) {
         val old = binding
         val next = old.bind(conversationId, assistantId)
         if (old === next) return
         binding = next
+        bindEventInbox(next)
         isMvuActive = false
         val previous = old.chatId
         if (previous != null && previous != conversationId) {
@@ -3180,6 +3207,19 @@ object TavernRuntimeManager {
             val rows = json.parseToJsonElement(getChatJson()) as JsonArray
             JsonArray(rows.map { (it as JsonObject).getValue("variables") }).toString()
         }.getOrDefault("[]")
+
+        @JavascriptInterface
+        fun openTavernEvents(generation: String): String {
+            val inbox = TavernEvents.host ?: return ""
+            if (host == null || host !== webView || panel || generation != getRuntimeGeneration()) return ""
+            return inbox.open()
+        }
+
+        @JavascriptInterface
+        fun takeTavernEvent(token: String): String {
+            if (host == null || host !== webView || panel) return "null"
+            return TavernEvents.host?.take(token) ?: "null"
+        }
 
         @JavascriptInterface
         fun readMessageRows(request: String): String {

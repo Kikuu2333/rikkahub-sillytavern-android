@@ -74,7 +74,7 @@ function patch(row, message) {
 }
 
 // Per owner, not per active chat. A new iframe never inherits an old read stamp.
-export function createMessageApi(bridge, valid = () => true, self = () => null, onWrite = () => {}) {
+export function createMessageApi(bridge, valid = () => true, self = () => null, onWrite = () => {}, eventTarget = () => null) {
     const seen = new Map();
     const ambiguous = new Set();
     const replaced = new Set();
@@ -198,7 +198,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             return { raw, index, token, chat, owner: seen, query };
         });
     }
-    function commit(entries, rotate, remove = false) {
+    function commit(entries, rotate, remove = false, silent = false, refreshVariables = false) {
         if (!entries.length) return;
         const [{ row: { token, chat } }] = entries;
         const patches = entries.map(({ row, message }) => {
@@ -207,9 +207,32 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             if (Number(message.message_id) < 0) result.relative = Number(message.message_id);
             return result;
         });
-        const request = JSON.stringify({ token, chat, patches, rotate, delete: remove || undefined, owner: self() || undefined });
+        // MVU re-reads the floor after asynchronous parsing. A fresh read alone
+        // cannot authorize transferring an earlier listener to a replacement.
+        const target = eventTarget();
+        const pinned = target && patches.find(p => p.message_id === target.index);
+        if (pinned) {
+            const raw = entries[patches.indexOf(pinned)].row.raw;
+            // Structural reads carry only identities. Native validates the
+            // text and revision atomically even for those requests.
+            if (raw.id !== target.node || raw.swipe_ids[raw.swipe_id] !== target.branch ||
+                (raw.revisions && (raw.mes !== target.text || raw.revisions[raw.swipe_id] !== target.revision))) {
+                throw Error('Expired event target');
+            }
+            pinned.expected = { mes: target.text, revision: target.revision };
+        }
+        const request = JSON.stringify({
+            token, chat, patches, silent: silent || undefined, refreshVariables: refreshVariables || undefined,
+            rotate, delete: remove || undefined, owner: self() || undefined,
+        });
         check();
         if (!bridge.commitMessageRows(request)) throw Error('Stale or invalid message update');
+        if (pinned) {
+            if (pinned.edits.mes !== undefined) target.text = pinned.edits.mes;
+            if (pinned.changes.some(change => change.id === target.branch)) {
+                target.revision = String(Number(target.revision) + 1);
+            }
+        }
         if (remove || rotate) {
             // A detached initializer may still hold values for the previous occupants.
             const first = entries[0].row.index;
@@ -245,6 +268,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             }
         });
         onWrite(patches, rotate || remove);
+        return patches;
     }
     function target(option, usePrevious = false) {
         const id = option?.message_id;
@@ -304,15 +328,16 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 merged.set(row.index, { row, message: { ...previous?.message, ...m } });
             }
             const entries = Array.from(merged.values());
-            commit(entries);
+            const patches = commit(entries, undefined, false, options?.refresh === 'none', true);
             if (options?.refresh === 'none') return;
+            // Native content edits notify both surfaces after the full save.
+            // Keep the local refresh-only API (including MVU's affected refresh).
             const bus = window.SillyTavern?.getContext?.()?.eventSource;
-            for (const { row, message } of entries) {
-                bus?.emit?.('message_updated', row.index);
-                if (message.swipe_id !== undefined && message.swipe_id !== row.raw.swipe_id) {
-                    bus?.emit?.('message_swiped', row.index);
+            entries.forEach(({ row }, i) => {
+                if (!patches[i].changes.length && !Object.keys(patches[i].edits).length) {
+                    bus?.emit?.('message_updated', row.index);
                 }
-            }
+            });
         },
         async createChatMessages(items, options = {}) {
             if (!Array.isArray(items) || !items.length) return;
