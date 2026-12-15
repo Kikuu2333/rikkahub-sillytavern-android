@@ -32,7 +32,7 @@
 | F01 | HD-G1 人工确认 comment、name 与 [initvar] 识别 | 持久化见 F03 |
 | F02 | 代码审查通过，HD-G1 人工确认监听及常规切换，极端场景待补测 | 为 F04 提供会话就绪约定 |
 | F03 | HD-G2 在已测范围内通过，极端竞争和异常恢复待综合验收 | F04 自动更新依赖可靠写回 |
-| F04 | HD-2B 候选已接线，待人工审查与 HD-G3 | F02、F03 |
+| F04 | HD-2B.1 已修订 P01、P02，待第二次独立审查与 HD-G3 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
 | F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
 | F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
@@ -503,6 +503,24 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 3. 在流中取消、断网、Provider 抛错、保存拒绝、工具审批暂停/恢复及多步上限处分别检查事件。穿插删除截断、选择其他 Swipe、A→B→A、重载销毁、后台继续生成与双 WebView 竞争。检查长会话刷新成本、队列积压、脚本永久挂起、Room 故障恢复和旧版 Panel 行为。
 4. 第三方卡逐段对照原始回复是否包含有效指令、角色和长度门控、前序所选 Swipe 的 stat_data/schema、真实 mag_*、F03 版本及落盘、Panel 最终读取。提示词缺指令、额外模型模式和卡自身渲染仍可独立失败。未补 F05–F10、UI 或性能问题，未构建 APK，未进入 HD-3A。
 
+### HD-2B.1 · 第一次独立审查修订
+
+**复现**　审查起点 `e56abd118f0d34aacd74eed79eca7ef2b4003b86`。先在原资产上运行新增探针。最终可在起点临时检出中仅覆盖本次的 `tools/st-runtime/message-data.test.mjs`，执行 `node --test --test-name-pattern='publisher entry|old event array|pending updater|native receipts' tools/st-runtime/message-data.test.mjs`。原资产 12 项中 11 项失败，只有已捕获旧事件 API 的异步 updater 正确过期。
+
+- P01 使用生产 `__rikkaFrameMessages`、`currentApi()`、JSR shim 与模拟桥。将楼层 0 的数组用 map 拆离来源，外部写入或本地写入确认后把读投影从版本 0 更新为 1、nested.a 从 1 改为 999。原 API 重读后拒绝旧值，进入 publisher 事件重读却放行。替换节点、替换 Swipe 及跨事件改用 -1 也未拒绝。事件目标只能校验当前行，无法证明匿名数组来自该行。
+- P02 执行生产 `stSwipeFacade.to`、`stUpdateMessageBlock` 和 `pushChatContent`。桥接受、拒绝、无差异三种情况均立即发事件。旧 updated 还使用了对象参数。ST 1.19.0 script.js:2033 的 updateMessageBlock 本身只刷新 DOM。
+
+**P01**　runtime.js 给同一 iframe 的常驻 API 和事件 API 传入同一份数组保护记录。shims/message-data.js 的可选末参保存每地址的保护规则和最后读取的作用域标识、身份与版本指纹，不共享可写行。跨作用域首次发现身份或版本变化时拒绝无来源完整数组；同快照切换保留已经形成的 F03 限制，包括仅允许保留所有当前字段的扩展。相对寻址继续检查绝对楼层。各事件仍独立持有 seen、来源和有效性检查，旧来源、已捕获旧事件的异步 updater 不能借新事件写入。新读取的带来源数组仍可定向提交，原生 expected 正文和 revision 校验不变。未改 bundle。
+
+**P02**　只删除 runtime.js 两处即时 emit。原链路经 commitMessageRows → ChatService.commitMessageData → TavernReceipts.stage → TavernOperation.changes，完整保存确认后才交付。拒绝或保存未确认时不发成功事件。无差异不生成补丁，仍允许 DOM 刷新。复查 runtime、shims 的同名出口，保留 setChatMessages 无变量和内容差异时的本地 refresh、面板转发和第三方主动发送，不做全局去重。
+
+**回归**　Node 全量 108/108（原 96 加上述 12），独立 Kotlin 47/47。沿用上节命令。扩展 TavernBrowserFixture.kt 和 mvu-browser.cjs，真实 Chromium、MVU、JVM 会话与收件箱联合验证通过。
+
+- P01-D/E 连续 0→1→2，重生成旧 Swipe 2、新 Swipe 6。真实 mag_before_message_update 异步切换后预期拒绝过期写入，选中 0，值为 [2,6,null]。
+- P02 在上述流程后启用脚本回执，分别操作 ctx.swipe.to 和 ctx.updateMessageBlock。确认前均无事件，模拟同批保存重复确认，切换依次收到一次 message_swiped(4)、一次 message_updated(4)，编辑仅一次 message_updated(4)。原值重设零回执。eventEmit 和 eventEmitAndWait 主动发送相同 updated 各收到一次。
+
+**边界**　同一 iframe 内跨作用域发现冲突后，合法但无来源的整数组替换也可能被拒绝，应使用新返回的带来源数组。无法判定第三方完全重建的数据最初来自哪个异步任务。联合夹具以手动确认模拟保存完成，未运行 Android WebView、Room 或完整 ChatService。脚本即时返回值和 DOM 不代表持久化成功。HD-G3 应补验真实保存失败、重试、双 WebView 及第三方卡重新生成。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
@@ -539,6 +557,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 2026-12-14 · R02.1 | 三审后仅修订匿名数组版本保护。 | 业务 249e9bc97、回归 36b73b4ff，Node 89 项通过。 | 仅快进审查分支，待独立复核。 |
 | HD-G2 | HD-2A.3 人工审查及核心真机验收收尾 | F03 在已测范围通过，T11 部分通过 | 正式分支快进，下一阶段仅 F04 |
 | HD-2B | F04 原生提交事件、真实 MVU、两端失效与分支保护 | 契约 ce2b55231、业务 ae7305fa1、测试 dadbba0de，联合夹具结果见第 5 节 | 仅推送 review/hd-2b，待独立审查 |
+| HD-2B.1 | 第一次独立审查未通过，聚焦修订 P01、P02 | 业务 edbfba8d1、测试 2fb8a404c，复现及结果见第 5 节 | 仅追加至 review/hd-2b，待第二次独立审查 |
 
 ## 8. 维护与续接
 
