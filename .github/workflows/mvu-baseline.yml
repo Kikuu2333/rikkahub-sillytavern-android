@@ -1,0 +1,218 @@
+name: MVU Baseline APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Test stage
+        type: string
+        required: true
+        default: HD-G2A.3
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/test/mvu-baseline'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TOOLS_VERSION: '36.0.0' # AGP 9.4 default
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record source revision
+        id: source
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          if [[ ! "$STAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Stage must use letters, digits, dots, underscores or hyphens."
+            exit 1
+          fi
+          test "$GITHUB_REF" = refs/heads/test/mvu-baseline
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          baseline=dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158
+          git merge-base --is-ancestor "$baseline" HEAD
+          if ! git diff --exit-code --no-ext-diff "$baseline" HEAD -- . \
+              ':(exclude).github/workflows/mvu-baseline.yml' \
+              ':(exclude)app/build.gradle.kts' \
+              ':(exclude)app/src/debug/AndroidManifest.xml' \
+              ':(exclude)gradle/mvu-debug-certificate.sha256'; then
+            echo "::error::Baseline tree includes changes outside the allowed build files."
+            exit 1
+          fi
+          echo "name=${STAGE}-mvu-baseline-$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+          git log -1 --format='Build commit %H (%s)' | tee source.log
+
+      - name: Record runner capacity
+        run: |
+          { free -h; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; } | tee runner-capacity.log
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare fixed project test keystore
+        env:
+          MVU_DEBUG_KEYSTORE_BASE64: ${{ secrets.MVU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$MVU_DEBUG_KEYSTORE_BASE64" ]]; then
+            echo "::error::Configure the MVU_DEBUG_KEYSTORE_BASE64 Actions secret."
+            exit 1
+          fi
+          keystore=$(mktemp "$RUNNER_TEMP/mvu-debug.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          if ! printf '%s' "$MVU_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$keystore"; then
+            echo "::error::The project test keystore secret is not valid Base64."
+            exit 1
+          fi
+          if ! digest=$(keytool -exportcert -keystore "$keystore" -alias androiddebugkey \
+              -storepass android 2>/dev/null | sha256sum | cut -d ' ' -f 1); then
+            echo "::error::Cannot read the project test keystore or its androiddebugkey entry."
+            exit 1
+          fi
+          if [[ "$digest" != "$(cat gradle/mvu-debug-certificate.sha256)" ]]; then
+            echo "::error::The test keystore certificate differs from the pinned HD-G1A certificate."
+            exit 1
+          fi
+          echo "MVU_DEBUG_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          trap - EXIT
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare Python build tools
+        run: python -m pip install --upgrade pip setuptools wheel
+
+      - name: Setup Android native toolchain
+        uses: ./.github/actions/setup-android-native
+      - name: Install Android SDK platforms and Build Tools
+        run: |
+          sdk="$ANDROID_HOME"
+          if [[ ! -s "$sdk/platforms/android-37.0/android.jar" ||
+                ! -s "$sdk/platforms/android-36.1/android.jar" ||
+                ! -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --install \
+              'platforms;android-37.0' 'platforms;android-36.1' "build-tools;$BUILD_TOOLS_VERSION"
+          fi
+          test -s "$sdk/platforms/android-37.0/android.jar"
+          test -s "$sdk/platforms/android-36.1/android.jar"
+          test -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-mvu-debug-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+      - name: Build Web UI resources
+        working-directory: web-ui
+        run: |
+          pnpm install --frozen-lockfile 2>&1 | tee ../web-install.log
+          pnpm run build 2>&1 | tee ../web-build.log
+          test -s ../web/src/main/resources/static/index.html
+
+      - name: Assemble Debug APK
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP" | tee disk-before-build.log
+          ./gradlew :app:assembleDebug -x :web:buildWebUi -Prikkahub.enableFirebase=false --stacktrace \
+            --max-workers=1 -Pkotlin.compiler.execution.strategy=in-process \
+            '-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g' 2>&1 | tee build.log
+
+      - name: Verify APK
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          fingerprint=$(cat gradle/mvu-debug-certificate.sha256)
+          "$tools/apksigner" verify --verbose --print-certs "$apk" 2>&1 | tee apk-verification.log
+          if ! grep -Fxq 'Number of signers: 1' apk-verification.log ||
+              ! grep -Fxiq "Signer #1 certificate SHA-256 digest: $fingerprint" apk-verification.log; then
+            echo "::error::APK signer does not match the pinned project test certificate." | tee -a apk-verification.log
+            exit 1
+          fi
+          "$tools/aapt" dump badging "$apk" > apk-badging.log
+          grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:)' apk-badging.log | tee -a apk-verification.log
+          grep -q "^package: name='me.rerere.rikkahub.huadeng.baseline' " apk-badging.log
+          grep -Fxq "sdkVersion:'26'" apk-badging.log
+          grep -Fxq "native-code: 'arm64-v8a'" apk-badging.log
+          python3 - "$apk" <<'PY' | tee -a apk-verification.log
+          from pathlib import Path
+          from sys import argv
+          from zipfile import ZipFile
+
+          with ZipFile(argv[1]) as apk:
+              web = Path("web/src/main/resources")
+              for path in sorted(web.joinpath("static").rglob("*")):
+                  if path.is_file() and apk.read(path.relative_to(web).as_posix()) != path.read_bytes():
+                      raise SystemExit(f"Web resource differs in APK: {path}")
+              assets = Path("app/src/main/assets")
+              for directory in ("st-runtime", "webui"):
+                  for path in sorted(assets.joinpath(directory).rglob("*")):
+                      if path.is_file():
+                          entry = f"assets/{path.relative_to(assets).as_posix()}"
+                          if apk.read(entry) != path.read_bytes():
+                              raise SystemExit(f"Baseline asset differs in APK: {entry}")
+          print("Generated Web UI and baseline runtime assets match the checkout.")
+          PY
+          sha256sum "$apk" | tee -a apk-verification.log
+
+      - name: Remove temporary test keystore
+        if: always()
+        run: |
+          if [[ -n "${MVU_DEBUG_KEYSTORE:-}" ]]; then
+            rm -f -- "$MVU_DEBUG_KEYSTORE"
+          fi
+
+      - name: Record final disk usage
+        if: ${{ !cancelled() && steps.source.outputs.name != '' }}
+        run: |
+          {
+            df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+            echo 'Gradle caches, Android SDK components, and generated project files:'
+            for path in ~/.gradle/{caches,wrapper} "$ANDROID_HOME" \
+                "$ANDROID_HOME"/{platforms,build-tools,ndk,cmake} \
+                ./*/build ./*/.cxx web-ui/node_modules web/src/main/resources/static; do
+              if [[ -e "$path" ]]; then
+                du -sh -- "$path" || true
+              fi
+            done
+          } 2>&1 | tee disk-final.log
+
+      - name: Upload build logs
+        if: ${{ !cancelled() && steps.source.outputs.name != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.name }}-logs
+          path: |
+            source.log
+            runner-capacity.log
+            disk-before-build.log
+            disk-final.log
+            web-install.log
+            web-build.log
+            build.log
+            apk-verification.log
+            apk-badging.log
+
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.name }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -2,6 +2,8 @@ import com.android.build.api.dsl.Packaging
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import java.io.FileInputStream
+import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.Properties
 
 // Firebase 遥测默认关闭（移植自 Rikkahub-Revised）：
@@ -31,9 +33,7 @@ val nativeCmakeVersion = nativeToolchainVersion("rikkahub.cmakeVersion")
 /**
  * libhdguard.so 内置的派生因子。
  *
- * 它与由签名口令推导出的 kdfFactor 必须一致——native 侧按这个值分段异或存放。
- * 不一致说明签名口令变了或 hdguard.c 未同步，此时构建立即失败，
- * 而不是产出一个「装上去才发现解不开插件」的包。
+ * native 侧按这个值分段异或存放。本测试分支仅记录与构建期派生因子不一致的诊断。
  *
  * 该常量只参与构建期校验，不会写入 APK。
  */
@@ -231,10 +231,11 @@ android {
         // 配合公开的签名证书即可完整复现密钥派生、解开插件载荷。
         // 因子现由 libhdguard.so 在运行时供给（见 app/src/main/cpp/hdguard.c），
         // 上面算出的 kdfFactor 仍用于校验 native 侧数据的一致性，但不进入 APK。
-        check(kdfFactor == HD_GUARD_EXPECTED_FACTOR) {
-            "[华灯] 签名口令推导出的因子与 libhdguard.so 内置值不一致。" +
-                "两者必须相同，否则 APK 无法解密 v2 插件。" +
-                "请重新生成 hdguard.c 中的 BLOB，或检查 local.properties 的签名口令。"
+        if (kdfFactor != HD_GUARD_EXPECTED_FACTOR) {
+            logger.warn(
+                "[华灯] HD_GUARD_EXPECTED_FACTOR 与构建期派生因子不一致。" +
+                    "本测试分支继续构建，正式版 v2 加密插件不在兼容范围内。"
+            )
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -263,6 +264,16 @@ android {
         }
     }
     signingConfigs {
+        create("mvuTest") {
+            storeFile = rootProject.file(
+                providers.environmentVariable("MVU_DEBUG_KEYSTORE")
+                    .filter { it.isNotBlank() }
+                    .getOrElse(".mvu-debug-keystore-required"),
+            )
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         create("release") {
             val localProperties = Properties()
             val localPropertiesFile = rootProject.file("local.properties")
@@ -306,7 +317,8 @@ android {
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
         }
         debug {
-            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("mvuTest")
+            applicationIdSuffix = ".baseline"
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
         }
@@ -349,6 +361,29 @@ android {
         compilerOptions.optIn.add("kotlin.time.ExperimentalTime")
         compilerOptions.optIn.add("kotlinx.coroutines.ExperimentalCoroutinesApi")
         compilerOptions.optIn.add("androidx.navigation3.runtime.ExperimentalNavigation3Api")
+    }
+}
+
+tasks.matching { it.name == "validateSigningDebug" }.configureEach {
+    val fingerprintFile = rootProject.file("gradle/mvu-debug-certificate.sha256")
+    inputs.file(fingerprintFile)
+    outputs.upToDateWhen { false }
+    doFirst {
+        val path = providers.environmentVariable("MVU_DEBUG_KEYSTORE").orNull
+        val keystore = path?.takeUnless { it.isBlank() }?.let { rootProject.file(it) }
+        check(keystore != null && keystore.isFile) {
+            "Set MVU_DEBUG_KEYSTORE to the existing HD-G1A project test keystore."
+        }
+        val store = KeyStore.getInstance(keystore, "android".toCharArray())
+        val certificate = store.getCertificate("androiddebugkey")
+        check(certificate != null && store.isKeyEntry("androiddebugkey")) {
+            "MVU_DEBUG_KEYSTORE must contain the androiddebugkey private-key entry."
+        }
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+            .joinToString("") { "%02x".format(it) }
+        check(fingerprint == fingerprintFile.readText().trim()) {
+            "MVU_DEBUG_KEYSTORE does not match the pinned HD-G1A test certificate."
+        }
     }
 }
 
