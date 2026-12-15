@@ -419,6 +419,30 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - **HD-G2A.3 对照**　`test/mvu-baseline` 准备提交 `67b7c791e8cabb87c98b9f314bf0466343844c32` 直接基于固定上游独立构建。用户报告未修订版也缺动态捏人组件且明显卡顿。群内 APK 流畅且界面正常，其准确源码和构建参数未知，无法归因于 Debug。官方版本另有前端提示已推送至输入框但实际未成功的现象。
 - **结论**　F03 在上述范围通过。UI-01、UI-02、PERF-01、PERF-02 独立保留，均不阻断。跨 WebView 并发、数据库异常恢复等仍待最终综合验收。第三方卡手动改好感度能按楼层存储，后续助手楼层缺相应 stat_data，Panel 显示「无」，重新生成状态栏及要求 AI 修改仍无效。转 F04 分段诊断，尚不能把全部现象归因于事件缺失。
 
+### HD-2B · F04 修复前取证与协议
+
+**起点**　`792411cc986983ae03a731560ceae5b54a8bbfc4` 与 HD-2A.3 仅差 HD-G2 记录。工作树原先干净。Node 89/89、独立 Kotlin 33/33。上游问题沿用 #31，未开 PR。
+
+**可重复负例**　用候选的 `tools/st-runtime/mvu-browser.cjs --before` 对起点资产运行（从候选复制测试脚本到起点检出，工作目录为仓库根）。外部已有的 Playwright 驱动 headless Chromium，路由只读本地资产，模拟 RikkaBridge 的会话、行投影和提交。真实 index.html → runtime.js → blob iframe → bundle，boot_complete.mvuReady=true。第 0 楼 count=0 和 schema，在桥中追加用户、含 JSONPatch delta 的助手消息，等 3.3 秒。实测 `listeners: 3, events: [], first: 0, last: {}`。监听表含宿主日志及 bundle 监听；本次没有触发前序读取、指令解析或 F03 提交。此负例仅重现快照改变而无投递的后果。Android 产出端证据来自下列源码审查，历史人工补发和第三方卡现象分别见第 2 节与 HD-G2。
+
+**版本**　资产 UPSTREAM.json 指向 [ST 1.19.0](https://github.com/SillyTavern/SillyTavern/blob/7e8663cd9c184a550b37238218bdd32c6efc68e9/public/script.js)，与 HD-0 [固定参考](https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/script.js) 逐处比对下列调用。[JSR 事件声明](https://github.com/N0VI028/JS-Slash-Runner/blob/49d19ce4d63118a8dc77de104063bc6ccd83ae05/@types/iframe/event.d.ts#L295-L361) 结合 [消息实现](https://github.com/N0VI028/JS-Slash-Runner/blob/49d19ce4d63118a8dc77de104063bc6ccd83ae05/src/function/chat_message.ts) 核对。下表行号指 public/script.js，楼层为从零开始的 number。资产 vendor/st/eventemitter.js 的 emit 拷贝监听表并逐个 await，捕获单个错误，event-shims 保留返回值并将字符串楼层转整数。
+
+| ST 事件及公开参数 | 产生条件及调用顺序 |
+| --- | --- |
+| generation_started(type: string, options: object, dryRun: boolean) | 4299 进入 Generate 时 await，可早于内置发送。允许 automatic_trigger 等可选项。与 iframe js_generation_started(id) 分开。 |
+| message_sent(index) | 5910/5917 用户插入后 await。slash-commands.js 的 /send 同样发送，/sendas 用 received(index, 'command')。JSR createChatMessages 386/404 对 user 和其他角色均额外传 'extension'。 |
+| message_received(index, type: string) | 3799 流式完成、6691–6781 非流式保存分支 await，排除流式双发。type 含 normal/regenerate/swipe/continue 等。3828 流错误也可能非等待发送，排除 swipe、impersonate、continue。不能据此证明持久化成功。 |
+| generation_stopped()、generation_ended(length) | 5618 停止、3536 隐藏停止按钮分别发出，不等待；后者用 chat.length，非成功标记。 |
+| message_edited(index)、message_updated(index) | 8405/8431 编辑、更新显示依次 await，8337 也可单独 updated。JSR setChatMessages 依 refresh 刷新，不能把变量写回当作新回复。 |
+| message_swiped(index)、message_swipe_deleted({messageId, swipeId, newSwipeId}) | 10315 切换分支 await；删除单个分支使用三个数字组成的对象，和整楼删除分开。 |
+| message_deleted(length) | 1611/1699/4411/11734 删除或截断后 await，取剩余长度。JSR 声明里的 message_id 参数名不能替代实际取值。 |
+
+**原始来源**　ChatVM → ChatService.sendQueuedMessage:788 先保存后按 answer 补全，语音和普通发送共用。/send、/sendas、/sys 可经 insertMessage，/trigger、重生成、审批恢复、续写回退共用 handleMessageComplete。GenerationLoop:404/462/566/647 分别可输出流、模型步结束、审批等待、工具结果。onCompletion 的 AppEvent 也在异常时通知，saveLatestConversation 捕获保存错误，均不足以确认成功。ConversationSession 先发布内存，ConversationRepository 后插入/更新，F03 脚本补丁由 MessageFlush 异步保存。独立主动消息在 ProactiveMessageTriggerService 比较基线后写库再发布。草稿、quiet、系统旁白及传输层生成不等价于保存助手答复。
+
+起点 ChatService 未向离屏发送成功事件。ChatVM 部分编辑、删除、切换提前发或给旧索引，message-data 本地 updated/swiped，runtime.stopGeneration 与 abort 可能各发 stopped。ChatPage:665–708 由 Job/列表猜测并经 WebChatSurface 单发给整页，甚至将 UUID 当楼层或把取消当 received。F02 __rikkaEmit 初始化期间丢弃楼层事件。不能靠补发旧位置解决。
+
+**真实 bundle**　SHA-256 `14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3`，标记 42753fd。kt 依 should_enable 门控，Zt 监听 started/sent，Yt 监听 sent，received 经 3000 ms throttle → jo → 随 AI 输出时 Yt。检查名称、助手长度至少 5、更新模式。Ct/At 从当前楼之前逆查所选分支同时含 stat_data 和 schema 的变量并克隆。$t 解析后可改正文追加占位符，updateVariablesWith 写目标楼，再请求 affected 刷新。mag_* 属于 bundle，更新结束本身不足以证明写回。整页和独立 Panel 属不同 JS 环境。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
