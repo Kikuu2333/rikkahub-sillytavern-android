@@ -26,9 +26,11 @@ object TavernBrowserFixture {
         var wake = false
         val inbox = TavernInbox(chat.id.toString()) { wake = true }
         TavernEvents.host = inbox
+        var observeReceipts = false
         val port = TavernMessagePort(inbox.chat, { state.value.messageRows(null, it) }) { payload, valid ->
             check(valid())
             val change = state.value.patchMessages(payload, emptyList())
+            if (observeReceipts) session.eventReceipts.stage(state.value, change)
             if (change.nodes.isNotEmpty()) session.publishMessageChange(change)
             true
         }
@@ -70,6 +72,15 @@ object TavernBrowserFixture {
                     wake = false
                     turn(payload == "regenerate")
                     if (wake) "wake" else "idle"
+                }
+                "observe" -> {
+                    observeReceipts = true
+                    "ok"
+                }
+                "saved" -> {
+                    val batch = session.eventReceipts.snapshot()
+                    repeat(2) { session.eventReceipts.committed(batch) }
+                    batch.size.toString()
                 }
                 "switch" -> {
                     val node = state.value.messageNodes.last()

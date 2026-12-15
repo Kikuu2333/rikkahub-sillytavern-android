@@ -112,6 +112,42 @@ async function run(page, jvm) {
     });
     assert.deepEqual(race, { switched: true, selected: 0, values: [2, 6, null] });
     console.log('B15 rejected stale write', race);
+
+    // Hold the full-save acknowledgement until both script facades have returned.
+    const delivery = await page.evaluate(async () => {
+        rpc('observe');
+        const ctx = SillyTavern.getContext();
+        const events = [];
+        for (const name of ['message_swiped', 'message_updated']) {
+            ctx.eventSource.on(name, (...args) => events.push([name, ...args]));
+        }
+        const checkpoints = [];
+        async function save() {
+            const immediate = events.splice(0);
+            const receipts = rpc('saved');
+            await window.__rikkaDrain();
+            checkpoints.push([immediate, receipts, events.splice(0)]);
+        }
+        await ctx.swipe.to(1);
+        await save();
+        ctx.updateMessageBlock(4, { mes: 'edited' });
+        await save();
+        await ctx.swipe.to(1);
+        ctx.updateMessageBlock(4, { mes: 'edited' });
+        await save();
+        await TavernHelper.eventEmit('message_updated', 4);
+        await TavernHelper.eventEmitAndWait('message_updated', 4);
+        return { checkpoints, events };
+    });
+    console.log('P02 receipts', JSON.stringify(delivery));
+    assert.deepEqual(delivery, {
+        checkpoints: [
+            [[], '2', [['message_swiped', 4], ['message_updated', 4]]],
+            [[], '1', [['message_updated', 4]]],
+            [[], '0', []],
+        ],
+        events: [['message_updated', 4], ['message_updated', 4]],
+    });
 }
 
 (async () => {
