@@ -1557,7 +1557,7 @@ const stVariablesFacade = { local: makeStVariableScope('chat'), global: makeStVa
  * 含「左=切换上一变体 / 右=切换下一变体 / 右越界=重新生成」全套 ST 语义），零宿主改动：
  *   - left/right() 经 RikkaBridge.triggerSlash("/swipe direction=..|await=..") 走真桥；
  *   - to() 在 JS 侧直接改最后楼层 swipe_id -> pushChatContent() 走既有写回链持久化，
- *     并广播 message_swiped（对齐 ST ctx.swipe.to 的本地切换语义）；
+ *     由原生保存回执统一分发 message_swiped；
  *   - show/hide/refresh 是纯 DOM 面板操作（宿主消息 UI 自绘，无 DOM 面板可操作），保持 no-op；
  *   - isAllowed 对齐 ST：最后一条 AI 消息才允许 swipe；
  *   - state() 返回当前楼层真实 swipe_id（从 state.chat 取，不再恒 0）。
@@ -1586,7 +1586,6 @@ const stSwipeFacade = {
             if (!m || !Array.isArray(m.swipes) || id < 0 || id >= m.swipes.length) return false;
             m.swipe_id = id;
             pushChatContent();
-            try { eventSource.emit('message_swiped', n - 1); } catch (_e) { /* noop */ }
             return true;
         } catch (_e) { return false; }
     },
@@ -1626,7 +1625,7 @@ window.__rikkaRunMessageFormatterStage = function (seq, stage, text, contextJson
 const ST_SYMBOL_IGNORE = Symbol('ST.ignore');
 const ST_SYMBOL_UNSET = Symbol('ST.unset');
 
-/** [v214] 千纱卡编辑消息后的写回链：改 state.chat → 桥持久化 → 广播事件。 */
+/** [v214] 千纱卡编辑消息后的写回链：改 state.chat → 桥持久化 → 原生保存回执。 */
 function stUpdateMessageBlock(messageId, message, options) {
     try {
         const idx = Number(messageId);
@@ -1641,7 +1640,6 @@ function stUpdateMessageBlock(messageId, message, options) {
             }
             resolved = cur;
             pushChatContent();
-            try { eventSource.emit('message_updated', { message_id: idx, message: cur }); } catch (_e) { /* noop */ }
         }
         // [v236 R1] 同步 `#chat` 楼层 DOM（卡内脚本 / ST-PT 读写楼层节点）
         chatDom.updateMessageBlock(Number.isFinite(idx) ? idx : messageId, resolved, options);
@@ -2361,18 +2359,18 @@ window.__mvu_shims__ = TavernHelper;
 
 // The iframe owns its optimistic reads and async continuations, even on same-chat reload.
 window.__rikkaFrameMessages = (valid, owner, frame) => {
-    const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites, () => owner?.eventTarget);
-    // A regenerated reply reuses a floor, never the prior listener's read stamps.
-    // Scope reads for MVU publisher frames, including legacy direct parent
-    // publication where F02 cannot attribute the owner. Ordinary detached reads
-    // retain their original guards, including across this dispatch.
+    // Each event gets its own write authority. Detached arrays can outlive
+    // that authority, so their read history follows the frame across events.
+    const arrayHistory = { guards: new Map(), reads: new Map() };
+    const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites,
+        () => owner?.eventTarget, arrayHistory);
     const scoped = new WeakMap();
     function currentApi() {
         const target = owner?.eventTarget;
         if (!target || !owner.publishers.has(frame) || !owner.updatingMessage) return local;
         if (!scoped.has(target)) {
             scoped.set(target, createMessageApi(window.RikkaBridge,
-                () => valid() && owner.eventTarget === target, panelKey, reflectMessageWrites, () => target));
+                () => valid() && owner.eventTarget === target, panelKey, reflectMessageWrites, () => target, arrayHistory));
         }
         return scoped.get(target);
     }

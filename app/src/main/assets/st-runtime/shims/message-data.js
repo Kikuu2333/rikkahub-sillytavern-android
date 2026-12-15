@@ -74,13 +74,14 @@ function patch(row, message) {
 }
 
 // Per owner, not per active chat. A new iframe never inherits an old read stamp.
-export function createMessageApi(bridge, valid = () => true, self = () => null, onWrite = () => {}, eventTarget = () => null) {
+export function createMessageApi(bridge, valid = () => true, self = () => null, onWrite = () => {}, eventTarget = () => null, arrayHistory) {
     const seen = new Map();
     const ambiguous = new Set();
     const replaced = new Set();
     // A successful stamped write rebinds structural operations. It cannot vouch
     // for detached Promise.all results still in flight. Keep those fences separate.
-    const arrayGuards = new Map();
+    const arrayGuards = arrayHistory?.guards ?? new Map();
+    const scope = Symbol();
     function blockDetachedArrays(key) {
         ambiguous.add(key);
         arrayGuards.set(key, null);
@@ -89,6 +90,14 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         return JSON.stringify([row.chat, row.token, row.raw.id, row.raw.swipe_id, row.raw.swipe_ids]);
     }
     function remember(key, row) {
+        if (arrayHistory) {
+            // Only share negative evidence, never a row or its write stamp.
+            // A transition may be the first observation of a replacement.
+            const last = arrayHistory.reads.get(key);
+            const stamp = JSON.stringify([identity(row), row.raw.revisions]);
+            if (last && last.scope !== scope && last.stamp !== stamp) arrayGuards.set(key, null);
+            arrayHistory.reads.set(key, { scope, stamp });
+        }
         const prior = seen.get(key);
         if (prior && !sameSnapshot(prior, row)) {
             if (identity(prior) !== identity(row)) {
