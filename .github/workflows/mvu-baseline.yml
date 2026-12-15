@@ -1,0 +1,22 @@
+name: MVU Baseline APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Test stage
+        type: string
+        required: true
+        default: HD-G2A.3
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch-entry:
+    if: github.ref == 'refs/heads/test/mvu-baseline'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::Baseline branch must contain the actual build workflow."
+          exit 1
