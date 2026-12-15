@@ -153,11 +153,19 @@ jobs:
               for path in sorted(web.joinpath("static").rglob("*")):
                   if path.is_file() and apk.read(path.relative_to(web).as_posix()) != path.read_bytes():
                       raise SystemExit(f"Web resource differs in APK: {path}")
-              for name in ("runtime.js", "shims/event-shims.js", "shims/lorebook-shims.js", "mvu/bundle.js"):
-                  asset = f"assets/st-runtime/{name}"
+              for name in (
+                  "st-runtime/runtime.js",
+                  "st-runtime/shims/event-shims.js",
+                  "st-runtime/shims/lorebook-shims.js",
+                  "st-runtime/shims/message-data.js",
+                  "st-runtime/shims/native-events.js",
+                  "st-runtime/mvu/bundle.js",
+                  "webui/app.js",
+              ):
+                  asset = f"assets/{name}"
                   if apk.read(asset) != Path(f"app/src/main/{asset}").read_bytes():
                       raise SystemExit(f"MVU asset differs in APK: {name}")
-          print("Generated Web UI and F01/F02 runtime assets match the checkout.")
+          print("Generated Web UI and F01–F04 runtime assets match the checkout.")
           PY
           sha256sum "$apk" | tee -a apk-verification.log
 
