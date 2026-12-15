@@ -32,7 +32,7 @@
 | F01 | HD-G1 人工确认 comment、name 与 [initvar] 识别 | 持久化见 F03 |
 | F02 | 代码审查通过，HD-G1 人工确认监听及常规切换，极端场景待补测 | 为 F04 提供会话就绪约定 |
 | F03 | HD-G2 在已测范围内通过，极端竞争和异常恢复待综合验收 | F04 自动更新依赖可靠写回 |
-| F04 | HD-2B.1 已修订 P01、P02，待第二次独立审查与 HD-G3 | F02、F03 |
+| F04 | HD-2B.1 第二轮独立源码审查通过，待 HD-G3 真机验收 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
 | F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
 | F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
@@ -528,6 +528,14 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 
 **边界**　同一 iframe 内跨作用域发现冲突后，合法但无来源的整数组替换也可能被拒绝，应使用新返回的带来源数组。无法判定第三方完全重建的数据最初来自哪个异步任务。联合夹具以手动确认模拟保存完成，未运行 Android WebView、Room 或完整 ChatService。脚本即时返回值和 DOM 不代表持久化成功。HD-G3 应补验真实保存失败、重试、双 WebView 及第三方卡重新生成。
 
+### HD-G3A · F01—F04 Android 集成构建准备
+
+- 据用户第二轮独立审查，HD-2B.1 通过，F04 源码开发收尾。P01 修订前后对照 6 项通过，拒绝旧数组后变量均保留 999；对应合法新读取写入 6 项均改为 1000。P02 的两个脚本出口在成功、拒绝、无修改下合计 6 项均未自行发业务事件，正文 DOM 刷新保留。探针使用生产 JavaScript 与模拟桥。沿用 Node 108/108、独立 Kotlin 47/47、真实 MVU + Chromium + JVM 联合验证结果。本轮未重跑上述测试，Android、Room 和覆盖升级仍待验收。
+- 审查候选 `20fc145f01cdc443e89c3d0a938f2e5114be29bc` 相对正式 `792411cc986983ae03a731560ceae5b54a8bbfc4` 领先 7、落后 0。两者 mvu/bundle.js 的 SHA-256 复核均为 `14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3`。
+- 仅在 test/mvu-debug 从 `b09ad472d23aae5770aff3c1b616115d3b7208b2` 合并候选，合并提交 `2f9215041a4762b02c96b5d7ac2ce4d5cff963f8`。唯一冲突为本记录，保留 HD-G2A.1 和候选记录。相对候选仅多本记录差异、MVU Debug APK 工作流、app/build.gradle.kts 测试签名与派生因子警告、固定证书指纹文件。未改 native 解密实现，正式版 v2 加密插件不在测试兼容范围。
+- 工作流 `c311933cb06c80e3631c924611bbd2edd4db09b0` 补查 shims/message-data.js、shims/native-events.js、webui/app.js，继续校验 runtime.js、event-shims.js、lorebook-shims.js、mvu/bundle.js 和生成的 Web UI。抽取校验脚本运行临时 ZIP，正常样本通过，七项分别篡改均拒绝。实际 APK 由 Actions 校验。
+- MVU Debug APK 选择 test/mvu-debug，stage 填 HD-G3A。沿用 MVU_DEBUG_KEYSTORE_BASE64、原证书、me.rerere.rikkahub.huadeng.debug、arm64-v8a、3.3.2 (254)、min 26 / target 37 / compile 37。HD-G3 先备份并覆盖安装，核对旧会话、Swipe、变量和三版共存，再执行上节真机方案。补验脚本切换、编辑、无变更、保存拒绝和重试的事件次数。正式分支合入待另行授权。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
@@ -565,6 +573,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | HD-G2 | HD-2A.3 人工审查及核心真机验收收尾 | F03 在已测范围通过，T11 部分通过 | 正式分支快进，下一阶段仅 F04 |
 | HD-2B | F04 原生提交事件、真实 MVU、两端失效与分支保护 | 契约 ce2b55231、业务 ae7305fa1、测试 dadbba0de，联合夹具结果见第 5 节 | 仅推送 review/hd-2b，待独立审查 |
 | HD-2B.1 | 第一次独立审查未通过，聚焦修订 P01、P02 | 业务 edbfba8d1、测试 2fb8a404c，复现及结果见第 5 节 | 仅追加至 review/hd-2b，待第二次独立审查 |
+| HD-G3A | HD-2B.1 第二轮独立源码审查通过 | 仅测试分支集成候选并补齐 APK 资源校验 | 待 HD-G3 真机验收 |
 
 ## 8. 维护与续接
 
