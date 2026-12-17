@@ -17,7 +17,7 @@ export function resolveTavernEvent(event, snapshot) {
     }
     const args = type ? [index, type] : [index];
     const target = { index: row.message_id, node: event.node, branch: event.branch,
-        text: row.mes, revision: row.revisions[row.swipe_id] };
+        text: row.mes, revision: row.revisions[row.swipe_id], editSuffix: event.editSuffix };
     return { args, target };
 }
 

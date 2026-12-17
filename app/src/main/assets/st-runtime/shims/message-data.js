@@ -224,11 +224,20 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             const raw = entries[patches.indexOf(pinned)].row.raw;
             // Structural reads carry only identities. Native validates the
             // text and revision atomically even for those requests.
-            if (raw.id !== target.node || raw.swipe_ids[raw.swipe_id] !== target.branch ||
-                (raw.revisions && (raw.mes !== target.text || raw.revisions[raw.swipe_id] !== target.revision))) {
-                throw Error('Expired event target');
+            const mismatches = [];
+            if (raw.id !== target.node) mismatches.push('node');
+            if (raw.swipe_ids[raw.swipe_id] !== target.branch) mismatches.push('branch');
+            if (raw.revisions && raw.mes !== target.text) {
+                mismatches.push(`text(length=${target.text.length}->${raw.mes.length})`);
             }
+            if (raw.revisions && raw.revisions[raw.swipe_id] !== target.revision) {
+                mismatches.push(`revision(${target.revision}->${raw.revisions[raw.swipe_id]})`);
+            }
+            if (mismatches.length) throw Error('Expired event target: ' + mismatches.join(', '));
             pinned.expected = { mes: target.text, revision: target.revision };
+            if (pinned.edits.mes !== undefined && target.editSuffix !== undefined) {
+                pinned.expected.editSuffix = target.editSuffix;
+            }
         }
         const request = JSON.stringify({
             token, chat, patches, silent: silent || undefined, refreshVariables: refreshVariables || undefined,
@@ -237,7 +246,9 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         check();
         if (!bridge.commitMessageRows(request)) throw Error('Stale or invalid message update');
         if (pinned) {
-            if (pinned.edits.mes !== undefined) target.text = pinned.edits.mes;
+            // Advance only from this accepted edit and the native projection
+            // checked under the session lock. Never adopt a later snapshot.
+            if (pinned.edits.mes !== undefined) target.text = pinned.edits.mes + (pinned.expected.editSuffix ?? '');
             if (pinned.changes.some(change => change.id === target.branch)) {
                 target.revision = String(Number(target.revision) + 1);
             }

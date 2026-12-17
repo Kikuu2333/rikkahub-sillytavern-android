@@ -112,6 +112,7 @@ internal class TavernOperation(
                 put("text", node.currentMessage.toText())
                 if (name == "message_received" || name == "message_sent") {
                     put("revision", node.currentMessage.mvuRevision.toString())
+                    put("editSuffix", node.currentMessage.tavernEditSuffix())
                 }
             }
             if (swipe != null) put("removed", swipe)

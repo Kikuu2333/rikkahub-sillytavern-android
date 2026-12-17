@@ -157,6 +157,8 @@ internal fun Conversation.patchMessages(
             val selected = node.currentMessage
             base["revision"]?.let { require(it == JsonPrimitive(selected.mvuRevision.toString())) }
             base["mes"]?.let { require(it == JsonPrimitive(selected.toText())) }
+            // The same visible text may have different underlying part layouts.
+            base["editSuffix"]?.let { require(it == JsonPrimitive(selected.tavernEditSuffix())) }
             base["swipes"]?.let { require(it == JsonArray(node.messages.map { m -> JsonPrimitive(m.toText()) })) }
             base["name"]?.let { require(it == JsonPrimitive(selected.name)) }
             base["is_system"]?.let { require(it == JsonPrimitive(selected.isHidden)) }

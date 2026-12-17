@@ -371,6 +371,11 @@ private fun UIMessage.withUpdatedFields(
     return updated
 }
 
+// ST edits keep non-text parts after the new text. Project an empty edit
+// through the same code to obtain exactly the separators retained by toText().
+internal fun UIMessage.tavernEditSuffix(): String =
+    copy(parts = replaceTextParts(parts, "")).toText()
+
 private fun replaceTextParts(parts: List<UIMessagePart>, newText: String): List<UIMessagePart> {
     val nonText = parts.filterNot { it is UIMessagePart.Text }
     return listOf(UIMessagePart.Text(newText)) + nonText
