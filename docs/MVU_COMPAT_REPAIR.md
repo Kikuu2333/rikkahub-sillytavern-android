@@ -2,7 +2,9 @@
 
 ## 交接摘要
 
-**HD-2B 候选**　仅修 F04。Node 96/96、独立 Kotlin 47/47，Chromium 真实 MVU 与 JVM 内存会话联合测试通过。Android 集成仍待验证。独立人工审查请从 `792411cc986983ae03a731560ceae5b54a8bbfc4` 比较至 `review/hd-2b`，详见第 5 节。
+**HD-2B.2 候选**　HD-G3B 的 T03、T03.1 阻断 F04 真机验收。已在真实 MVU 与 JVM 联合夹具复现并修订编辑后正文换行不一致，详见第 5 节。仅在 `review/hd-2b` 追加，独立审查起点为 `20fc145f01cdc443e89c3d0a938f2e5114be29bc`。
+
+**HD-2B 候选原记录**　仅修 F04。Node 96/96、独立 Kotlin 47/47，Chromium 真实 MVU 与 JVM 内存会话联合测试通过。Android 集成仍待验证。独立人工审查请从 `792411cc986983ae03a731560ceae5b54a8bbfc4` 比较至 `review/hd-2b`，详见第 5 节。
 
 **HD-G2**　F01–F03 已通过人工源码审查、自动化回归及 Android 真机核心功能验收，范围与例外见第 5 节。正式分支已快进纳入 HD-2A.3。
 
@@ -32,7 +34,7 @@
 | F01 | HD-G1 人工确认 comment、name 与 [initvar] 识别 | 持久化见 F03 |
 | F02 | 代码审查通过，HD-G1 人工确认监听及常规切换，极端场景待补测 | 为 F04 提供会话就绪约定 |
 | F03 | HD-G2 在已测范围内通过，极端竞争和异常恢复待综合验收 | F04 自动更新依赖可靠写回 |
-| F04 | HD-2B.1 已修订 P01、P02，待第二次独立审查与 HD-G3 | F02、F03 |
+| F04 | HD-2B.1 二审通过，HD-G3B 受 G3-P01 阻断，HD-2B.2 待独立审查 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
 | F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
 | F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
@@ -521,6 +523,29 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 
 **边界**　同一 iframe 内跨作用域发现冲突后，合法但无来源的整数组替换也可能被拒绝，应使用新返回的带来源数组。无法判定第三方完全重建的数据最初来自哪个异步任务。联合夹具以手动确认模拟保存完成，未运行 Android WebView、Room 或完整 ChatService。脚本即时返回值和 DOM 不代表持久化成功。HD-G3 应补验真实保存失败、重试、双 WebView 及第三方卡重新生成。
 
+### HD-G3B / HD-2B.2 · G3-P01 事件内正文编辑后的目标校验
+
+**真机与起点**　HD-2B.1 第二轮独立源码审查通过。HD-G3A 从 `3fb7d4870432751854db773c139aecb0413650a0` 构建安装，业务树与 `20fc145f01cdc443e89c3d0a938f2e5114be29bc` 相同。用户在华灯兼容模式、内置 MVU 和 HuaDeng-MVU-Lab 上确认 T01 覆盖升级、T02 新会话初始化通过，T03、T03.1 失败。暂停真机验收，从审查分支原候选修订。
+
+- 用户附件 `tavern-runtime(2).log` L866–874、884 首次收到第 2 楼事件，16 ms 后拒绝。用户消息包含可执行块，三楼层计数为 [0,1,null]。L886–900 换会话后内置 bundle 就绪，初始化成功。
+- L918–924 Panel 挂载时助手变量为空，早于 L931–939 的接收事件。12:11:25.214 收到事件，12 ms 后在 commit → finish → updateVariablesWith → owned → Yt 栈上报 Expired event target。L968 自然语言提示下为 [0,0,null]，用户楼层已继承初值。两次事后读取的助手正文均为 135 个字符，首尾各有一个换行，含中文 JSONPatch、空行及状态栏占位符。
+
+**定位与对照**　同一份原候选业务代码，用扩展后的 TavernBrowserFixture.kt 和 mvu-browser.cjs 执行真实 bundle，保留第 0 楼初值，助手变量为空。单文本直接带占位符时通过。改为推理段加正文段、让 MVU 补占位符后，首轮复现 [0,0,null] 和同一错误栈，读回正文逐字符匹配 L884、L968。只加字段诊断时三轮均为 `text(length=134->135)`，节点、分支、revision 均匹配。原英文夹具只有一个文本段，无法触发该差异。日志没有记录编辑前的原始分段，无法仅据此确定真机非文本段类型和占位符来源。
+
+1. __rikkaOpenEvents 在 pullChat(true) 后用 resolveTavernEvent 核验原生事件和选中分支，随后绑定事件目标。mergeFreshRow 会保留部分本地脏字段。此复现不需要本地脏数据。
+2. bundle 的 Yt 从 getChatMessages 读取正文，At 取得前序变量，解析 JSONPatch 后重读，等待 mag_before_message_update。占位符缺失时先 setChatMessages 写正文（refresh 为 none），再 updateVariablesWith 写消息变量，最后刷新。此路径经 __rikkaFrameMessages 和 F03 定向桥，未经过 pushChatContent。reflectMessageWrites 会回读原生行，后续 target 也从桥读新行。
+3. TavernChatJson.replaceTextParts 保留非文本段并置于新正文后。UIMessage.toText() 按换行连接各段，非文本段贡献空串。原 JS 在成功后只记了提交的 134 字符，原生重读多一个尾部换行。变量提交因此在 JS 端被拒绝，尚未进入原生变量写入。Android ChatVM 读取 session.state，ChatService 在会话锁内校验并同步发布，Room 保存与通知在后。联合夹具也同步发布，未模拟 Android 调度或真实落盘。该失败在没有保存延迟时即可复现。
+
+**修订约束**　TavernChatJson.kt 用相同的正文替换和 toText 路径投影空文本，得到保留分段产生的精确后缀。TavernEvents.kt 在收发事件内部携带 editSuffix，native-events.js 只将其带入目标，公开参数不变。message-data.js 提交该目标的正文编辑时带上后缀预期，TavernMessageData.kt 在原有校验处核对原生投影，防止正文相同但分段投影不同。桥确认成功后只按本次提交文本加已校验后缀推进目标。没有从刷新后的行重新授权，没有 trim 或放宽相等判断。保留 F02 代次、F03 版本和跨事件数组保护。出现异常时报告 node、branch、text 长度与 revision 中的失配项，不记录正文或变量。runtime.js、MVU bundle 未改。
+
+**自动化与复测**
+
+- Node `node --test --test-isolation=none tools/st-runtime/*.test.mjs` 110/110（保留 108）。native-events.test.mjs 追加拒绝后目标不变、连续合法编辑与变量写入、额外换行拒绝、四字段诊断及隐私检查。独立 Kotlin 48/48（保留 47），TavernMessageDataTest.kt 增加可见正文相同、保留分段数不同的拒绝测试，并验证两个非文本段均保留及版本递增。
+- 沿用第 5 节 JVM classpath 和 Chromium 环境，分别执行 `node tools/st-runtime/mvu-browser.cjs`、追加 `--lab`、追加 `--lab --reason`。在修订前复现时，仅将本轮 TavernBrowserFixture.kt 和 mvu-browser.cjs 放入起点检出，重新编译夹具及起点 JVM 类，运行第三条。不要使用修订后的 JVM 生产类做负例。
+- 三组均保留真实监听器、连续 0→1→2、重新生成旧 2 新 6、异步切换拒绝和 P02 回执断言。中文两组用简化的自然语言提示与三个中文字段，首轮验证 [0,0,1] 和 L968 助手正文完全一致。没有预填助手变量、手工发接收事件或替代 MVU 计算。
+- 推理分段组额外在原生接受正文编辑、监听器恢复前插入竞争。外部增加一个换行、同分支变量更新、切换 Swipe、删除当前分支、截断整楼、模拟更换会话与代次均未发起后续旧写入，竞争后的行维持不变。该组预期记录冲突异常。
+- 未运行完整 ChatService、Android WebView、Room、实际 Provider 或实验卡完整脚本。联合验证使用内存会话、模拟桥和固定首楼数据，换代由桥返回新身份模拟。待独立审查后另行授权构建，优先重测 T03.1、两轮及重新生成，对照有无推理段和占位符，检查进程重启后的变量。若仍失败，采集新增失配字段与版本、长度。F04 真机验收仍暂停。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
@@ -558,6 +583,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | HD-G2 | HD-2A.3 人工审查及核心真机验收收尾 | F03 在已测范围通过，T11 部分通过 | 正式分支快进，下一阶段仅 F04 |
 | HD-2B | F04 原生提交事件、真实 MVU、两端失效与分支保护 | 契约 ce2b55231、业务 ae7305fa1、测试 dadbba0de，联合夹具结果见第 5 节 | 仅推送 review/hd-2b，待独立审查 |
 | HD-2B.1 | 第一次独立审查未通过，聚焦修订 P01、P02 | 业务 edbfba8d1、测试 2fb8a404c，复现及结果见第 5 节 | 仅追加至 review/hd-2b，待第二次独立审查 |
+| HD-G3B / HD-2B.2 | T01、T02 通过，T03、T03.1 失败。修订事件内正文编辑凭据 | 业务 dc6ae1e1d、测试 d4bbf8a3c。Node 110、独立 Kotlin 48、三组联合测试通过 | 仅追加审查分支，真机验收暂停 |
 
 ## 8. 维护与续接
 
