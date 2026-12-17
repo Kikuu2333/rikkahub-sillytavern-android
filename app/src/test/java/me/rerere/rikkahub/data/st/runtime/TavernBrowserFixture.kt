@@ -29,7 +29,8 @@ object TavernBrowserFixture {
         val state = session.state
         var wake = false
         val inbox = TavernInbox(chat.id.toString()) { wake = true }
-        TavernEvents.host = inbox
+        var attached = true
+        if ("page" in args) TavernEvents.page = inbox else TavernEvents.host = inbox
         var observeReceipts = false
         val port = TavernMessagePort(inbox.chat, { state.value.messageRows(null, it) }) { payload, valid ->
             check(valid())
@@ -86,7 +87,14 @@ object TavernBrowserFixture {
                 "open" -> inbox.open()
                 "take" -> inbox.take(payload)
                 "read" -> port.rows(payload, "1")
-                "commit" -> port.write(payload, "1") { true }.toString()
+                "commit" -> port.write(payload, "1") { attached }.toString()
+                "releasePage" -> {
+                    inbox.close()
+                    TavernEvents.page = null
+                    attached = false
+                    "ok"
+                }
+                "hostRead" -> port.rows(payload, "2")
                 "turn" -> {
                     wake = false
                     turn(payload == "regenerate")

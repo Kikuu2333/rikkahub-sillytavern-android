@@ -213,6 +213,46 @@ class TavernEventsTest {
         assertTrue(drain().isEmpty())
     }
 
+    @Test fun g3cModeChangeDuringGenerationDoesNotTransferCompletion() {
+        val old = operation()
+        old.start("normal")
+        assertEquals(listOf("generation_started"), names())
+        inbox.close()
+        TavernEvents.host = null
+        val page = TavernInbox(inbox.chat) {}
+        TavernEvents.page = page
+        val token = page.open()
+        old.terminal(reply)
+        old.complete(saved)
+        assertTrue(drain().isEmpty())
+        assertTrue(drain(page, token).isEmpty())
+        val next = operation()
+        next.start("normal")
+        next.terminal(reply)
+        repeat(2) { next.complete(saved) }
+        assertEquals(
+            listOf("generation_started", "message_received", "generation_ended"),
+            drain(page, token).map { it.field("name") },
+        )
+    }
+
+    @Test fun g3cOverlappingConsumersAreIndependentEvenForTheSameReply() {
+        val page = TavernInbox(inbox.chat) {}
+        TavernEvents.page = page
+        val token = page.open()
+        val op = operation()
+        op.start("normal")
+        op.terminal(reply)
+        repeat(2) { op.complete(saved) }
+        val hostEvents = drain()
+        assertEquals(1, hostEvents.count { it.field("name") == "message_received" })
+        assertEquals(hostEvents, drain(page, token))
+        TavernEvents.page = TavernInbox(Uuid.random().toString()) { fail("wrong conversation") }
+        operation().insert(user)
+        assertEquals(listOf("message_sent"), names())
+        assertTrue(drain(TavernEvents.page!!, TavernEvents.page!!.open()).isEmpty())
+    }
+
     @Test fun b20CommandAndExtensionRolesMatchTheirOwnContracts() {
         val op = operation()
         op.insert(UIMessage.system("narrator").toMessageNode(), "command")
