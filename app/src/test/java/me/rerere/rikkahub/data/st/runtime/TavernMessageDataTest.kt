@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.toMessageNode
@@ -67,6 +68,40 @@ class TavernMessageDataTest {
 
     private fun Conversation.reject(patch: JsonObject) {
         assertTrue(runCatching { apply(patch) }.isFailure)
+    }
+
+    @Test fun g3EditProjectionRequiresTheOriginalPartLayout() {
+        val reasoning = UIMessagePart.Reasoning("hidden")
+        val parts = listOf(reasoning, UIMessagePart.Text("b"), reasoning)
+        val mixed = b.copy(parts = parts)
+        val flattened = b.copy(parts = listOf(UIMessagePart.Text(mixed.toText())))
+        fun withBranch(branch: UIMessage) = chat.copy(
+            messageNodes = listOf(first.copy(messages = listOf(a, branch)), second),
+        )
+        val source = withBranch(mixed)
+        val original = source.patch().getValue("patches").jsonArray.single().jsonObject
+        val patch = buildJsonObject {
+            put("chat", source.id.toString())
+            put("patches", buildJsonArray {
+                add(buildJsonObject {
+                    original.forEach { (key, value) -> put(key, value) }
+                    put("expected", buildJsonObject {
+                        put("mes", mixed.toText())
+                        put("revision", "0")
+                        put("editSuffix", mixed.tavernEditSuffix())
+                    })
+                    put("edits", buildJsonObject { put("mes", "new\n") })
+                })
+            })
+        }
+        assertEquals("\n\n", mixed.tavernEditSuffix())
+        assertEquals("", flattened.tavernEditSuffix())
+        assertEquals(mixed.toText(), flattened.toText())
+        withBranch(flattened).reject(patch)
+        val result = source.apply(patch).currentMessages.first()
+        assertEquals("new\n" + mixed.tavernEditSuffix(), result.toText())
+        assertEquals(listOf(reasoning, reasoning), result.parts.drop(1))
+        assertEquals(1L, result.mvuRevision)
     }
 
     @Test fun targetedReadsAndSwitches() {

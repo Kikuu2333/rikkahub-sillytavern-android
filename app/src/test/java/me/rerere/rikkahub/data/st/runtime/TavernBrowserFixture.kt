@@ -10,6 +10,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.ConversationSession
 import me.rerere.rikkahub.service.GenerationMessageTargets
+import me.rerere.rikkahub.service.deleteBranches
 import me.rerere.rikkahub.service.selectBranch
 import kotlin.uuid.Uuid
 
@@ -17,8 +18,11 @@ import kotlin.uuid.Uuid
 object TavernBrowserFixture {
     @JvmStatic
     fun main(args: Array<String>) = runBlocking {
-        val initial = UIMessage.assistant("Welcome").copy(
-            mvuData = """{"stat_data":{"count":0},"schema":{"type":"object","properties":{"count":{"type":"number"}}},"initialized_lorebooks":{},"display_data":{},"delta_data":{}}""",
+        val lab = "lab" in args
+        val initial = UIMessage.assistant(if (lab) "变量兼容性实验开始。" else "Welcome").copy(
+            mvuData = if (lab) {
+                """{"stat_data":{"计数器":0,"好感度":50,"事件发生":false},"schema":{"type":"object","properties":{"计数器":{"type":"number"},"好感度":{"type":"number"},"事件发生":{"type":"boolean"}}},"initialized_lorebooks":{},"display_data":{},"delta_data":{}}"""
+            } else """{"stat_data":{"count":0},"schema":{"type":"object","properties":{"count":{"type":"number"}}},"initialized_lorebooks":{},"display_data":{},"delta_data":{}}""",
         )
         val chat = Conversation(assistantId = Uuid.random(), messageNodes = listOf(initial.toMessageNode()))
         val session = ConversationSession(chat.id, chat, this, {})
@@ -38,7 +42,7 @@ object TavernBrowserFixture {
         fun turn(regenerate: Boolean) {
             val events = TavernEvents.operation(chat.id)
             if (!regenerate) {
-                val user = UIMessage.user("next turn").toMessageNode()
+                val user = UIMessage.user(if (lab) "请用 XML 和 JSONPatch 把计数器加一。" else "next turn").toMessageNode()
                 session.updateConversation(state.value.copy(messageNodes = state.value.messageNodes + user))
                 events.insert(user)
             }
@@ -47,9 +51,24 @@ object TavernBrowserFixture {
             val targets = GenerationMessageTargets(base)
             events.start(if (regenerate) "regenerate" else "normal")
             val delta = if (regenerate) 5 else 1
-            val reply = UIMessage.assistant(
-                """reply <UpdateVariable><JSONPatch>[{"op":"delta","path":"/count","value":$delta}]</JSONPatch></UpdateVariable>""",
-            )
+            val body = if (lab) {
+                """
+                    测试第一轮。
+                    <UpdateVariable>
+                    <JSONPatch>
+                    [{"op":"delta","path":"/计数器","value":$delta}]
+                    </JSONPatch>
+                    </UpdateVariable>
+
+                    <StatusPlaceHolderImpl/>
+                """.trimIndent()
+            } else {
+                """reply <UpdateVariable><JSONPatch>[{"op":"delta","path":"/count","value":$delta}]</JSONPatch></UpdateVariable>"""
+            }
+            val reply = if (lab && "reason" in args) {
+                val text = body.substringBefore("\n\n<StatusPlaceHolderImpl/>")
+                UIMessage.assistant(text).copy(parts = listOf(UIMessagePart.Reasoning("test"), UIMessagePart.Text(text)))
+            } else UIMessage.assistant(if (lab) "\n$body\n" else body)
             val partial = reply.copy(parts = listOf(UIMessagePart.Text("reply")))
             for (chunk in listOf(partial, reply)) {
                 session.updateConversation(targets.merge(state.value, history + chunk))
@@ -81,6 +100,15 @@ object TavernBrowserFixture {
                     val batch = session.eventReceipts.snapshot()
                     repeat(2) { session.eventReceipts.committed(batch) }
                     batch.size.toString()
+                }
+                "delete", "truncate" -> {
+                    val node = state.value.messageNodes.last()
+                    val ids = if (request[0].jsonPrimitive.content == "truncate") {
+                        node.messages.map { it.id }.toSet()
+                    } else setOf(node.currentMessage.id)
+                    val deleted = state.value.deleteBranches(mapOf(node.id to ids))
+                    check(session.publishSavedConversation(deleted, allowShrink = true))
+                    "ok"
                 }
                 "switch" -> {
                     val node = state.value.messageNodes.last()
