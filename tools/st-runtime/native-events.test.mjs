@@ -121,3 +121,51 @@ test('B06/B07/B08/B16 wiring audit: no success in completion cleanup or Compose 
     assert.doesNotMatch(read('ui/pages/chat/ChatPage.kt'), /WebUiEvent|webEvents|notifyMessageSwiped/);
     assert.doesNotMatch(read('ui/pages/chat/ChatVM.kt'), /fireMessageEvent/);
 });
+
+test('G3-P01 only accepted edits advance the projected text and revision of the same event', async () => {
+    const state = snapshot();
+    const raw = state.rows[0];
+    const pin = resolveTavernEvent({ ...received, editSuffix: '\n' }, state).target;
+    const writes = [];
+    let accept = false;
+    const api = createMessageApi({
+        readMessageRows: () => JSON.stringify({ token: '1', snapshot: state }),
+        commitMessageRows(json) {
+            if (!accept) return false;
+            writes.push(JSON.parse(json).patches[0]);
+            return true;
+        },
+    }, undefined, undefined, undefined, () => pin);
+    const edit = () => api.setChatMessages([{ message_id: 0, message: 'edited\n' }], { refresh: 'none' });
+    await assert.rejects(edit(), /Stale or invalid/);
+    assert.equal(pin.text, 'answer');
+    accept = true;
+    await edit();
+    assert.deepEqual(writes[0].expected, { mes: 'answer', revision: '0', editSuffix: '\n' });
+    assert.equal(pin.text, 'edited\n\n');
+    raw.mes = raw.swipes[1] = 'edited\n\n';
+    const update = () => api.updateVariablesWith(v => v, { message_id: 0 });
+    update();
+    assert.deepEqual(writes[1].expected, { mes: raw.mes, revision: '0' });
+    assert.equal(pin.revision, '1');
+    raw.revisions[1] = '1';
+    update();
+    assert.deepEqual(writes[2].expected, { mes: raw.mes, revision: '1' });
+    raw.revisions[1] = '2';
+    raw.mes += '\n';
+    assert.throws(update, /Expired event target: text\(length=8->9\)/);
+    assert.equal(writes.length, 3);
+});
+
+test('G3-P01 conflict diagnostics identify every mismatching field without exposing text or variables', () => {
+    const state = snapshot();
+    const pin = resolveTavernEvent(received, state).target;
+    const api = createMessageApi({
+        readMessageRows: () => JSON.stringify({ token: '1', snapshot: state }),
+        commitMessageRows: () => assert.fail('unexpected native write'),
+    }, undefined, undefined, undefined, () => pin);
+    Object.assign(state.rows[0], { id: 'other', swipe_id: 0, mes: 'secret' });
+    assert.throws(() => api.updateVariablesWith(v => v, { message_id: 0 }), {
+        message: 'Expired event target: node, branch, text(length=6->6), revision(0->2)',
+    });
+});
