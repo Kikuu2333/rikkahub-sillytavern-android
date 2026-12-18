@@ -51,6 +51,7 @@ module.exports = async function verify(page) {
             if (packet.passed) console.log(packet);
             if (packet.done) { done = true; break; }
             if (!packet.id) continue;
+            assert.ok(!packet.payload.includes("PRIVATE_SENTINEL"), "transformed plugin leaked to JS");
             assert.doesNotMatch(packet.payload, /private-plugin|fake-private-key|private-state|127\.0\.0\.1/);
             const reply = await page.evaluate(({ id, payload }) => new Promise((resolve, reject) => {
                 const live = (key, request) => key === window.hooks.key && request === id;

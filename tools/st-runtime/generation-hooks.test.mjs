@@ -171,3 +171,41 @@ test('T16 actual sendOpenAIRequest awaits settings, suppresses re-entry only on 
     assert.doesNotMatch(service.slice(service.lastIndexOf('val result = generateForAssistant('),
         service.indexOf('private suspend fun handleMessageComplete')), /generationHooks =/);
 });
+
+test('P01 competing native snapshots consume prompt once exactly once and await its promise', async () => {
+    const f = fixture();
+    const gate = Promise.withResolvers();
+    let entered = 0, calls = 0;
+    f.bus.on(prompt, async () => { entered++; await gate.promise; });
+    f.bus.once(prompt, async data => {
+        calls++;
+        await new Promise(resolve => setImmediate(resolve));
+        data.chat[0].content += '!';
+    });
+    const pending = [f.submit('A'), f.submit('B')];
+    assert.equal(entered, 2);
+    gate.resolve();
+    const results = await Promise.all(pending);
+    assert.equal(calls, 1);
+    assert.equal(results.filter(r => r.messages[0].content.endsWith('!')).length, 1);
+});
+
+test('P01 JS and native settings snapshots share ST once and helper eventOnce consumption', async t => {
+    const f = fixture();
+    const previous = globalThis.window;
+    globalThis.window = { SillyTavern: { getContext: () => ({ eventSource: f.bus }) } };
+    t.after(() => { globalThis.window = previous; });
+    const { createEventApi } = await import('../../app/src/main/assets/st-runtime/shims/event-shims.js?p01');
+    const api = createEventApi(true);
+    const gate = Promise.withResolvers();
+    let entered = 0, native = 0, helper = 0;
+    f.bus.on(settings, async () => { entered++; await gate.promise; });
+    f.bus.once(settings, async () => { native++; });
+    api.eventOnce(settings, async () => { helper++; });
+    const js = f.bus.emitJsSettings({ messages: [] });
+    const request = f.submit();
+    assert.equal(entered, 2);
+    gate.resolve();
+    await Promise.all([js, request]);
+    assert.deepEqual([native, helper], [1, 1]);
+});

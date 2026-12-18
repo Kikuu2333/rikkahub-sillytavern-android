@@ -97,20 +97,24 @@ object ProviderProbe {
         val client = OkHttpClient()
         try {
             val provider = Recording(ChatCompletionsAPI(client, KeyRoulette.default()))
-            val loop = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
-                PluginToolProvider(listOf("<private-plugin>")), UsageRecorder())
+            fun loop(plugin: String) = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
+                PluginToolProvider(listOf(plugin)), UsageRecorder())
             val config = ProviderSetting.OpenAI(baseUrl = "http://127.0.0.1:${server.address.port}", apiKey = "fake-private-key")
             val image = UIMessagePart.Image("data:image/png;base64,AAAA")
             val user = UIMessage.user("before").copy(mvuData = "private-state", mvuRevision = 7)
             val history = listOf(UIMessage.assistant("past\n<StatusPlaceHolderImpl/>"), user)
             val transform = object : InputMessageTransformer {
                 override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>) = messages.map {
-                    if (it.id != user.id) it else it.copy(parts = listOf(UIMessagePart.Text("<assembled>"), image))
+                    if (it.id == user.id) it.copy(parts = listOf(UIMessagePart.Text("<assembled>"), image))
+                    else it.copy(parts = it.parts.map { part ->
+                        if (part is UIMessagePart.Text) part.copy(text = part.text.replace("{{char}}", "Alice")) else part
+                    })
                 }
             }
             suspend fun generate(stream: Boolean, input: List<UIMessage> = history): List<UIMessage> {
                 val operation = TavernEvents.operation(chat)
-                return loop.generateText(
+                val plugin = if (stream) "PRIVATE_SENTINEL {{char}}" else "<private-plugin>"
+                return loop(plugin).generateText(
                     settings = Settings(listOf(config), enableSystemPromptEscape = provider.scenario != "structure"), model = Model(modelId = "probe"),
                     messages = input, inputTransformers = listOf(transform),
                     assistant = Assistant(assistant, stream), conversationId = chat, generationHooks = operation.hooks,
@@ -200,12 +204,12 @@ object ProviderProbe {
                     check(result.toolCallId == "call-1" && result.input == "{}" && result.output == listOf(UIMessagePart.Text("paired")))
                 }
                 val debug = checkNotNull(PromptDebugCache.get(chat))
-                check("private-plugin" !in debug && "已遮蔽" in debug && "hooked" in debug)
+                check("PRIVATE_SENTINEL" !in debug && "private-plugin" !in debug && "已遮蔽" in debug && "hooked" in debug)
                 if (scenario == "wire") {
                     val body = bodies.remove()
                     val raw = body.toString()
                     check("_rikka" !in raw && "private-state" !in raw && "&lt;hooked&gt;" in raw &&
-                        "&lt;private-plugin&gt;" in raw && "StatusPlaceHolder" !in raw && "data:image/png" in raw)
+                        (if (stream) "PRIVATE_SENTINEL Alice" else "&lt;private-plugin&gt;") in raw && "已遮蔽" !in raw && "StatusPlaceHolder" !in raw && "data:image/png" in raw)
                     check(body["stream"] == JsonPrimitive(stream) && body["model"] == JsonPrimitive("probe"))
                     check(body["temperature"] == JsonPrimitive(0.25) && body["top_p"] == JsonPrimitive(0.7))
                     check(body["max_tokens"] == JsonPrimitive(123) && body["top_k"] == JsonPrimitive(11))
