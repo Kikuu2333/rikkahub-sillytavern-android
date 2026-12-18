@@ -93,9 +93,21 @@ with ZipFile(apk) as z:
         with ZipFile(io.BytesIO(z.read(entry))) as inner:
             remaining = sum(map(drop, inner.namelist()))
             print(entry, len(inner.namelist()), "remaining candidates", remaining)
-            assert inner.namelist() and inner.testzip() is None
+            assert inner.testzip() is None
+            # With a single target ABI Chaquopy can put all wheels in common.
+            # Allow an empty ABI ZIP only if the upstream strip report confirms it.
+            count = re.search(rf"requirements-{abi}\.imy: .*丢弃 (\d+), 保留 (\d+)", build)
+            assert count, entry
+            dropped, kept = map(int, count.groups())
             if abi == "common":
-                assert remaining == 0
+                assert kept > 0 and dropped > 0 and remaining == 0
+                assert len(inner.namelist()) == kept
+                assert any(n.startswith("numpy/") for n in inner.namelist())
+                assert any(n.startswith("pandas/") for n in inner.namelist())
+            elif not inner.namelist():
+                assert (dropped, kept) == (0, 0)
+            else:
+                assert len(inner.namelist()) >= kept
     for name, magic in (("baseline.prof", b"pro\0"), ("baseline.profm", b"prm\0")):
         path = "assets/dexopt/" + name
         if path in z.namelist():

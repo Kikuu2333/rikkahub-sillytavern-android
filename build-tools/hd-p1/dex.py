@@ -70,6 +70,8 @@ def verify_dex(apk, mapping):
         prefix + "data.st.runtime.TavernRuntimeManager$TavernJsBridge": "TavernRuntimeManager.kt",
         prefix + "ui.components.richtext.PanelBridge": "PanelMountState.kt",
         prefix + "ui.pages.chat.RikkaNativeBridge": "WebCardShared.kt",
+        prefix + "plugin.ui.PluginMiniAppBridge": "PluginMiniAppPage.kt",
+        prefix + "ui.components.richtext.MermaidInterface": "Mermaid.kt",
     }
     room = prefix + "data.db.AppDatabase_Impl"
     guard = "com.soreverse.mcp.nativecore.HdGuard"
