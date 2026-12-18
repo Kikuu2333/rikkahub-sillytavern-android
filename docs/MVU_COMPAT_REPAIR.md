@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**HD-G3D 正式收尾**　HD-G3C 独立人工审查通过。F04 在 COMPAT 核心功能及已验证的原生事件范围内通过验收。正式分支快进保留 HD-2B.2 和调查历史，仅追加验收记录。T06、T07、T11、T12 部分通过，详见第 5 节。保留以下各轮交接时的原始结论。
+
 **HD-G3C**　用户确认 HD-2B.2 独立审查及 COMPAT 真机 G3-P01 复验通过。G3-P04 的输入栏 /js 指向离屏 Host，三版都没有正确的整页路由。建议不阻塞 F04 合并审查，整页内置 MVU 自动更新不能宣称通过。见[专项调查与复验步骤](HD_G3C_INVESTIGATION.md)。仅提交调查与测试，等待独立审查。
 
 **HD-2B.2 候选**　HD-G3B 的 T03、T03.1 阻断 F04 真机验收。已在真实 MVU 与 JVM 联合夹具复现并修订编辑后正文换行不一致，详见第 5 节。仅在 `review/hd-2b` 追加，独立审查起点为 `20fc145f01cdc443e89c3d0a938f2e5114be29bc`。
@@ -36,7 +38,7 @@
 | F01 | HD-G1 人工确认 comment、name 与 [initvar] 识别 | 持久化见 F03 |
 | F02 | 代码审查通过，HD-G1 人工确认监听及常规切换，极端场景待补测 | 为 F04 提供会话就绪约定 |
 | F03 | HD-G2 在已测范围内通过，极端竞争和异常恢复待综合验收 | F04 自动更新依赖可靠写回 |
-| F04 | COMPAT 核心真机复验通过，G3-P04 模式边界见 HD-G3C，待审查 | F02、F03 |
+| F04 | HD-G3D 正式通过，限 COMPAT 核心功能及已验证原生事件，未验项见第 5 节 | F02、F03 |
 | F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
 | F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
 | F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
@@ -555,6 +557,39 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - Node 110/110，独立 Kotlin 48/48，增加两项后 50/50。三版 Chromium 探针、整页联合夹具及 COMPAT 真实 bundle 中文推理分段对照通过。重叠接收端各收一次，换代不重放。Android 整页、Room、真实模式过渡、同视图导航、后台异步竞争及第三方插件仍待验证。
 - G3-P02 取消后未完成正文重启丢失（用户已在 Baseline 复现）、G3-P03 MyGO 继承正常但好感度更新失败（未定因）、PERF-01（Baseline 同样卡顿）、PERF-02（疑似脚本重复加载和 WebView 开销）均未修订。性能留待 HD-P1，未开展 F05–F10 或 HD-3A。
 
+### HD-G3D · F04 正式验收与业务分支收尾
+
+**判定**　按用户提供的 HD-G3 真机结果及 HD-G3C 独立人工审查意见，F04 在 COMPAT 核心功能及已验证的原生事件范围内通过。认可 G3-P04 归类，不实施 HD-2B.3。各项结论限定于下表范围。
+
+| 项目 | 结论与证据边界 |
+| --- | --- |
+| T01–T05 | 通过或在已测范围内通过。覆盖升级、初始化、首轮自动更新、多轮继承与 Swipe 隔离已验证。主实验会话九楼计数为 [0,0,1,1,2,2,3,3,4]，第 4 楼两个独立 Swipe 均为 2。 |
+| T06 | 部分通过。常规连续生成正常。保留此前自动化连续更新和节流验证，真机极短间隔压力未完成。 |
+| T07 | 部分通过。取消未造成错误变量更新。停止事件精确次数及真实 Provider 失败路径未完整验收。 |
+| T08 | 常规会话隔离通过。 |
+| T09 | 已测原生 Swipe、脚本编辑、重复提交及删除事件通过。脚本 Swipe 和单独删除 Swipe 主要依靠自动化覆盖。 |
+| T10 | 正常生成的变量及 Swipe 数据重启后持久化通过。取消后的部分正文另见 G3-P02。 |
+| T11 | 部分通过。第三方 MyGO 卡初始化、状态栏初始读取、助手楼层变量继承和消息事件正常，好感度未按预期更新。 |
+| T12 | 部分通过。已确认恢复 COMPAT 及历史变量完整性。整页诊断异常已归类，普通聊天界面细项和整页完整真机验证未完成。 |
+
+**问题登记**
+
+| 编号 | 处理状态 |
+| --- | --- |
+| G3-P01 | HD-2B.2 已修复合法正文编辑后的事件目标失效，真机复验通过。 |
+| G3-P02 | 取消生成后部分正文重启消失，Baseline 同样复现，另行处理。 |
+| G3-P03 | MyGO 好感度自动更新失败，保留至 F05–F10 及 HD-5 集成验收，具体根因未定。 |
+| G3-P04 | 非 COMPAT 模式原生 /js 仍指向离屏 Host，与实际运行时不一致。原有架构缺口，保留失效拒绝。 |
+| G3-P05 | CONVERSATION 默认未加载完整内置 MVU 更新机制，独立功能缺口。整页可收事件不代表会自动计算，未归为 F04 回归。 |
+| PERF-01 | Debug 版严重卡顿，Baseline 亦有表现，成因未定。 |
+| PERF-02 | 疑似脚本重复加载及额外 WebView 开销。两项性能问题留给 HD-P1。 |
+
+**保留边界**　[HD-G3C 专项报告](HD_G3C_INVESTIGATION.md)中的旧 getChatJson supplier、runScript 排队后才确定 WebView、同一会话双接收端重叠时各自投递、生成中换代不重放、同页导航仅重置收件箱而消息令牌未必换代，均继续跟踪。跨 WebView 并发、旧页释放前异步任务、后台切换、队列容量和时限、数据库异常恢复仍需综合验证。保留绑定代次、WebView 生命周期、稳定节点和 Swipe UUID、修订版本、过期快照拒绝、跨 API 数组历史、事件目标及正文投影精确校验、提交回执和去重约束。
+
+**正式历史**　从 `792411cc986983ae03a731560ceae5b54a8bbfc4` 快进至 `f0d47268d8ca45b191d0b148798dc71e53486e09`，保留 12 个提交。真机复验候选 `69ed62051018e60bce5a6ee99154d24ff519036a` 后依次为调查测试 367019a27 和报告 f0d47268d。与 HD-G3A.1 测试分支 87cc20f15 的 app/src/main 相同，未纳入构建基础设施。HD-G3D 仅追加本记录。
+
+**收尾回归**　快进后重跑 Node 全量（`node --test --test-isolation=none tools/st-runtime/*.test.mjs`）110/110，无失败或跳过。按 HD-G3C 独立编译方式重跑 Kotlin 的 RuntimeBindingTest、TavernMessageDataTest、TavernEventsTest，JUnit 50/50。沿用此前浏览器联合测试及用户真机结果，本轮未重跑 Chromium 或 Android 集成。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
@@ -594,6 +629,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | HD-2B.1 | 第一次独立审查未通过，聚焦修订 P01、P02 | 业务 edbfba8d1、测试 2fb8a404c，复现及结果见第 5 节 | 仅追加至 review/hd-2b，待第二次独立审查 |
 | HD-G3B / HD-2B.2 | T01、T02 通过，T03、T03.1 失败。修订事件内正文编辑凭据 | 业务 dc6ae1e1d、测试 d4bbf8a3c。Node 110、独立 Kotlin 48、三组联合测试通过 | 仅追加审查分支，真机验收暂停 |
 | HD-G3C | G3-P04 整页脚本上下文调查 | 从 69ed62051 建立 review/hd-g3c，测试 367019a27，详见专项调查 | 仅推送调查分支，等待独立审查 |
+| HD-G3D | HD-G3C 人工审查通过，F04 在限定范围内正式验收 | 正式分支快进至 f0d47268d，验收记录单独提交 | 保留部分通过项与遗留问题，等待人工审查 |
 
 ## 8. 维护与续接
 
@@ -603,7 +639,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G2 已收尾。HD-2B 从本次验收记录提交起独立开发，仅推送审查分支。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3 已收尾，保留审查和构建分支。后续工作等待另行授权。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
