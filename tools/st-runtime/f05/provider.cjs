@@ -11,6 +11,7 @@ module.exports = async function verify(page) {
             if (data.dryRun !== false) throw Error('not live');
             const user = data.chat.find(m => m.role === 'user');
             if (user.content !== '<assembled>') throw Error('missing transformer result');
+            if (window.scenario === 'plain') data.chat.find(m => m.content === 'ordinary-card').content = 'card-edited';
             user.content = '<sync>';
         });
         bus.on('generate_after_data', async (data, dry) => {
@@ -45,6 +46,11 @@ module.exports = async function verify(page) {
     try {
         for await (const line of createInterface({ input: jvm.stdout })) {
             if (line.startsWith("[awaitClose]")) continue;
+            // SSE cleanup can log after the successful HTTP response on the same pipe.
+            if (line.startsWith("[onFailure]") && line.includes("java.io.IOException canceled") && line.includes("code=200,")) {
+                console.warn(line);
+                continue;
+            }
             const packet = JSON.parse(line);
             if (packet.scenario) scenario = packet.scenario;
             if (packet.scenario) await page.evaluate(value => { window.scenario = value; }, packet.scenario);
@@ -53,6 +59,9 @@ module.exports = async function verify(page) {
             if (!packet.id) continue;
             assert.ok(!packet.payload.includes("PRIVATE_SENTINEL"), "transformed plugin leaked to JS");
             assert.doesNotMatch(packet.payload, /private-plugin|fake-private-key|private-state|127\.0\.0\.1/);
+            if (scenario === 'lost') {
+                assert.ok(JSON.parse(packet.payload).messages.every(row => row.content.includes('已遮蔽')));
+            }
             const reply = await page.evaluate(({ id, payload }) => new Promise((resolve, reject) => {
                 const live = (key, request) => key === window.hooks.key && request === id;
                 Object.assign(RikkaBridge, {
@@ -65,7 +74,7 @@ module.exports = async function verify(page) {
                 });
                 if (!window.__rikkaRunGenerationHooks(id)) reject(Error('not ready'));
             }), packet);
-            if (scenario === 'throw') assert.equal(reply, 'LISTENER_ERROR');
+            if (scenario === 'throw' || scenario === 'lost') assert.equal(reply, 'LISTENER_ERROR');
             else if (scenario === 'abort') assert.equal(reply, 'ABORTED');
             else assert.ok(reply.startsWith('{'), 'expected a complete hook result');
             jvm.stdin.write(JSON.stringify([packet.id, reply]) + '\n');

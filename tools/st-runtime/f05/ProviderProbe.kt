@@ -98,7 +98,7 @@ object ProviderProbe {
         try {
             val provider = Recording(ChatCompletionsAPI(client, KeyRoulette.default()))
             fun loop(plugin: String) = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
-                PluginToolProvider(listOf(plugin)), UsageRecorder())
+                PluginToolProvider(listOf(plugin).filter { it.isNotBlank() }), UsageRecorder())
             val config = ProviderSetting.OpenAI(baseUrl = "http://127.0.0.1:${server.address.port}", apiKey = "fake-private-key")
             val image = UIMessagePart.Image("data:image/png;base64,AAAA")
             val user = UIMessage.user("before").copy(mvuData = "private-state", mvuRevision = 7)
@@ -106,6 +106,8 @@ object ProviderProbe {
             val transform = object : InputMessageTransformer {
                 override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>) = messages.map {
                     if (it.id == user.id) it.copy(parts = listOf(UIMessagePart.Text("<assembled>"), image))
+                    else if (provider.scenario == "lost" && "PRIVATE_SENTINEL" in it.toText())
+                        UIMessage.system("PRIVATE_SENTINEL Alice")
                     else it.copy(parts = it.parts.map { part ->
                         if (part is UIMessagePart.Text) part.copy(text = part.text.replace("{{char}}", "Alice")) else part
                     })
@@ -113,7 +115,7 @@ object ProviderProbe {
             }
             suspend fun generate(stream: Boolean, input: List<UIMessage> = history): List<UIMessage> {
                 val operation = TavernEvents.operation(chat)
-                val plugin = if (stream) "PRIVATE_SENTINEL {{char}}" else "<private-plugin>"
+                val plugin = if (provider.scenario == "plain") "" else if (stream || provider.scenario == "lost") "PRIVATE_SENTINEL {{char}}" else "<private-plugin>"
                 return loop(plugin).generateText(
                     settings = Settings(listOf(config), enableSystemPromptEscape = provider.scenario != "structure"), model = Model(modelId = "probe"),
                     messages = input, inputTransformers = listOf(transform),
@@ -126,6 +128,7 @@ object ProviderProbe {
             // No receiver / no listener: the same native entry must not post to the bridge.
             for (background in listOf(false, true)) {
                 TavernEvents.host = if (background) null else inbox
+                provider.scenario = if (background) "background" else "plain"
                 endpoint.listening = false
                 generate(false)
                 check(dispatches == 0 && provider.calls.last().params.temperature == 0.8f)
@@ -145,7 +148,7 @@ object ProviderProbe {
             inbox.attach(key, endpoint)
             println("""{"passed":"direct, background, cancelled"}""")
             for ((scenario, stream) in listOf("wire" to false, "wire" to true, "retry" to false, "retry" to true,
-                "tool" to false, "approval" to false, "structure" to false,
+                "tool" to false, "approval" to false, "structure" to false, "plain" to false, "lost" to false,
                 "invalid" to false, "throw" to false, "abort" to false)) {
                 provider.calls.clear()
                 provider.scenario = scenario
@@ -155,6 +158,22 @@ object ProviderProbe {
                     check(runCatching { generate(false) }.exceptionOrNull() is CancellationException)
                     check(provider.calls.isEmpty() && endpoint.size == 0)
                     println("""{"passed":"abort","calls":0}""")
+                    continue
+                }
+                if (scenario == "plain") {
+                    val card = UIMessage.system("ordinary-card")
+                    generate(false, listOf(card) + history)
+                    check(provider.calls.single().messages.single { it.id == card.id }.toText() == "card-edited")
+                    check("card-edited" in checkNotNull(PromptDebugCache.get(chat)))
+                    println("""{"passed":"plain"}""")
+                    continue
+                }
+                if (scenario == "lost") {
+                    generate(stream)
+                    check(provider.calls.single().messages.any { "PRIVATE_SENTINEL Alice" in it.toText() })
+                    val debug = checkNotNull(PromptDebugCache.get(chat))
+                    check("已遮蔽" in debug && "PRIVATE_SENTINEL" !in debug && "assembled" !in debug)
+                    println("""{"passed":"lost"}""")
                     continue
                 }
                 if (scenario == "structure") {
