@@ -15,6 +15,14 @@ internal class TavernInbox(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val wake: () -> Unit,
 ) {
+    @Volatile var hooks: GenerationHooks? = null
+        private set
+
+    @Synchronized
+    fun attach(key: String, endpoint: GenerationHooks) {
+        if (!closed && key == token) hooks = endpoint
+    }
+
     private var epoch = Any()
     private var token: String? = null
     private var closed = false
@@ -29,6 +37,8 @@ internal class TavernInbox(
 
     @Synchronized
     fun reset() {
+        hooks?.close()
+        hooks = null
         epoch = Any()
         pending.clear()
         token = null
@@ -76,15 +86,19 @@ internal object TavernEvents {
 
     fun operation(chat: Uuid, defer: ((() -> Unit) -> Unit)? = null): TavernOperation {
         val id = chat.toString()
-        val targets = listOfNotNull(host, page).filter { it.chat == id }.map { it.capture() }
-        return TavernOperation(id, targets, defer)
+        // Use the same document epoch for receipts and hooks. Only the main host may rewrite.
+        val main = host?.takeIf { it.chat == id }
+        val receiver = main?.let { synchronized(it) { it.capture() to it.hooks } }
+        val targets = listOfNotNull(receiver?.first, page?.takeIf { it.chat == id }?.capture())
+        return TavernOperation(id, targets, defer, receiver?.second)
     }
 }
 
 internal class TavernOperation(
     private val chat: String,
     private val targets: List<(JsonObject) -> Unit>,
-    private val defer: ((() -> Unit) -> Unit)? = null,
+    private val defer: ((() -> Unit) -> Unit)?,
+    val hooks: GenerationHooks?,
 ) {
     private val operation = Uuid.random().toString()
     private var started: String? = null

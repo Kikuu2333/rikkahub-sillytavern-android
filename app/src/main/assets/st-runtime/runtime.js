@@ -11,6 +11,7 @@
  *  本页 → blob iframe（MVU bundle）通过 window.__mvu_shims__ / SillyTavern 代理
  *  Kotlin → 本页事件：window.__rikkaEmit(name, payloadJson, generation)
  */
+import { installGenerationHooks } from './generation-hooks.js';
 import { eventSource, event_types } from './vendor/st/events.js';
 
 // ---------------------------------------------------------------- shims 装载
@@ -2704,21 +2705,8 @@ try { window.renderExtensionTemplate = renderExtensionTemplate; } catch (_e) { /
 try { window.renderExtensionTemplateAsync = renderExtensionTemplateAsync; } catch (_e) { /* noop */ }
 
 // ============================================================
-// [v211] 生成管线钩子（ST CHAT_COMPLETION_SETTINGS_READY / GENERATE_AFTER_DATA）
-// ============================================================
-// ST 契约（openai.js:1616-1623）：prompt 组装完成后
-//   const chat = chatCompletion.getChat();            // [{role, content, ...}]
-//   const eventData = { chat, dryRun };
-//   await eventSource.emit(CHAT_COMPLETION_PROMPT_READY, eventData);   // 扩展就地改 eventData.chat
-//   return [chat, ...];                               // ← 改写后的结果继续用
-// 而 ST-PT handler.ts:979-980 实际监听的是【GENERATE_AFTER_DATA（prompt 路径）】与
-//   【CHAT_COMPLETION_SETTINGS_READY（chat completion 路径，data.messages = await processGenerateAfter(data.messages)）】
-// MVU bundle 里 5 处 CHAT_COMPLETION_SETTINGS_READY（含 eventMakeLast —— 要求排在最后拿最终结果）。
-// 所以这里只需实现 CHAT_COMPLETION_SETTINGS_READY，ST-PT 与 MVU 就都能参与生成。
-//
-// Kotlin 调用：TavernRuntimeManager.runGenerationHooks(messagesJson)
-// 返回：JSON 字符串（改写后的 messages 数组）或 null（无监听器/超时 → 调用方保留原文，零开销直通）。
 const loadedExtensionHooks = {};
+// Keep the registry for the pre-scan stage. Do not run interceptors on provider messages.
 const loadedInterceptors = [];
 
 async function invokeExtensionHook(folder, hookName) {
@@ -2742,33 +2730,6 @@ async function invokeExtensionHook(folder, hookName) {
 window.__rikkaInvokeExtensionLifecycleHook = async function (folder, hookName) {
     return await invokeExtensionHook(String(folder || ''), String(hookName || ''));
 };
-
-async function runGenerationInterceptors(chatMessages, contextSize, type) {
-    if (!Array.isArray(loadedInterceptors) || loadedInterceptors.length === 0) {
-        return { aborted: false };
-    }
-    let aborted = false;
-    const abortFn = function (reason) {
-        aborted = true;
-        if (reason) {
-            try { callBridge("log", "info", "[gen-hooks] generate_interceptor aborted: " + String(reason)); } catch (_e) { /* noop */ }
-        }
-    };
-    for (let i = 0; i < loadedInterceptors.length; i++) {
-        const item = loadedInterceptors[i];
-        const fn = (item.mod && typeof item.mod[item.name] === 'function')
-            ? item.mod[item.name]
-            : (typeof window[item.name] === 'function' ? window[item.name] : null);
-        if (typeof fn !== 'function') continue;
-        try {
-            await fn(chatMessages, contextSize, abortFn, type || 'normal');
-            if (aborted) break;
-        } catch (err) {
-            console.error('[RikkaTavern] generate_interceptor error (' + item.folder + ':' + item.name + '):', err);
-        }
-    }
-    return { aborted };
-}
 
 window.__rikkaGenerationAbortEpoch = 0;
 window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reason) {
@@ -2822,205 +2783,15 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
     }
 };
 
-// [P0 修复] 宿主 runGenerationHooks 用 CompletableDeferred 等这个回调，超时 15s。
-// 旧实现的所有「提前 return」分支都**不回调** → 每次生成在发出请求前固定空转满 15 秒，
-// 用户看到的就是「转圈、上游收不到」。这里统一用 settle 保证任何分支都恰好回调一次。
-window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq, messagesJson) {
-    const startEpoch = window.__rikkaGenerationAbortEpoch || 0;
-    let settled = false;
-    const settle = (value) => {
-        if (settled) return;
-        settled = true;
-        try {
-            if (window.RikkaBridge && typeof window.RikkaBridge.onGenerationHooksResult === 'function') {
-                window.RikkaBridge.onGenerationHooksResult(seq, JSON.stringify(value == null ? null : value));
-            }
-        } catch (_e) { /* noop */ }
-    };
-    try {
-        const parsedInput = JSON.parse(messagesJson || '[]');
-        const rawMessages = Array.isArray(parsedInput)
-            ? parsedInput
-            : (parsedInput && Array.isArray(parsedInput.messages) ? parsedInput.messages : null);
-        if (!Array.isArray(rawMessages)) {
-            settle(null);
-            return null;
-        }
-
-        let activeMessages = rawMessages.map((m) => {
-            const contentStr = m && typeof m.content === 'string' ? m.content : String((m && m.mes) ?? '');
-            const mesStr = m && typeof m.mes === 'string' ? m.mes : contentStr;
-            const roleStr = m && m.role ? String(m.role) : 'user';
-            const out = Object.assign({}, m, {
-                role: roleStr,
-                content: contentStr,
-                mes: mesStr,
-                _origContent: contentStr,
-                _origMes: mesStr,
-                is_user: m && typeof m.is_user === 'boolean' ? m.is_user : (roleStr === 'user'),
-                is_system: m && typeof m.is_system === 'boolean' ? m.is_system : (roleStr === 'system'),
-            });
-            return out;
-        });
-
-        const isEpochAborted = () => (window.__rikkaGenerationAbortEpoch || 0) !== startEpoch;
-        let aborted = isEpochAborted();
-        if (!aborted) {
-            const interceptRes = await runGenerationInterceptors(activeMessages, 32768, 'normal');
-            if ((interceptRes && interceptRes.aborted) || isEpochAborted()) {
-                aborted = true;
-            }
-        }
-
-        // Sync .mes <-> .content after generate_interceptor (e.g., ST-iPhonie stIphonieInterceptor mutates .mes)
-        for (let i = 0; i < activeMessages.length; i++) {
-            const item = activeMessages[i];
-            if (!item || typeof item !== 'object') continue;
-            if (typeof item.mes === 'string' && item.mes !== item._origMes) {
-                item.content = item.mes;
-                item._origContent = item.content;
-                item._origMes = item.mes;
-            } else if (typeof item.content === 'string' && item.content !== item._origContent) {
-                item.mes = item.content;
-                item._origContent = item.content;
-                item._origMes = item.mes;
-            }
-        }
-
-        if (!aborted) {
-            const eventData = {
-                type: '',
-                chatId: state.chatId,
-                dryRun: false,
-            };
-            Object.defineProperty(eventData, 'messages', {
-                enumerable: true,
-                configurable: true,
-                get() { return activeMessages; },
-                set(v) { if (Array.isArray(v)) activeMessages = v; },
-            });
-            Object.defineProperty(eventData, 'chat', {
-                enumerable: true,
-                configurable: true,
-                get() { return activeMessages; },
-                set(v) { if (Array.isArray(v)) activeMessages = v; },
-            });
-            Object.defineProperty(eventData, 'prompt', {
-                enumerable: true,
-                configurable: true,
-                get() { return activeMessages; },
-                set(v) { if (Array.isArray(v)) activeMessages = v; },
-            });
-
-            if (!isEpochAborted()) {
-                try {
-                    try { callBridge("log", "info", "[event] GENERATION_AFTER_COMMANDS " + JSON.stringify({ args: ["normal", {}, false] })); } catch (_eLog) { /* noop */ }
-                    await eventSource.emitAndWait(event_types.GENERATION_AFTER_COMMANDS, eventData);
-                } catch (eAfter) {
-                    console.error('[RikkaTavern] GENERATION_AFTER_COMMANDS handler failed:', (eAfter && eAfter.stack) || eAfter);
-                }
-            }
-
-            if (!isEpochAborted()) {
-                try {
-                    try { callBridge("log", "info", "[event] GENERATE_BEFORE_COMBINE_PROMPTS " + JSON.stringify({ dryRun: false })); } catch (_eLog) { /* noop */ }
-                    await eventSource.emitAndWait(event_types.GENERATE_BEFORE_COMBINE_PROMPTS, eventData);
-                } catch (eBeforeCombine) {
-                    console.error('[RikkaTavern] GENERATE_BEFORE_COMBINE_PROMPTS handler failed:', (eBeforeCombine && eBeforeCombine.stack) || eBeforeCombine);
-                }
-            }
-
-            if (!isEpochAborted()) {
-                try {
-                    try { callBridge("log", "info", "[event] GENERATE_AFTER_DATA " + JSON.stringify({ dryRun: false })); } catch (_eLog) { /* noop */ }
-                    await eventSource.emitAndWait(event_types.GENERATE_AFTER_DATA, eventData, false);
-                } catch (eAfterData) {
-                    console.error('[RikkaTavern] GENERATE_AFTER_DATA handler failed:', (eAfterData && eAfterData.stack) || eAfterData);
-                }
-            }
-
-            // Official SillyTavern 1.19.0 order: CHAT_COMPLETION_PROMPT_READY (openai.js:1619) fires BEFORE CHAT_COMPLETION_SETTINGS_READY (openai.js:3146)
-            if (!isEpochAborted()) {
-                try {
-                    await eventSource.emitAndWait(event_types.CHAT_COMPLETION_PROMPT_READY, eventData);
-                } catch (ePrompt) {
-                    console.error("[RikkaTavern] prompt-ready hook handler failed:", (ePrompt && ePrompt.stack) || ePrompt);
-                }
-            }
-
-            if (!isEpochAborted()) {
-                try {
-                    await eventSource.emitAndWait(event_types.CHAT_COMPLETION_SETTINGS_READY, eventData);
-                } catch (eSettings) {
-                    console.error('[RikkaTavern] generation hook handler failed:', (eSettings && eSettings.stack) || eSettings);
-                }
-            }
-
-            if (!isEpochAborted()) {
-                try {
-                    const afterData = {
-                        prompt: JSON.stringify(activeMessages),
-                        messages: activeMessages,
-                        chat: activeMessages,
-                        type: eventData.type || '',
-                        chatId: eventData.chatId,
-                        dryRun: false,
-                    };
-                    try { callBridge("log", "info", "[event] GENERATE_AFTER_COMBINE_PROMPTS " + JSON.stringify({ dryRun: false })); } catch (_eLog) { /* noop */ }
-                    await eventSource.emitAndWait(event_types.GENERATE_AFTER_COMBINE_PROMPTS, afterData);
-                if (typeof afterData.prompt === 'string' && Array.isArray(activeMessages) &&
-                    afterData.prompt !== JSON.stringify(activeMessages)) {
-                    try {
-                        const reparsed = JSON.parse(afterData.prompt);
-                        if (Array.isArray(reparsed) && reparsed.length > 0) activeMessages = reparsed;
-                    } catch (_eParse) { /* ignore non-JSON prompt */ }
-                } else if (Array.isArray(afterData.messages)) {
-                    activeMessages = afterData.messages;
-                }
-                } catch (eAfterCombine) {
-                    console.error('[RikkaTavern] GENERATE_AFTER_COMBINE_PROMPTS handler failed:', (eAfterCombine && eAfterCombine.stack) || eAfterCombine);
-                }
-            }
-            if (isEpochAborted()) {
-                aborted = true;
-            }
-        }
-
-        const normalized = (Array.isArray(activeMessages) ? activeMessages : []).map((m) => {
-            if (!m || typeof m !== 'object') {
-                return { role: 'user', content: String(m ?? '') };
-            }
-            const role = String(m.role || (m.is_system ? 'system' : (m.is_user === false ? 'assistant' : 'user')));
-            let content = '';
-            if (typeof m.content === 'string' && typeof m.mes === 'string' && m.mes !== m.content) {
-                content = (m.mes !== m._origMes) ? m.mes : m.content;
-            } else {
-                content = typeof m.content === 'string' ? m.content : String(m.mes ?? '');
-            }
-            const outObj = { role, content };
-            if (m.name) outObj.name = String(m.name);
-            return outObj;
-        });
-
-        const json = aborted ? JSON.stringify({ messages: normalized, aborted: true }) : JSON.stringify(normalized);
-        // settle() 内部会再做一次 JSON.stringify —— 这是**刻意**的，用来与旧实现保持一致的
-        // 传输形状：旧代码是 `onGenerationHooksResult(seq, JSON.stringify(json))`，
-        // 而 json 本身已是字符串，于是 JS 侧发出的是「再包一层的字符串字面量」，
-        // Kotlin 侧用 `jsonPrimitive.content` 恰好剥掉那一层，拿回真正的 JSON 文本。
-        // 这里沿用同一形状，避免改变宿主解析行为。
-        settle(json);
-        return json;
-    } catch (e) {
-        console.error('[RikkaTavern] __rikkaRunGenerationHooks failed:', (e && e.stack) || e);
-        // 异常分支也必须回调，否则宿主固定卡满 15s 超时。
-        settle(null);
-        return null;
-    }
-};
+const generationHooks = installGenerationHooks(eventSource, event_types, callBridge, () => activeRun, isCurrent);
+window.__rikkaRunGenerationHooks = generationHooks.start;
 
 window.__rikkaOpenEvents = run => {
     const key = callBridge('openTavernEvents', run.generation);
     if (!key) return;
+    run.hookKey = key;
+    run.publishHooks = generationHooks.publish;
+    run.controller.signal.addEventListener('abort', () => callBridge('releaseGenerationHooks', key), { once: true });
     const drain = createTavernDrain({
         valid: () => run.ready && isCurrent(run),
         take: () => JSON.parse(callBridge('takeTavernEvent', key) || 'null'),
@@ -4517,6 +4288,7 @@ async function initializeChat(run) {
     await withDeadline(eventSource.emit(event_types.CHAT_CHANGED, run.id), 5000, signal, 'chat_id_changed listener');
     if (!isCurrent(run)) return;
     run.ready = true;
+    run.publishHooks?.();
     run.status = run.mvu ? 'ready' : 'degraded';
     void run.drain?.();
 }

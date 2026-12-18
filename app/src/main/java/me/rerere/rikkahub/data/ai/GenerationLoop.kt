@@ -38,6 +38,10 @@ import me.rerere.ai.ui.fixProxyPromotedReply
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.ui.pruneOldTransientContent
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.st.runtime.GenerationHooks
+import me.rerere.rikkahub.data.st.runtime.HookRequest
+import me.rerere.rikkahub.data.st.runtime.HookResult
+import me.rerere.rikkahub.data.st.runtime.HookStatus
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
@@ -140,6 +144,7 @@ class GenerationLoop(
         workspaceCwd: String? = null,
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
         maxTokensOverride: Int? = null,
+        generationHooks: GenerationHooks? = null,
         onFinalReply: (UIMessage) -> Unit = {},
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
@@ -165,9 +170,11 @@ class GenerationLoop(
             else -> l10n("🔧 $name → 正在处理...", "🔧 $name → Working...")
     }
 
-    /**
-     * 缓存 system prompt（循环不变，避免每步重建 PromptContext + tool.systemPrompt）
-     */
+    // Cache plugin fragments together with the system prompt across tool steps.
+    val pluginPrompts = pluginToolProvider.getPluginSystemPrompts().toList()
+    val pluginSystemPromptText = pluginPrompts.joinToString("\n\n")
+
+    // 缓存 system prompt，避免每步重建 PromptContext 和 tool.systemPrompt。
     suspend fun buildCachedSystemPrompt(
         assistant: Assistant,
         settings: Settings,
@@ -204,10 +211,6 @@ class GenerationLoop(
         // 与 App 自带的工作流（记忆/技能/工作空间）性质不同，必须保留，
         // 否则酒馆模式一开、依赖插件注入的功能就会失效。
         val tavernMode = settings.huadengSettings.enableTavernMode
-        val pluginSystemPromptText = run {
-            val pluginPrompts = pluginToolProvider.getPluginSystemPrompts()
-            if (pluginPrompts.isEmpty()) "" else pluginPrompts.joinToString("\n\n")
-        }
         if (pluginSystemPromptText.isNotBlank()) {
             Log.i(TAG, "buildCachedSystemPrompt: plugin system prompt injected (${pluginSystemPromptText.length} chars)")
         }
@@ -433,6 +436,8 @@ class GenerationLoop(
                     conversationId = conversationId,
                     conversationModeInjectionIds = conversationModeInjectionIds,
                     conversationLorebookIds = conversationLorebookIds,
+                    generationHooks = generationHooks,
+                    pluginPrompts = pluginPrompts,
                     prebuiltSystemMessages = prebuiltSystemMessages,
                     prebuiltRecentChats = prebuiltRecentChats,
                     ragRecall = ragRecall,
@@ -683,6 +688,8 @@ class GenerationLoop(
         conversationSystemPrompt: String? = null,
         conversationModeInjectionIds: Set<Uuid> = emptySet(),
         conversationLorebookIds: Set<Uuid> = emptySet(),
+        generationHooks: GenerationHooks?,
+        pluginPrompts: List<String>,
         prebuiltSystemMessages: List<UIMessage> = emptyList(),
         workspaceCwd: String? = null,
         conversationId: Uuid? = null,
@@ -694,11 +701,8 @@ class GenerationLoop(
         val limitedChat = messages.limitContext(assistant.contextMessageLimit)
         // 酒馆模式：请求中只保留原版酒馆的上下文构成（角色卡/世界书/示例消息/作者注释）
         val tavernMode = settings.huadengSettings.enableTavernMode
-        // 收集插件系统提示词（suspend 调用，需在 coroutine 上下文中）
-        val pluginSystemPromptText = run {
-            val pluginPrompts = pluginToolProvider.getPluginSystemPrompts()
-            if (pluginPrompts.isEmpty()) "" else pluginPrompts.joinToString("\n\n")
-        }
+        // Use the same snapshot for assembly, hook masking and debug redaction.
+        val pluginSystemPromptText = pluginPrompts.joinToString("\n\n")
         val internalMessages = buildList {
             // 延迟构建：prebuiltSystemMessages 几乎总是非空，fallback 每步白算一遍是纯浪费
             val fallbackSystem = { buildString {
@@ -1008,32 +1012,6 @@ class GenerationLoop(
             chatMessageCount = limitedChat.size,
         )
 
-        // 系统提示词转义：将所有消息中的 < > 转为 HTML 实体，绕过中转站 WAF 拦截
-        // 不仅转义 SYSTEM 消息（工具提示词、system-reminder），也转义 USER 消息
-        // 中的 XML 标签（如 <time_reminder>），避免任何角色的消息触发 WAF
-        val escapedMessages = if (settings.huadengSettings.enableSystemPromptEscape) {
-            internalMessages.map { msg ->
-                msg.copy(
-                    parts = msg.parts.map { part ->
-                        if (part is UIMessagePart.Text) {
-                            part.copy(text = part.text.escapeXmlTags())
-                        } else {
-                            part
-                        }
-                    }
-                )
-            }
-        } else {
-            internalMessages
-        }
-
-        // 提示词查看器：缓存最终发送给模型的完整消息列表（转义后），供聊天抽屉"查看提示词"调试入口渲染。
-        // 插件注入的提示词先登记为遮蔽片段，避免该调试入口成为插件内容的提取通道。
-        PromptDebugCache.setRedactions(
-            if (pluginSystemPromptText.isNotBlank()) listOf(pluginSystemPromptText) else emptyList()
-        )
-        PromptDebugCache.store(conversationId, escapedMessages)
-
         var messages: List<UIMessage> = messages
         // 酒馆模式且不保留工具：模型级内置工具（搜索/URL 上下文等）同样不进请求
         val requestModel = if (settings.huadengSettings.enableTavernMode &&
@@ -1043,7 +1021,7 @@ class GenerationLoop(
         } else {
             model
         }
-        val params = TextGenerationParams(
+        val originalParams = TextGenerationParams(
             model = requestModel,
             temperature = assistant.temperature,
             topP = assistant.topP,
@@ -1065,6 +1043,61 @@ class GenerationLoop(
             // 思考档位 OFF 时显式关闭：部分上游忽略档位参数，只省略字段会沿用服务端默认
             disableReasoning = assistant.reasoningLevel == me.rerere.ai.core.ReasoningLevel.OFF,
         )
+        // One isolated request per model step, before XML escaping and outside both retry loops.
+        val original = HookRequest(internalMessages, originalParams)
+        val redactions = pluginPrompts.filter { it.isNotBlank() }.flatMap { listOf(it, it.escapeXmlTags()) }.distinct()
+        val result = try {
+            generationHooks?.runGenerationHooks(original, assistant.id.toString(), stream, generationType.value, redactions)
+                ?: HookResult(HookStatus.UNAVAILABLE, original)
+        } catch (e: CancellationException) {
+            processingStatus.value = null
+            Log.i(TAG, "generation hook: ${HookStatus.CANCELLED}")
+            throw e
+        }
+        if (result.status == HookStatus.ABORTED) {
+            processingStatus.value = null
+            throw CancellationException("Generation aborted by extension")
+        }
+        if (result.status !in setOf(HookStatus.UNAVAILABLE, HookStatus.NO_LISTENERS)) {
+            Log.i(TAG, "generation hook: ${result.status}")
+        }
+        fun prepare(request: HookRequest): HookRequest {
+            val escaped = if (settings.huadengSettings.enableSystemPromptEscape) {
+                request.messages.map { msg ->
+                    msg.copy(parts = msg.parts.map { part ->
+                        if (part is UIMessagePart.Text) part.copy(text = part.text.escapeXmlTags()) else part
+                    })
+                }
+            } else request.messages
+            return request.copy(messages = escaped)
+        }
+        var prepared: HookRequest? = null
+        var modified = result.status == HookStatus.MODIFIED
+        suspend fun attempt(emptyRetries: Int): HookRequest {
+            currentCoroutineContext().ensureActive()
+            while (true) {
+                if (modified && generationHooks?.valid() != true) {
+                    modified = false
+                    prepared = null
+                }
+                val base = prepared ?: prepare(if (modified) result.request else original).also {
+                    // PromptDebugCache has a process-wide fragment list. Publish snapshots atomically.
+                    synchronized(PromptDebugCache) {
+                        if (!modified || generationHooks?.valid() == true) {
+                            PromptDebugCache.setRedactions(redactions)
+                            PromptDebugCache.store(conversationId, it.messages)
+                        }
+                    }
+                    prepared = it
+                }
+                val request = if (emptyRetries == 0) base else base.copy(
+                    messages = base.messages.perturbForEmptyRetry(emptyRetries)
+                )
+                currentCoroutineContext().ensureActive()
+                // A reload during escaping, cache publication or perturbation invalidates the edit.
+                if (!modified || generationHooks?.valid() == true) return request
+            }
+        }
         // 官方链由 AgentLoop 记录用量，本地链不经过那里，必须在这里自己记
         val recordingProvider = usageRecorder.wrap(
             providerImpl,
@@ -1102,10 +1135,8 @@ class GenerationLoop(
                     val stepMark = TimeSource.Monotonic.markNow()
                     var firstChunkMark: TimeMark? = null
                     // 防空回复：重试时对请求副本的末条用户消息做微扰（历史消息不动）
-                    val requestMessages =
-                        if (emptyRetryCount > 0) escapedMessages.perturbForEmptyRetry(emptyRetryCount)
-                        else escapedMessages
                     try {
+                        val (requestMessages, params) = attempt(emptyRetryCount)
                         recordingProvider.streamText(
                             providerSetting = provider,
                             messages = requestMessages,
@@ -1168,9 +1199,6 @@ class GenerationLoop(
                 // 每次空回复重试都基于同一快照合并结果，避免把空回复消息残留在历史里
                 val baseMessages = messages
                 while (true) {
-                    val requestMessages =
-                        if (emptyRetryCount > 0) escapedMessages.perturbForEmptyRetry(emptyRetryCount)
-                        else escapedMessages
                     val stepMark = TimeSource.Monotonic.markNow()
                     val generationBase = baseMessages.lastOrNull()
                         ?.takeIf { it.role == MessageRole.ASSISTANT }
@@ -1183,6 +1211,7 @@ class GenerationLoop(
                         processingStatus = processingStatus,
                         enabled = settings.networkSetting.enableAutoRetry,
                     ) {
+                        val (requestMessages, params) = attempt(emptyRetryCount)
                         recordingProvider.generateText(
                             providerSetting = provider,
                             messages = requestMessages,

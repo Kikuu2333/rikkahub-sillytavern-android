@@ -289,10 +289,6 @@ object TavernRuntimeManager {
     val pendingMacros = ConcurrentHashMap<Long, CompletableDeferred<String>>()
     private val macrosSeqCounter = AtomicLong(0)
 
-    /** [v211] 生成管线钩子（CHAT_COMPLETION_SETTINGS_READY）的挂起回调表。 */
-    val pendingGenHooks = ConcurrentHashMap<Long, CompletableDeferred<String>>()
-    private val genHookSeqCounter = AtomicLong(0)
-
     /** [ST 1.19.0] MessageFormatter 三阶段钩子状态与挂起回调表。 */
     @Volatile var hasMessageFormatterHooks: Boolean = false
         private set
@@ -416,7 +412,7 @@ object TavernRuntimeManager {
 
     val isSendOrHookInFlight: Boolean
         get() {
-            if (pendingGenHooks.isNotEmpty()) return true
+            if ((TavernEvents.host?.hooks?.size ?: 0) > 0) return true
             val started = lastSendCriticalWindowStartMs
             if (started <= 0L) return false
             return (System.currentTimeMillis() - started) in 0L..4_000L
@@ -986,10 +982,8 @@ object TavernRuntimeManager {
 
     fun cancelAllPendingOperations(reason: String = "manual") {
         cancelAllChatCompletions()
-        val hookKeys = pendingGenHooks.keys.toList()
-        hookKeys.forEach { seq ->
-            pendingGenHooks.remove(seq)?.cancel()
-        }
+        val hooks = TavernEvents.host?.hooks
+        hooks?.abortAll()
         val slashKeys = pendingSlash.keys.toList()
         slashKeys.forEach { seq ->
             pendingSlash.remove(seq)?.cancel()
@@ -1017,7 +1011,7 @@ object TavernRuntimeManager {
         eval("window.__rikkaAbortActiveGeneration && window.__rikkaAbortActiveGeneration(${JSONObject.quote(reason)});")
         appendLog(
             "info",
-            "[cancel] cancelAllPendingOperations reason=$reason genHooks=${hookKeys.size} slash=${slashKeys.size} ejs=${ejsKeys.size}",
+            "[cancel] cancelAllPendingOperations reason=$reason genHooks=${hooks?.size ?: 0} slash=${slashKeys.size} ejs=${ejsKeys.size}",
         )
     }
 
@@ -1566,6 +1560,7 @@ object TavernRuntimeManager {
                 detail: android.webkit.RenderProcessGoneDetail?,
             ): Boolean {
                 if (webView !== view) return true
+                TavernEvents.host?.hooks?.close()
                 val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                     detail?.didCrash() == true
                 } else false
@@ -2266,60 +2261,6 @@ object TavernRuntimeManager {
             }
         } finally {
             pendingEjs.remove(seq)
-        }
-    }
-
-    /**
-     * [v211] 生成前钩子（ST CHAT_COMPLETION_SETTINGS_READY 语义）：
-     * 把最终 messages 交给运行时 WebView，让扩展（ST-PT 的 EJS 模板 / MVU 的 <UpdateVariable> 剥离）
-     * 就地改写，返回改写后的 JSON 数组；超时 / WebView 未就绪 / 无监听器返回 null（调用方保留原文，零开销直通）。
-     *
-     * JS 侧契约：window.__rikkaRunGenerationHooks(seq, messagesJson) -> JSON 字符串 | null
-     * 回调：RikkaBridge.onGenerationHooksResult(seq, json)
-     */
-    suspend fun runGenerationHooks(messagesJson: String, timeoutMs: Long = 15_000): String? {
-        if (isInJavaBridgeCall()) return null
-        val wv = webView ?: return null
-        if (!pageReady) return null
-        val seq = genHookSeqCounter.incrementAndGet()
-        val deferred = CompletableDeferred<String>()
-        pendingGenHooks[seq] = deferred
-        val seqArg = seq.toString()
-        val jsonArg = JSONObject.quote(messagesJson)
-        mainHandler.post {
-            // [P0 修复] 双保险：JS 侧 async 函数内部已保证任何分支都回调 settle()（见 runtime.js），
-            // 这里再兜住「函数不存在 / 同步抛异常 / 返回 rejected Promise」三种失效模式。
-            // 旧实现只写 `window.__rikkaRunGenerationHooks && ...`：函数缺失时静默什么都不做，
-            // 宿主必然空等满 15 秒超时，表现为「点发送后转圈、上游收不到请求」。
-            runCatching {
-                wv.evaluateJavascript(
-                    "(function(){" +
-                        "var done=function(v){try{if(window.RikkaBridge&&window.RikkaBridge.onGenerationHooksResult)" +
-                        "window.RikkaBridge.onGenerationHooksResult($seqArg,v);}catch(e){}};" +
-                        "try{" +
-                        "if(typeof window.__rikkaRunGenerationHooks!=='function'){done('null');return;}" +
-                        "var r=window.__rikkaRunGenerationHooks($seqArg,$jsonArg);" +
-                        "if(r&&typeof r.then==='function'){r.catch(function(e){done('null');});}" +
-                        "}catch(e){done('null');}" +
-                        "})()",
-                    null,
-                )
-            }.onFailure {
-                pendingGenHooks.remove(seq)?.complete("null")
-            }
-        }
-        return try {
-            val raw = withTimeoutOrNull(timeoutMs) { deferred.await() }
-            if (raw == null) {
-                appendLog("warn", "[gen-hooks] timeout after ${timeoutMs}ms (seq=$seq)")
-                null
-            } else {
-                runCatching { json.parseToJsonElement(raw).jsonPrimitive.content }
-                    .getOrNull()
-                    ?.takeIf { it != "null" && it.isNotBlank() }
-            }
-        } finally {
-            pendingGenHooks.remove(seq)
         }
     }
 
@@ -3212,7 +3153,33 @@ object TavernRuntimeManager {
         fun openTavernEvents(generation: String): String {
             val inbox = TavernEvents.host ?: return ""
             if (host == null || host !== webView || panel || generation != getRuntimeGeneration()) return ""
-            return inbox.open()
+            val snapshot = binding
+            val view = host
+            if (snapshot.generation.toString() != generation || snapshot.chatId != inbox.chat) return ""
+            val key = inbox.open()
+            if (key.isEmpty()) return ""
+            val endpoint = GenerationHooks(
+                key = key,
+                owner = snapshot,
+                current = { snapshot.accepts(binding, view, webView) && inbox === TavernEvents.host },
+                dispatch = { id ->
+                    mainHandler.post {
+                        val target = hooks(key) ?: return@post
+                        if (!target.active(id)) return@post
+                        // Never embed chat data. A queued evaluation can land in another document.
+                        val script = "window.__rikkaRunGenerationHooks?.('$id') === true"
+                        try {
+                            view.evaluateJavascript(script) { started ->
+                                if (started != "true") target.complete(id, "BRIDGE_ERROR")
+                            }
+                        } catch (_: Exception) {
+                            target.complete(id, "BRIDGE_ERROR")
+                        }
+                    }
+                },
+            )
+            inbox.attach(key, endpoint)
+            return key
         }
 
         @JavascriptInterface
@@ -3684,14 +3651,30 @@ object TavernRuntimeManager {
             }
         }
 
-        /** [v211] 生成管线钩子结果回传（JS → Kotlin；完成对应 seq 的挂起等待）。 */
+        private fun hooks(key: String): GenerationHooks? {
+            if (host == null || host !== webView || panel) return null
+            return TavernEvents.host?.hooks?.takeIf { it.key == key && it.valid() }
+        }
+
         @JavascriptInterface
-        fun onGenerationHooksResult(seq: Long, jsonRes: String) {
-            try {
-                pendingGenHooks.remove(seq)?.complete(jsonRes)
-            } catch (e: Exception) {
-                appendLog("error", "[gen-hooks] onGenerationHooksResult failed: ${e.message}")
-            }
+        fun generationListeners(key: String, active: Boolean) {
+            hooks(key)?.listening = active
+        }
+
+        @JavascriptInterface
+        fun releaseGenerationHooks(key: String) {
+            hooks(key)?.close()
+        }
+
+        @JavascriptInterface
+        fun readGenerationHook(key: String, id: String): String? = hooks(key)?.read(id)
+
+        @JavascriptInterface
+        fun generationHookActive(key: String, id: String): Boolean = hooks(key)?.active(id) == true
+
+        @JavascriptInterface
+        fun onGenerationHooksResult(key: String, id: String, result: String) {
+            hooks(key)?.complete(id, result)
         }
 
         /** 动态注入提示词异步 filter 求值完成回调（JS → Kotlin）。 */

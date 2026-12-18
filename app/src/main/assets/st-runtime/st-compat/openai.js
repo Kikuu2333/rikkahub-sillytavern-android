@@ -267,7 +267,8 @@ export async function sendOpenAIRequest(type = 'normal', messages = [], signal =
         if (ctx.eventSource && typeof ctx.eventSource.emit === 'function') {
             const eventTypes = ctx.eventTypes || ctx.event_types || {};
             const evt = eventTypes.CHAT_COMPLETION_SETTINGS_READY || 'chat_completion_settings_ready';
-            await ctx.eventSource.emit(evt, generate_data);
+            if (ctx.eventSource.emitJsSettings) await ctx.eventSource.emitJsSettings(generate_data);
+            else await ctx.eventSource.emit(evt, generate_data);
         }
     } catch (_e) { /* noop */ }
 

@@ -154,6 +154,7 @@ import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.regex.getStRegexed
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
+import me.rerere.rikkahub.data.st.runtime.GenerationHooks
 import me.rerere.rikkahub.data.st.runtime.TavernEvents
 import me.rerere.rikkahub.data.st.runtime.TavernOperation
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
@@ -1374,6 +1375,7 @@ class ChatService(
                         )
                     },
                     conversationId = conversationId,
+                    generationHooks = events.hooks,
                     generationType = GenerationType.CONTINUE,
                 )
                 if (continuation.isBlank()) return@launch
@@ -1419,6 +1421,7 @@ class ChatService(
      * extraInstruction 作为补充系统提示词（官方 quiet_prompt）。
      */
     fun impersonateDraft(conversationId: Uuid, extraInstruction: String?, onDraft: (String) -> Unit) {
+        val hooks = TavernEvents.operation(conversationId).hooks
         val session = sessionManager.getOrCreate(conversationId)
         val previousJob = session.getJob()
         previousJob?.cancel()
@@ -1466,6 +1469,7 @@ class ChatService(
                     promptRole = MessageRole.USER,
                     history = draftHistory,
                     conversationId = conversationId,
+                    generationHooks = hooks,
                     generationType = GenerationType.IMPERSONATE,
                     // 官方 onProgressStreaming：结果流式写入输入框（sendTextarea.value = processedText）
                     onChunk = { text, _ ->
@@ -1698,6 +1702,7 @@ class ChatService(
                 model = model,
                 generationType = generationType,
                 processingStatus = session.processingStatus,
+                generationHooks = events.hooks,
                 onFinalReply = events::terminal,
                 messages = generationMessages,
                 assistant = assistant,
@@ -2051,6 +2056,7 @@ class ChatService(
         conversation: Conversation,
         messages: List<UIMessage>,
         maxSteps: Int = 8,
+        generationHooks: GenerationHooks? = null,
         onFinalReply: (UIMessage) -> Unit = {},
     ): Flow<GenerationChunk> {
         return flow {
@@ -2074,6 +2080,7 @@ class ChatService(
                     messages = messages,
                     assistant = assistant,
                     maxSteps = maxSteps,
+                    generationHooks = generationHooks,
                     onFinalReply = onFinalReply,
                     conversationSystemPrompt = conversation.customSystemPrompt,
                     conversationModeInjectionIds = conversation.modeInjectionIds,
@@ -2386,6 +2393,7 @@ class ChatService(
         promptRole: MessageRole = MessageRole.USER,
         extraSystemMessages: List<UIMessage> = emptyList(),
         maxTokensOverride: Int? = null,
+        generationHooks: GenerationHooks? = null,
         onChunk: ((String, List<UIMessagePart>?) -> Unit)? = null,
     ): String {
         val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
@@ -2426,6 +2434,7 @@ class ChatService(
         // 会话级绑定：只有传了会话 id 才按会话读取，否则留空走角色卡
         val boundConversation = conversationId?.let { conversationRepo.getConversationById(it) }
         generationLoop.generateText(
+            generationHooks = generationHooks,
             settings = settings,
             model = model,
             messages = messages,

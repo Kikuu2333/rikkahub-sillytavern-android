@@ -335,6 +335,7 @@ class ProactiveMessageRunner(
                     conversation = conversation,
                     messages = requestMessages,
                     maxSteps = MAX_TOOL_STEPS,
+                    generationHooks = operation.hooks,
                     onFinalReply = { terminal = it.id },
                 ).collect { chunk ->
                     when (chunk) {

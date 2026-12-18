@@ -1,0 +1,116 @@
+package me.rerere.rikkahub.data.st.runtime
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.UIMessage
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
+
+internal enum class HookStatus {
+    UNAVAILABLE, NO_LISTENERS, UNCHANGED, MODIFIED, INVALID, LISTENER_ERROR, BRIDGE_ERROR,
+    TIMEOUT, STALE, ABORTED, CANCELLED,
+}
+
+internal data class HookRequest(val messages: List<UIMessage>, val params: TextGenerationParams)
+internal data class HookResult(val status: HookStatus, val request: HookRequest)
+
+/** One main-host document AND one ready chat run. A logical generation captures this object once. */
+class GenerationHooks internal constructor(
+    internal val key: String,
+    private val owner: RuntimeBinding,
+    private val current: () -> Boolean,
+    private val dispatch: (String) -> Boolean,
+    private val timeoutMs: Long = 5_000,
+) {
+    private class Pending(val payload: String) {
+        val started = TimeSource.Monotonic.markNow()
+        val reply = CompletableDeferred<String>()
+    }
+
+    private val pending = ConcurrentHashMap<String, Pending>()
+    @Volatile private var closed = false
+    @Volatile internal var listening: Boolean? = null
+
+    internal fun valid() = !closed && current()
+    internal fun active(id: String) = valid() && pending[id]?.let {
+        it.reply.isActive && it.started.elapsedNow().inWholeMilliseconds < timeoutMs
+    } == true
+    internal fun read(id: String): String? = pending[id]?.takeIf { active(id) }?.payload
+    internal val size get() = pending.size
+
+    internal fun complete(id: String, result: String) {
+        if (active(id)) pending[id]?.reply?.complete(result)
+    }
+
+    internal fun close() {
+        closed = true
+        pending.values.forEach { it.reply.complete("STALE") }
+        pending.clear()
+    }
+
+    internal fun abortAll() {
+        pending.values.forEach { it.reply.complete("ABORTED") }
+    }
+
+    internal suspend fun runGenerationHooks(
+        original: HookRequest,
+        assistant: String,
+        stream: Boolean,
+        type: String,
+        redactions: List<String>,
+    ): HookResult {
+        currentCoroutineContext().ensureActive()
+        fun fallback(status: HookStatus) = HookResult(status, original)
+        if (!valid() || owner.chatId == null || owner.chatId != original.params.sessionId ||
+            owner.assistantId != assistant
+        ) return fallback(HookStatus.STALE)
+        when (listening) {
+            null -> return fallback(HookStatus.UNAVAILABLE)
+            false -> return fallback(HookStatus.NO_LISTENERS)
+            true -> Unit
+        }
+        val id = Uuid.random().toString()
+        val projection = GenerationHookProjection(original, redactions)
+        val task = Pending(projection.encode(stream, type))
+        currentCoroutineContext().ensureActive()
+        pending[id] = task
+        try {
+            if (!valid()) return fallback(HookStatus.STALE)
+            val result = withTimeoutOrNull(timeoutMs) {
+                if (!dispatch(id)) return@withTimeoutOrNull "BRIDGE_ERROR"
+                task.reply.await()
+            } ?: run {
+                // A completed abort wins even if the waiting dispatcher woke past its deadline.
+                task.reply.complete("TIMEOUT")
+                task.reply.await()
+            }
+            if (result == "ABORTED") return fallback(HookStatus.ABORTED)
+            if (!valid()) return fallback(HookStatus.STALE)
+            when (result) {
+                "TIMEOUT", "STALE", "INVALID", "NO_LISTENERS", "LISTENER_ERROR", "BRIDGE_ERROR" ->
+                    return fallback(HookStatus.valueOf(result))
+            }
+            val updated = try {
+                projection.apply(result)
+            } catch (e: IllegalArgumentException) {
+                return fallback(HookStatus.INVALID)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!valid()) return fallback(HookStatus.STALE)
+            return if (updated == original) fallback(HookStatus.UNCHANGED)
+            else HookResult(HookStatus.MODIFIED, updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return fallback(HookStatus.BRIDGE_ERROR)
+        } finally {
+            pending.remove(id)
+            task.reply.cancel()
+        }
+    }
+}
