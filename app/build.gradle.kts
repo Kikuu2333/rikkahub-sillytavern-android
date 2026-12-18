@@ -301,7 +301,7 @@ android {
     buildTypes {
         release {
             if (hdP1) {
-                applicationIdSuffix = ".mvu"
+                applicationIdSuffix = ".debug"
                 signingConfig = null
             } else {
                 signingConfig = signingConfigs.getByName("release")
