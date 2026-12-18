@@ -4,8 +4,8 @@
 
 | 组 | 业务基线 | 分支与已注册 workflow | 包名（共同前缀 me.rerere.rikkahub.huadeng） |
 |---|---|---|---|
-| MVU | 243d5c708ec894932943b8d8c82ad94c25d46560 | test/mvu-release · mvu-debug.yml | .mvu · 华灯 MVU |
-| Baseline | dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158 | test/mvu-baseline-release · mvu-baseline.yml | .baseline.release · 华灯 Baseline Release |
+| MVU | 243d5c708ec894932943b8d8c82ad94c25d46560 | test/mvu-release · mvu-debug.yml | .debug · 华灯 MVU |
+| Baseline | dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158 | test/mvu-baseline-release · mvu-baseline.yml | .baseline · 华灯 Baseline Release |
 
 ## 构建与证据
 
@@ -14,10 +14,18 @@
 - 测试 Release 的资源覆盖仅改名称和设置 → 关于 → 版本文案。业务 SHA、实际构建 SHA 和 UTC 开始时间也见 source.log。先构建无签名 APK，再由单独签名步骤解码和检查 MVU_DEBUG_KEYSTORE_BASE64，退出即清理。唯一证书 SHA-256 为 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774。只上传验证成功的 APK。日志含签名方案、包信息、资源比对、裁剪、R8 mapping 与优化后 DEX 检查。
 - 上游 baselineprofile 模块要求连接设备。CI 复用仓库 profile 文本和依赖输入，不运行设备采集。区分文本输入、构建日志中 profile 任务、APK 内 assets/dexopt/baseline.prof 和 .profm、安装后的 ART 编译状态。打包成功不能证明已应用或具体规则覆盖率。DEX 检查也不能代替 WebView 调用、Room 实际写入或 JNI 加载。
 
+## HD-P1A 覆盖安装修订
+
+本版取代先前并装方案。个人版后续沿用 .debug 和同一项目证书，正式升级时版本代码保持单调，本次与 Debug 同为 254。旧 .mvu 和 .baseline.release 是不同沙箱，不能用本次 APK 继承其中数据。原 Debug 分支、产物均保留。默认下载原 Debug 校验已记录的 SHA-256 和签名，再比较最终清单、Provider 及 DEX 数据标识。归档过期后可显式取消 compare_debug，此时没有旧 APK 验证证据。
+
+同一 Android 用户下正常更新保留 UID、应用私有目录、外部专属目录和 Keystore 命名空间。两组分别与原 Debug 的生产目录及 schemas 一致。rikka_hub 为 Room v34，identityHash 为 22de108f89f9fcd4880cc27f032991cf，无版本迁移。settings、plugin_settings、st_runtime/vars.json 和浏览器 browser_login_vault 的 AES-GCM 别名 rikkahub_browser_login 没有按构建类型改名。未发现按 DEBUG 分流存储的实现。不可调试会限制 run-as。静态检查不能证明已有密文一定可读或 WebView 会话不会失效。
+
+先保存原 Debug APK 和可用备份。按下面流程记录两组 Debug，等待保存并退出，再分别在原用户安装对应 Release，确认系统显示更新。若提示卸载或删除数据，取消并保留错误。关于页核对新 SHA，先核对原角色、设置、历史聊天、附件、已保存登录及变量，再测试。必要时同包同证同版本覆盖回对应 Debug，不能撤销期间的数据写入。不要套用于未来更高数据库版本，项目存在降级破坏性重建路径。
+
 ## HD-P1B 最小真机复核
 
 1. 已有 Baseline Debug（.baseline，67b7c791）和 MVU Debug（.debug，87cc20f1）各与同源 Release 比较，再横比两个 Release。社区包仅旁观。用同机、同 WebView 版本、同设置与 COMPAT、同实验卡和聊天副本。保留原数据。记录首次启动、缓存、温度及省电模式。预热一次，随后强停再启动计冷启，回桌面再开记热启。
-2. 每组记冷启到可点、开卡到就绪时间。普通和长聊天各连续滑三屏，切 A→B→A，打开同一复杂 HTML 卡，切两次已有 Swipe。记顺滑 / 偶顿 / 明显卡 / 无响应。只对可疑差异逆序复测。应用数据、包名、编译历史和缓存独立，首次导入不计入稳定对比。
+2. 每组记冷启到可点、开卡到就绪时间。普通和长聊天各连续滑三屏，切 A→B→A，打开同一复杂 HTML 卡，切两次已有 Swipe。记顺滑 / 偶顿 / 明显卡 / 无响应。同组复用原数据，不重新导入。更新后首次启动单列，再同样预热并复测。缓存、ART 重编译与先后顺序会影响结果。
 3. 两个 Release 都看普通消息、卡片交互、存档重开，与各自 Debug 比。MVU 组用已验实验卡查第 0 楼初值和 Schema，做一次有效的 +1 回复，确认自动更新一次、切 Swipe 不串值、强停重开已保存会话仍读到原值。记录异常楼层。Baseline 仅记原行为，不要求具备 F01–F04。
 4. 可选，在相同窗口前后执行 `adb shell dumpsys gfxinfo <包名> reset`、`adb shell dumpsys gfxinfo <包名> framestats` 和 `adb shell dumpsys meminfo <包名>`。比较总帧、慢帧比例、PSS 和可用的 WebViews 计数。停留同样时间再采一次。仅在复现时看 TavernRuntime 的 aux registered/unregistered 与 boot 日志，区分其他辅助视图、池键、实例和渲染进程。避免分享原始聊天、令牌和整份日志。
 

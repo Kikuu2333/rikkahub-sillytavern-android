@@ -39,6 +39,39 @@ assert "native-code: 'arm64-v8a'" in badging.splitlines()
 assert "application-label:'" + env["EXPECTED_LABEL"] + "'" in badging.splitlines()
 print(env["EXPECTED_ID"], env["EXPECTED_LABEL"], "3.3.2 (254) min26 target37 arm64-v8a debuggable=false")
 
+def authorities(application):
+    return {a for provider in application.findall("provider")
+            for a in provider.get(android + "authorities", "").split(";") if a}
+
+
+expected = {env["EXPECTED_ID"] + suffix for suffix in (".fileprovider", ".documents", ".androidx-startup")}
+print("Release authorities", sorted(authorities(app)))
+assert expected <= authorities(app)
+assert not manifest.get(android + "sharedUserId")
+if Path("debug-manifest.xml").exists():
+    previous = ET.parse("debug-manifest.xml").getroot()
+    for field in ("package", android + "versionCode", android + "versionName", android + "sharedUserId"):
+        assert previous.get(field) == manifest.get(field), field
+    old_app = previous.find("application")
+    assert old_app.get(android + "debuggable") == "true"
+    print("Debug authorities", sorted(authorities(old_app)))
+    assert authorities(old_app) <= authorities(app)
+    for field in ("defaultToDeviceProtectedStorage", "directBootAware"):
+        assert old_app.get(android + field, "false") == app.get(android + field, "false")
+    for path in ("previous/app-debug.apk", "app-release.apk"):
+        with ZipFile(path) as package:
+            markers = {b"22de108f89f9fcd4880cc27f032991cf", b"rikka_hub", b"rikkahub_browser_login",
+                       b"browser_login_vault", b"AndroidKeyStore"}
+            for name in package.namelist():
+                if re.fullmatch(r"classes\d*\.dex", name):
+                    data = package.read(name)
+                    markers = {key for key in markers if key not in data}
+            assert not markers, (path, markers)
+            print(path, "Room v34 identity, DB name and LoginVault markers present")
+    print("PASS Debug to Release static update checks")
+else:
+    print("Archived Debug comparison not requested")
+
 build = Path("build.log").read_text()
 for task in ("(?:minify|optimize)ReleaseWithR8", "stripChaquopyTests", "packageRelease"):
     match = re.search(rf"^> Task :app:{task}\s*$", build, re.M)
@@ -73,7 +106,7 @@ with ZipFile(apk) as z:
         print(folder, len(entries), "byte-identical")
     required = ["st-runtime/runtime.js", "st-runtime/shims/event-shims.js", "st-runtime/shims/lorebook-shims.js",
                 "st-runtime/mvu/bundle.js", "webui/app.js"]
-    if env["EXPECTED_ID"].endswith(".mvu"):
+    if env["EXPECTED_ID"].endswith(".debug"):
         required += ["st-runtime/shims/message-data.js", "st-runtime/shims/native-events.js"]
     for name in required:
         data = z.read("assets/" + name)

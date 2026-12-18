@@ -301,7 +301,7 @@ android {
     buildTypes {
         release {
             if (hdP1) {
-                applicationIdSuffix = ".baseline.release"
+                applicationIdSuffix = ".baseline"
                 signingConfig = null
             } else {
                 signingConfig = signingConfigs.getByName("release")

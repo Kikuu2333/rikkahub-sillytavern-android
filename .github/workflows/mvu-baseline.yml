@@ -9,9 +9,14 @@ on:
         type: string
         required: true
         default: HD-P1A
+      compare_debug:
+        description: Compare archived HD-G Debug APK (disable after artifact expiry)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -23,7 +28,7 @@ jobs:
         shell: bash
     env:
       SOURCE_SHA: dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158
-      EXPECTED_ID: me.rerere.rikkahub.huadeng.baseline.release
+      EXPECTED_ID: me.rerere.rikkahub.huadeng.baseline
       EXPECTED_LABEL: 华灯 Baseline Release
       BUILD_TOOLS_VERSION: '36.0.0' # AGP 9.4 default
     steps:
@@ -37,6 +42,7 @@ jobs:
         run: |
           test "$GITHUB_REF" = refs/heads/test/mvu-baseline-release
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code --stat 67b7c791e8cabb87c98b9f314bf0466343844c32 HEAD -- '*/src/main/**' app/schemas
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           git diff --exit-code --stat "$SOURCE_SHA" HEAD -- . \
             ':(exclude).github/workflows/mvu-baseline.yml' \
@@ -112,6 +118,23 @@ jobs:
             ./gradlew --version
           } 2>&1 | tee -a source.log
           python build-tools/hd-p1/identity.py
+
+      - name: Fetch original Debug for upgrade comparison
+        if: inputs.compare_debug
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49539264041
+          name: HD-G2A.3-mvu-baseline-67b7c791e8ca
+          path: previous
+      - name: Authenticate original Debug
+        if: inputs.compare_debug
+        run: |
+          echo "7fbdd8e93df9521a017412213a8aad9b3589365f99a0295b5746b08c9edc7bbb  previous/app-debug.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify --verbose --print-certs previous/app-debug.apk > debug-signer.log
+          grep -Fxi "Signer #1 certificate SHA-256 digest: $(cat gradle/mvu-debug-certificate.sha256)" debug-signer.log
+          grep -Fx 'Number of signers: 1' debug-signer.log
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print previous/app-debug.apk > debug-manifest.xml
 
       - name: Assemble optimized unsigned Release
         run: |
@@ -191,6 +214,8 @@ jobs:
             apk-badging.log
             signer.log
             manifest.xml
+            debug-manifest.xml
+            debug-signer.log
             app/build/outputs/mapping/release/*.txt
 
       - name: Upload verified APK
