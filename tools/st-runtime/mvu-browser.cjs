@@ -43,6 +43,7 @@ async function run(page, jvm) {
         const chat = rpc('chat');
         window.RikkaBridge = {
             getActiveConversationId: () => chat,
+            generationListeners(key, active) { window.hooks = { key, active }; },
             getRuntimeGeneration: () => '1',
             getCharacterJson: () => JSON.stringify({ name: 'Assistant' }),
             emitEvent(name, value) {
@@ -59,6 +60,7 @@ async function run(page, jvm) {
     await page.goto(origin + '/st-runtime/index.html');
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));
+    if (process.argv.includes('--f05')) return require('./f05/provider.cjs')(page);
     const result = await page.evaluate(async ({ before, lab }) => {
         const bus = SillyTavern.getContext().eventSource;
         const listeners = bus.events.message_received.length;
