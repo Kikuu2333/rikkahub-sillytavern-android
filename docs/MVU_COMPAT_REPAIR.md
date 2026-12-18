@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**2026-12-18 · HD-3A 候选**　只修 F05，待独立审查。[专项记录、验收矩阵及复跑方法](HD_3A.md)。本地 OpenAI 兼容端点已捕获流式和非流式改写。Android 工程编译受既有签名检查阻断，未构建 APK，未开始 F06。
+
 **2026-12-18 · HD-P1C 正式收尾**　HD-P1 的 Release 构建和 MVU 核心真机复验通过，独立审查已确认实际 Actions 日志及分支差异；PERF-01 在 Release 显著缓解，停止主动调查，PERF-02 保留观察。后续个人验收默认使用同包同证 Release 覆盖安装。固定业务基线不变，下一阶段 HD-3A / F05，详见第 5、6、8 节。本次仅更新开发记录，不构建 APK、不改业务代码。
 
 **HD-G3D 正式收尾**　HD-G3C 独立人工审查通过。F04 在 COMPAT 核心功能及已验证的原生事件范围内通过验收。正式分支快进保留 HD-2B.2 和调查历史，仅追加验收记录。T06、T07、T11、T12 部分通过，详见第 5 节。保留以下各轮交接时的原始结论。
@@ -41,7 +43,7 @@
 | F02 | 代码审查通过，HD-G1 人工确认监听及常规切换，极端场景待补测 | 为 F04 提供会话就绪约定 |
 | F03 | HD-G2 在已测范围内通过，极端竞争和异常恢复待综合验收 | F04 自动更新依赖可靠写回 |
 | F04 | HD-G3D 正式通过，限 COMPAT 核心功能及已验证原生事件，未验项见第 5 节 | F02、F03 |
-| F05 | 原生生成 Hook 未接线，待修 | F02 的会话校验 |
+| F05 | [HD-3A 候选已接线，待独立审查](HD_3A.md) | F02 会话校验与 F04 接收端 |
 | F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
 | F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
 | F08 | 总开关已修，层级行为待修 | F10 需确认规则的执行层 |
@@ -175,9 +177,11 @@ digest 为旧会话数组经 Kotlin JsonArray.toString() 紧凑序列化后 UTF-
 ### F05 · 生成前 Hook
 
 - **历史**　离屏监听器未收到 `chat_completion_settings_ready`。
-- **源码及状态**　**已确认，待修。** `TavernRuntimeManager.runGenerationHooks`、JS 回调及默认 15 秒超时均存在，普通 `GenerationLoop` 未调用，也未消费返回。JS `sendOpenAIRequest` 另有事件链，事件收到它实际发送的 `generate_data`。现有宿主 Hook 回传的扁平文本形状不能完整表达原生多模态/工具消息。 [Kotlin 桥 L2251][hookKotlin] · [JS Hook L2769][hookJS] · [原生最终请求][loopInput] · [JS OpenAI][jsOpenAI]
-- **依赖与拟修**　复用 F02 的就绪及会话校验。置于最终请求发送前，保持工具和非文本 parts，明确等待、低开销直通、返回改写与取消语义。可与 F06 分开验证。
+- **起点源码**　 `TavernRuntimeManager.runGenerationHooks`、JS 回调及默认 15 秒超时均存在，普通 `GenerationLoop` 未调用，也未消费返回。JS `sendOpenAIRequest` 另有事件链，事件收到它实际发送的 `generate_data`。现有宿主 Hook 回传的扁平文本形状不能完整表达原生多模态/工具消息。 [Kotlin 桥 L2251][hookKotlin] · [JS Hook L2769][hookJS] · [原生最终请求][loopInput] · [JS OpenAI][jsOpenAI]
+- **原计划**　复用 F02 的就绪及会话校验。置于最终请求发送前，保持工具和非文本 parts，明确等待、低开销直通、返回改写与取消语义。可与 F06 分开验证。
 - **验收**　捕获请求，确认事件改写被 Provider 消费。验证无监听、错误、超时、迟到回调、取消、工具多步及非文本内容。
+
+- **HD-3A 候选**　生成所属的 Host 和代次在操作开始时绑定。每个模型步骤完成输入转换后等待三阶段监听，按临时身份校验有效改写，再转义、遮蔽调试快照并交给 Provider。扫描前拦截器不在此处补发。详见[支持边界与测试证据](HD_3A.md)。
 
 ### F06 · 动态提示词注入
 
@@ -608,6 +612,11 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 后续默认在独立测试分支构建优化 Release（debuggable=false），沿用个人包名 `me.rerere.rikkahub.huadeng.debug`、固定签名 Secret 名 `MVU_DEBUG_KEYSTORE_BASE64`、证书 SHA-256 `6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774`。默认同 Android 用户正常覆盖更新，保留 API 设置、角色卡、世界书、历史及变量；若要求卸载或清数据则停止。Baseline 使用 `me.rerere.rikkahub.huadeng.baseline`，仅专项对照使用。保留原 Debug 和 Release 分支；不将构建专用改动合入正式业务分支，不改变官方构建安全检查、插件解密算法或签名机制。后续构建继续校验来源、证书、版本代码、DEX、资源及升级兼容条件；独立签名不保证官方加密插件兼容。
 - 上游观察：2026-12-18 核对 huadeng HEAD `f21971d54c7ecdc100e05f8b823d46f1be01118d`，较固定基线新增 12 提交，含 NovelAI、自定义思考标签、构建校验和主动消息缓存修复；原生 GenerationLoop 仍未接入 F05。按用户授权保持固定基线，不合并上游；HD-3 完成后评估同步必要性，HD-6 前核查届时上游。未执行合并试验。
 
+### HD-3A · 2026-12-18 F05 候选
+
+- 从 `6697d9d41170969ee858492ea4856b7b2e00f128` 建立 [review/hd-3a](https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/review/hd-3a)。旧版探针 `950ea346605ecd64bfd4889ec11e5d3381f954a1`，业务 `7e6dccdee8a889c5e72a1bc8500bf3fbec405068`，测试及验证 HEAD `fdae29f92eff0d50b15c9cc061c11f3eb09e8a26`。交付 HEAD 仅再追加本次文档，见 `git log -1 --format=%H -- docs/HD_3A.md`。
+- Node 116/116、独立 Kotlin 60/60、Chromium 真实 MVU 及本地 HTTP 请求捕获通过。生产生成循环验证改写、重试、工具和取消。桥接替身及外围隔离范围详见[HD-3A 专项记录](HD_3A.md)。Gradle 在签名因子检查失败，完整应用、WebView 和真机未验收。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示项目任务中明确授权的约束。「待确认」为尚未选定的设计提议。各阶段的人工批准及证据边界见第 5、7 节。
@@ -618,7 +627,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 事件来源与载荷 | HD-1B 已按要求保留本地对象事件并使用标准字符串 ID。HD-2B 的保存和生成边界见第 5 节 | 仅观察 UI 重组或流式文本无法可靠表达并发、取消、终态与跨会话身份。 |
 | Swipe 写回 | HD-G2 核心验收通过，原生分支对象为权威，按会话、节点和分支 UUID 定向提交，版本冲突拒绝 | 全量替换易覆盖其他分支。消息与独立会话变量保留现有作用域。 |
 | 同作用域变量 | 待确认，建议用现有存储适配及兼容迁移 | 直接合并所有作用域会使同名变量冲突，且可能改变已保存数据的含义。 |
-| 生成 Hook 与注入 | HD-3A 方案获用户认可，F05 在最终请求发送前接线，F06 独立处理扫描和插入；具体适配契约待源码验证 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
+| 生成 Hook 与注入 | [HD-3A 候选](HD_3A.md) 在输入转换后、XML 转义前处理 F05，F06 留待独立处理扫描和插入 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
 | 个人验收构建 | HD-P1C 已确认，默认独立优化 Release、同包同证覆盖安装 | 保留正式业务分支及官方安全机制，Debug/Baseline 用于专项诊断。 |
 | PR 与内部文档 | 用户已明确，阶段变更保持便于审查，由人工决定文档是否进入上游 PR | 避免在业务修复 PR 默认带入内部交接记录。 |
 
@@ -650,6 +659,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | HD-G3C | G3-P04 整页脚本上下文调查 | 从 69ed62051 建立 review/hd-g3c，测试 367019a27，详见专项调查 | 仅推送调查分支，等待独立审查 |
 | HD-G3D | HD-G3C 人工审查通过，F04 在限定范围内正式验收 | 正式分支快进至 f0d47268d，验收记录单独提交 | 保留部分通过项与遗留问题，等待人工审查 |
 | 2026-12-18 · HD-P1C | 用户授权纯文档收尾；独立核查两组 Release 构建日志、分支差异并登记用户真机结果 | 本次提交仅修改 docs/MVU_COMPAT_REPAIR.md，沿用既有回归；未重新构建或执行测试 | HD-P1 结束，PERF-02 保留观察；下一阶段 HD-3A/F05，保持固定上游基线 |
+| 2026-12-18 · HD-3A | F05 生成前 Hook 候选 | 旧探针 950ea3466、业务 7e6dccdee、测试 fdae29f92，见第 5 节 | 仅 review/hd-3a，等待独立审查 |
 
 ## 8. 维护与续接
 
@@ -659,7 +669,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G3 和 HD-P1 已收尾，保留审查和构建分支。下一阶段 HD-3A/F05 从 HD-P1C 正式文档提交建立独立 review/hd-3a 候选分支；优先以确定性 Provider 捕获实际请求验证，先独立代码审查、后 Release 真机复验，不提前开展 F06。业务开发由 Codex 按独立任务提示词实施。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3 和 HD-P1 已收尾，保留审查和构建分支。HD-3A/F05 候选已在 review/hd-3a 完成自动化验证。等待 ChatGPT 独立审查实际提交后决定修订或进入 HD-G4 Release 真机复验。不合并正式分支，不提前开展 F06。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
