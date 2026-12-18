@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**2026-12-19 · HD-G4C 正式收尾**　F05 在第 5 节记录的范围内正式接受，HD-G4 结束。业务提交 `9310d86d8882564f7f1a7219f7fe62b421dd5793`。G4-T02 普通生成通过，渲染及性能仅部分通过。内嵌面板及 PERF-02 转 HD-P2A 独立调查。以下按阶段保留当时的结论。
+
 **HD-3A.1 · 第一轮审查修订**　在 `73d34b5a5` 上追加，等待第二轮独立审查。[复现、修订及边界](HD_3A.md)。并发快照中的 once 从执行两次降至一次。合成插件宏替换后原先会在 JS 包中暴露，现按来源 UUID 同步保护 Hook 和调试缓存。两种 HTTP 请求均保留插件语义。来源失效时整步遮蔽，无法识别将变形片段移至其他既有 UUID 并保留原来源的转换器。
 
 **2026-12-18 · HD-3A 候选**　只修 F05，待独立审查。[专项记录、验收矩阵及复跑方法](HD_3A.md)。本地 OpenAI 兼容端点已捕获流式和非流式改写。Android 工程编译受既有签名检查阻断，未构建 APK，未开始 F06。
@@ -45,7 +47,7 @@
 | F02 | 代码审查通过，HD-G1 人工确认监听及常规切换，极端场景待补测 | 为 F04 提供会话就绪约定 |
 | F03 | HD-G2 在已测范围内通过，极端竞争和异常恢复待综合验收 | F04 自动更新依赖可靠写回 |
 | F04 | HD-G3D 正式通过，限 COMPAT 核心功能及已验证原生事件，未验项见第 5 节 | F02、F03 |
-| F05 | [HD-3A 候选已接线，待独立审查](HD_3A.md) | F02 会话校验与 F04 接收端 |
+| F05 | [HD-G4C 已正式接受，范围见第 5 节及专项记录](HD_3A.md) | F02 会话校验与 F04 接收端 |
 | F06 | 普通生成缺注入消费，待修 | 扫描阶段早于 F05 |
 | F07 | 同作用域存储分裂已确认，待修 | 为 F09、F10 明确读写行为 |
 | F08 | 总开关已修，层级行为待修 | F10 需确认规则的执行层 |
@@ -183,7 +185,7 @@ digest 为旧会话数组经 Kotlin JsonArray.toString() 紧凑序列化后 UTF-
 - **原计划**　复用 F02 的就绪及会话校验。置于最终请求发送前，保持工具和非文本 parts，明确等待、低开销直通、返回改写与取消语义。可与 F06 分开验证。
 - **验收**　捕获请求，确认事件改写被 Provider 消费。验证无监听、错误、超时、迟到回调、取消、工具多步及非文本内容。
 
-- **HD-3A 候选**　生成所属的 Host 和代次在操作开始时绑定。每个模型步骤完成输入转换后等待三阶段监听，按临时身份校验有效改写，再转义、遮蔽调试快照并交给 Provider。扫描前拦截器不在此处补发。详见[支持边界与测试证据](HD_3A.md)。
+- **HD-3A 实现，HD-G4C 已验收**　生成所属的 Host 和代次在操作开始时绑定。每个模型步骤完成输入转换后等待三阶段监听，按临时身份校验有效改写，再转义、遮蔽调试快照并交给 Provider。扫描前拦截器不在此处补发。详见[支持边界与测试证据](HD_3A.md)。
 
 ### F06 · 动态提示词注入
 
@@ -619,6 +621,35 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 从 `6697d9d41170969ee858492ea4856b7b2e00f128` 建立 [review/hd-3a](https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/review/hd-3a)。旧版探针 `950ea346605ecd64bfd4889ec11e5d3381f954a1`，业务 `7e6dccdee8a889c5e72a1bc8500bf3fbec405068`，测试及验证 HEAD `fdae29f92eff0d50b15c9cc061c11f3eb09e8a26`。交付 HEAD 仅再追加本次文档，见 `git log -1 --format=%H -- docs/HD_3A.md`。
 - Node 116/116、独立 Kotlin 60/60、Chromium 真实 MVU 及本地 HTTP 请求捕获通过。生产生成循环验证改写、重试、工具和取消。桥接替身及外围隔离范围详见[HD-3A 专项记录](HD_3A.md)。Gradle 在签名因子检查失败，完整应用、WebView 和真机未验收。
 
+### HD-G4C · 2026-12-19 F05 正式验收
+
+HD-3A.1 已通过两轮独立代码审查，HD-G4A 已通过独立产物审查。根据用户提供的 HD-G4B 真机结果及收尾授权，在以下范围正式接受 F05，HD-G4 结束。`fix/mvu-compat` 从 `6697d9d41170969ee858492ea4856b7b2e00f128` 快进至 `review/hd-3a` 的 `9310d86d8882564f7f1a7219f7fe62b421dd5793`，再单独登记验收。构建提交不进入正式分支，保留候选、构建和对照分支。固定上游仍为 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158`。
+
+- [HD-G4A Release](https://github.com/Kikuu2333/rikkahub-sillytavern-android/blob/06c62a9e32b82ef63871d205edaaf9abb81a44c1/docs/HD_G4A.md) · [Run 50316680186 / Job 155208481324](https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/50316680186/job/155208481324) · APK SHA-256 `9fad1b66fbeb35a10087cb7400b84d638d42bfc1d290ac9d57fc1b4548bd24d7`。
+- 2026-12-19 覆盖安装成功，关于页标识正确，原有数据及变量保留。实验会话 `f0e32abb-3883-45bf-b1c8-ca53fc962b29`。用户真机日志摘录如下。
+
+```text
+00:19:08.081 js_result counts=[0,0,1,1,2,2,3,3,4,4,5]
+00:21:51.905 js_result installed=true
+00:22:22.154 [G4] SYNC beforePlaceholders=5
+00:22:22.459 [G4] ASYNC afterPlaceholders=0
+00:22:23.183 [event] message_received id=12
+00:23:09.755 js_result counts=[0,0,1,1,2,2,3,3,4,4,5,5,6]
+00:23:23.152 [G4] ABORT
+00:23:57.581 [G4] CANCEL_WAIT_START
+00:24:01.083 [G4] CANCEL_WAIT_END
+00:24:16.251 js_result cleaned=true counts=[0,0,1,1,2,2,3,3,4,4,5,5,6,6,6]
+00:24:47.081 js_result counts=[0,0,1,1,2,2,3,3,4,4,5,5,6,6,6]
+```
+
+| 验收项 | 证据与边界 |
+| --- | --- |
+| 同步及异步 Hook、请求改写、真实 MVU 历史占位符清理、历史保护 | 占位符 5 → 0，用户确认提示词查看器出现 `G4_ASYNC_731`，原始聊天保留 `G4_INPUT_731`。真机未抓 HTTP，流式及非流式请求改写由 [HD-3A 本地 HTTP 夹具](HD_3A.md) 验证。 |
+| 变量更新与重启持久化、扩展主动中止、用户手动取消 | 用户确认通过。计数 5 → 6，清理后及重启复查末值保持 6。真机未直接计数 Provider 调用，中止零调用依据此前自动化验证。 |
+| G4-T02 | 普通角色卡生成通过。复杂开场白、状态栏等内嵌面板显示异常，全屏可见，退出仍异常。其余未见明显新增性能问题。渲染及性能回归仅部分通过，另行调查，HD-P1 是否已有同症未知。 |
+
+仅接受已验证的生命周期和并发场景。保留 HD-3A.1 P02 限制，任意 Transformer 保留原来源却将变形插件内容传播到另一已有 UUID 时，现有保护无法可靠识别。普通会话两条 `message_received id=1` 相隔约 3 秒，缺完整事件身份与操作对应关系，仅记观察项，不能据此判为 F04 去重回归。PERF-02 仍开放。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示项目任务中明确授权的约束。「待确认」为尚未选定的设计提议。各阶段的人工批准及证据边界见第 5、7 节。
@@ -629,7 +660,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 事件来源与载荷 | HD-1B 已按要求保留本地对象事件并使用标准字符串 ID。HD-2B 的保存和生成边界见第 5 节 | 仅观察 UI 重组或流式文本无法可靠表达并发、取消、终态与跨会话身份。 |
 | Swipe 写回 | HD-G2 核心验收通过，原生分支对象为权威，按会话、节点和分支 UUID 定向提交，版本冲突拒绝 | 全量替换易覆盖其他分支。消息与独立会话变量保留现有作用域。 |
 | 同作用域变量 | 待确认，建议用现有存储适配及兼容迁移 | 直接合并所有作用域会使同名变量冲突，且可能改变已保存数据的含义。 |
-| 生成 Hook 与注入 | [HD-3A 候选](HD_3A.md) 在输入转换后、XML 转义前处理 F05，F06 留待独立处理扫描和插入 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
+| 生成 Hook 与注入 | [HD-3A](HD_3A.md) 在输入转换后、XML 转义前处理 F05，F06 留待独立处理扫描和插入 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
 | 个人验收构建 | HD-P1C 已确认，默认独立优化 Release、同包同证覆盖安装 | 保留正式业务分支及官方安全机制，Debug/Baseline 用于专项诊断。 |
 | PR 与内部文档 | 用户已明确，阶段变更保持便于审查，由人工决定文档是否进入上游 PR | 避免在业务修复 PR 默认带入内部交接记录。 |
 
@@ -663,6 +694,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 2026-12-18 · HD-P1C | 用户授权纯文档收尾；独立核查两组 Release 构建日志、分支差异并登记用户真机结果 | 本次提交仅修改 docs/MVU_COMPAT_REPAIR.md，沿用既有回归；未重新构建或执行测试 | HD-P1 结束，PERF-02 保留观察；下一阶段 HD-3A/F05，保持固定上游基线 |
 | 2026-12-18 · HD-3A | F05 生成前 Hook 候选 | 旧探针 950ea3466、业务 7e6dccdee、测试 fdae29f92，见第 5 节 | 仅 review/hd-3a，等待独立审查 |
 | HD-3A.1 | P01 并发 once、P02 插件遮蔽 | 探针 c428b72a2，业务 e36987c71。Node 118/118、独立 Kotlin 60/60、F05 Chromium + HTTP 和三组 MVU 回归通过 | 仅 review/hd-3a，待第二轮审查 |
+| 2026-12-19 · HD-G4C | F05 两轮审查、独立产物审查及核心真机验收通过 | 正式快进至 9310d86d8 后仅补验收文档，沿用既有自动化和 Release，不重建 | HD-G4 结束，G4-T02 部分通过，详见第 5 节 |
 
 ## 8. 维护与续接
 
@@ -672,7 +704,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G3 和 HD-P1 已收尾，保留审查和构建分支。HD-3A/F05 候选已在 review/hd-3a 完成自动化验证。等待 ChatGPT 第二轮独立审查实际提交后决定修订或进入 HD-G4 Release 真机复验。不合并正式分支，不提前开展 F06。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3、HD-P1、HD-G4 已收尾。保留审查及构建分支。HD-P2A 从本次验收记录提交建立 review/hd-p2a，仅调查内嵌 WebView 及 PERF-02 关联。等待人工审查，不开始 HD-3B/F06。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
