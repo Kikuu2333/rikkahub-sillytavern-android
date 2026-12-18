@@ -27,3 +27,9 @@
 - PERF-02 静态定位以 MVU 源码为准。st-runtime/runtime.js 的 mountCard → mountScriptIframe 会按 id 拆旧重挂，teardownScriptIframe 和整轮清理另有退出路径。检查同一 chat、代次、frame、脚本 id 与 scripts_loaded，区分切换、重挂和同代重复回调。HtmlWebViewBlock 建 Panel 后通过 TavernRuntimeManager.registerAuxWebView 登记弱键，onRelease 可能先 parkContainer。PanelWebViewPool 活跃键上限 16，DetachedPanelWebViewCache 缓存上限 2，淘汰及 PanelMountState 释放时注销和 destroy。两种统计可能重叠。增长本身不足以证明泄漏或重复监听。appendLog 仍异步写应用专属 tavern-runtime.log。可短时用 adb logcat --pid=<PID> -s TavernRuntime:D 过滤，勿长期开启额外事件日志。没有调整生命周期、脚本、节流或日志。
 
 本地已验证 243d5c708ec894932943b8d8c82ad94c25d46560 的 Node 24.22.3 全量 110/110（node --test --test-isolation=none tools/st-runtime/*.test.mjs）。JDK 21、Kotlin 2.4.21 与序列化插件、JUnit 4.13.2 的 RuntimeBindingTest、TavernMessageDataTest、TavernEventsTest 共 50/50，外围 Android Context、Uri、设置及模型使用隔离夹具。两对 app/src/main 与各自 Debug 一致。实际运行证据以对应 HEAD 的 Actions 日志为准。
+
+### 首轮执行与验证器修订
+
+[MVU 50207758601](https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/50207758601) 与 [Baseline 50207764570](https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/50207764570) 均完成 minifyReleaseWithR8、compileReleaseArtProfile、签名与静态资源比对，但 verify.py 第 96 行误要求所有 requirements 归档非空，均未交付。单 ABI 下两组的 common 均移除 4512 项、保留 6562 项，arm64-v8a 归档均移除 0 项、保留 0 项。改为仅在裁剪记录一致时接受空 ABI ZIP，继续校验 CRC、通用归档条数、numpy / pandas 与裁剪结果。归档正反夹具 5/5。DEX 检查追加插件小程序与 Mermaid 桥。未改构建参数、优化规则或 APK 业务实现。
+
+两组 Release 的已提交 Baseline 和 Startup 文本各 59428 行，内容相同，main 的 baseline-prof.txt 为空。Debug 对照 Run 49982519023 / 49539264041 均为相同测试证书，v2 开、v3 关。Release 使用 v2 + v3。此签名方案差异、Python 依赖在线解析、构建时间、包名、存储沙箱、历史使用和系统编译状态应一并记录。
