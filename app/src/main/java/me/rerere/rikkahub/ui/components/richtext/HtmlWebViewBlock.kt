@@ -99,9 +99,9 @@ fun HtmlWebViewBlock(
     val density = LocalDensity.current.density
     val colorScheme = MaterialTheme.colorScheme
     val context = LocalContext.current
-    val screenHeightPx = with(LocalDensity.current) {
-        LocalConfiguration.current.screenHeightDp.dp.roundToPx()
-    }
+    // panel.html uses width=device-width and initial-scale=1. At this scale
+    // window dp maps to CSS px. Physical pixels are only used for the GPU cap.
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
 
     val panelTitle = panelTitleOverride ?: l10n("面板", "Panel")
     val contentHash = remember(html) { html.hashCode() }
@@ -112,6 +112,7 @@ fun HtmlWebViewBlock(
         String.format(Locale.US, "#%06X", 0xFFFFFF and colorScheme.onSurface.toArgb())
     }
 
+    val heightOwner = remember(panelKey) { Any() }
     val mountState = remember(panelKey) {
         DetachedPanelWebViewCache.getMountState(panelKey) ?: PanelMountState()
     }
@@ -219,12 +220,14 @@ fun HtmlWebViewBlock(
                                 ctx = ctx,
                                 key = panelKey,
                                 mountState = mountState,
+                                owner = heightOwner,
                                 onHeight = applyHeight,
                                 onCrash = { localCrashCount += 1 },
                             )
                         },
                         update = { container ->
-                            mountState.submit(html, foregroundHex, panelKey, screenHeightPx)
+                            mountState.submit(html, foregroundHex, panelKey, screenHeightDp)
+                            container.observeOwner(heightOwner, density, screenHeightDp)
                         },
                         onRelease = { container ->
                             TavernPanelLoadScheduler.markDone(panelKey)
@@ -296,11 +299,15 @@ fun HtmlWebViewBlock(
                             ctx = ctx,
                             key = "$panelKey#fullscreen",
                             mountState = fullscreenState,
+                            owner = null,
                             onHeight = {},
                             onCrash = {},
                         )
                     },
-                    update = { fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen") },
+                    update = { container ->
+                        fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")
+                        container.observeOwner(null, density, screenHeightDp)
+                    },
                     onRelease = { fullscreenState.release() },
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -320,7 +327,58 @@ fun HtmlWebViewBlock(
 }
 
 /** 面板容器：不拦截触摸，WebView 拿到完整手势，按钮点击才算"真点击"。 */
-private class PanelContainer(context: Context) : FrameLayout(context) {
+private class PanelContainer(context: Context, private val callbackOwner: Any?) : FrameLayout(context) {
+    // Diagnostic only. Never replace the bridge callback or keep a composition alive.
+    private var currentOwner = callbackOwner
+    private var density = 0f
+    private var windowDp = 0
+    var restored = false
+    private var callbackDensity = 0f
+    private var samples = 0
+    private var lastRaw = 0
+    private var heights = 0
+
+    fun observeOwner(owner: Any?, newDensity: Float, screenDp: Int) {
+        val changed = currentOwner !== owner || windowDp != screenDp || density != newDensity
+        if (callbackDensity == 0f) callbackDensity = newDensity
+        currentOwner = owner
+        windowDp = screenDp
+        density = newDensity
+        if (changed && lastRaw > 0) sample("update")
+    }
+
+    fun observeHeight(raw: Int) {
+        if (raw <= 0) return
+        lastRaw = raw
+        if (heights < 2) {
+            heights++
+            sample("height")
+        }
+    }
+
+    private fun sample(reason: String) {
+        if (samples >= 6 || density <= 0f) return
+        val view = getChildAt(0) as? WebView ?: return
+        samples++
+        val mode = if (callbackOwner == null) "fullscreen" else "inline"
+        val limit = if (callbackOwner == null) "fill" else computePanelHeightConstraint(lastRaw, callbackDensity).first.toString()
+        val prefix = "[P2B] id=${System.identityHashCode(view)} mode=$mode reason=$reason density=$density" +
+            " windowDp=$windowDp raw=$lastRaw limitDp=$limit restored=$restored ownerMatch=${currentOwner === callbackOwner}"
+        runCatching {
+            view.evaluateJavascript(
+                """(function(){
+                    var root=document.getElementById('rikka-panel-root');
+                    return [window.__rikkaViewportHeightPx||0,
+                        parseFloat(document.documentElement.style.getPropertyValue('--rikka-panel-vh'))||0,
+                        devicePixelRatio,innerHeight,root?root.offsetHeight:0];
+                })()""",
+            ) { result ->
+                val geometry = result?.takeIf { it.length <= 96 && it.matches(Regex("""\[[0-9., ]+\]""")) }
+                TavernRuntimeManager.appendLog("debug", "$prefix [injectedCss,vhCss,dpr,inner,root]=$geometry")
+            }
+        }
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = false
 }
 
@@ -329,20 +387,23 @@ private fun createPanelContainer(
     ctx: Context,
     key: String,
     mountState: PanelMountState,
+    owner: Any?,
     onHeight: (Int) -> Unit,
     onCrash: () -> Unit,
-): FrameLayout {
+): PanelContainer {
     val appContext = ctx.applicationContext
     TavernRuntimeManager.ensureContext(appContext)
     TavernRuntimeManager.ensureStarted(appContext)
 
     DetachedPanelWebViewCache.takeContainer(key)?.let { cached ->
+        val cachedContainer = cached.container as? PanelContainer ?: return@let
         mountState.attach(cached.webView ?: return@let)
         TavernPanelLoadScheduler.markDone(key)
-        return cached.container
+        cachedContainer.restored = true
+        return cachedContainer
     }
 
-    val container = PanelContainer(ctx)
+    val container = PanelContainer(ctx, owner)
     container.layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -449,7 +510,10 @@ private fun createPanelContainer(
             }
         }
         addJavascriptInterface(
-            PanelBridge(Handler(Looper.getMainLooper()), mountState, onHeight),
+            PanelBridge(Handler(Looper.getMainLooper()), mountState) { raw ->
+                onHeight(raw)
+                container.observeHeight(raw)
+            },
             "RikkaPanel",
         )
         addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(this, panel = true), "RikkaBridge")

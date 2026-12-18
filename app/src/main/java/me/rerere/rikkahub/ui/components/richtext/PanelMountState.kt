@@ -123,7 +123,7 @@ internal class PanelMountState {
         mountedHtml = null
         appliedForeground = null
         appliedKey = null
-        appliedViewportPx = 0
+        appliedViewportCssPx = 0
         runCatching { wv.loadUrl(TavernRuntimeManager.BASE_URL + "panel.html") }
     }
 
@@ -162,8 +162,8 @@ internal class PanelMountState {
     @Volatile
     private var pendingKey: String? = null
     private var appliedKey: String? = null
-    private var appliedViewportPx: Int = 0
-    private var pendingViewportPx: Int = 0
+    private var appliedViewportCssPx: Int = 0
+    private var pendingViewportCssPx: Int = 0
 
     fun currentPendingHtml(): String = pendingHtml ?: ""
 
@@ -181,7 +181,7 @@ internal class PanelMountState {
             resetResourceSettleState()
             appliedForeground = null
             appliedKey = null
-            appliedViewportPx = 0
+            appliedViewportCssPx = 0
         }
     }
 
@@ -228,7 +228,7 @@ internal class PanelMountState {
         resetResourceSettleState()
         appliedForeground = null
         appliedKey = null
-        appliedViewportPx = 0
+        appliedViewportCssPx = 0
         return try {
             wv.loadUrl(TavernRuntimeManager.BASE_URL + "panel.html")
             true
@@ -254,7 +254,7 @@ internal class PanelMountState {
         mountedHtml = null
         appliedForeground = null
         appliedKey = null
-        appliedViewportPx = 0
+        appliedViewportCssPx = 0
         return try {
             wv.loadUrl(TavernRuntimeManager.BASE_URL + "panel.html")
             true
@@ -263,15 +263,18 @@ internal class PanelMountState {
         }
     }
 
-    fun submit(html: String, foregroundHex: String?, messageKey: String? = null, viewportPx: Int = 0) {
+    fun submit(html: String, foregroundHex: String?, messageKey: String? = null, viewportCssPx: Int = 0) {
         if (isDisposed) return
         val isIdentical = html == pendingHtml && foregroundHex == pendingForeground && messageKey == pendingKey
         pendingHtml = html
         pendingHtmlHash = html.hashCode()
         pendingForeground = foregroundHex
         pendingKey = messageKey
-        if (viewportPx > 0) pendingViewportPx = viewportPx
-        if (isIdentical && mounted) return
+        if (viewportCssPx > 0) pendingViewportCssPx = viewportCssPx
+        if (isIdentical && mounted) {
+            if (pageReady) webView?.let { applyViewport(it) }
+            return
+        }
         resetResourceSettleState()
         if (everMounted && pageReady) {
             val now = clockMsProvider()
@@ -307,7 +310,7 @@ internal class PanelMountState {
         resetResourceSettleState()
         appliedForeground = null
         appliedKey = null
-        appliedViewportPx = 0
+        appliedViewportCssPx = 0
     }
 
     fun release() {
@@ -341,6 +344,18 @@ internal class PanelMountState {
 
     internal val hasPendingCoalescedRemount: Boolean get() = coalescedRemountScheduled
 
+    private fun applyViewport(wv: WebView) {
+        val viewportCssPx = pendingViewportCssPx
+        if (viewportCssPx > 0 && viewportCssPx != appliedViewportCssPx) {
+            appliedViewportCssPx = viewportCssPx
+            wv.evaluateJavascript(
+                "window.__rikkaViewportHeightPx=" + viewportCssPx + ";" +
+                    "try{document.documentElement.style.setProperty('--rikka-panel-vh','" + viewportCssPx + "px');}catch(e){}",
+                null,
+            )
+        }
+    }
+
     private fun tryMount() {
         if (isDisposed) return
         val wv = webView ?: return
@@ -362,15 +377,7 @@ internal class PanelMountState {
                 null,
             )
         }
-        val viewportPx = pendingViewportPx
-        if (viewportPx > 0 && viewportPx != appliedViewportPx) {
-            appliedViewportPx = viewportPx
-            wv.evaluateJavascript(
-                "window.__rikkaViewportHeightPx=" + viewportPx + ";" +
-                    "try{document.documentElement.style.setProperty('--rikka-panel-vh','" + viewportPx + "px');}catch(e){}",
-                null,
-            )
-        }
+        applyViewport(wv)
 
         if (html == mountedHtml) return
         if (everMounted) {
@@ -382,7 +389,7 @@ internal class PanelMountState {
                 mountedHtml = null
                 appliedForeground = null
                 appliedKey = null
-                appliedViewportPx = 0
+                appliedViewportCssPx = 0
                 pageReady = false
                 try {
                     wv.loadUrl(TavernRuntimeManager.BASE_URL + "panel.html")

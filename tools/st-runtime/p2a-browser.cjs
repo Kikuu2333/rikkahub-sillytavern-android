@@ -11,7 +11,7 @@ const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rec
 async function fixture(browser, rev, config) {
     const page = await browser.newPage({
         viewport: { width: 360, height: config.inline ? 80 : 800 },
-        screen: { width: 360, height: 800 }, deviceScaleFactor: 3, isMobile: true,
+        screen: { width: 360, height: 800 }, deviceScaleFactor: config.dpr ?? 3, isMobile: true,
     });
     page.setDefaultTimeout(10000);
     page.on('pageerror', e => console.warn(rev, e.message));
@@ -37,7 +37,7 @@ async function fixture(browser, rev, config) {
         // Respond to positive heights in order. AndroidView, clipping and GPU are outside this model.
         let updates = Promise.resolve();
         await page.exposeFunction('resizePanel', h => {
-            updates = updates.then(() => page.setViewportSize({ width: 360, height: Math.max(48, Math.min(1365, h)) }));
+            updates = updates.then(() => page.setViewportSize({ width: 360, height: Math.max(48, Math.min(config.cap ?? 1365, h)) }));
             return updates;
         });
     }
@@ -94,6 +94,11 @@ async function fixture(browser, rev, config) {
                     d.twoFrames = Math.round(performance.now() - d.start);
                 }));
                 setTimeout(() => {
+                    if (cfg.steps) {
+                        cfg.steps[0].forEach(js => window.eval(js));
+                        d.submitted = true;
+                        return;
+                    }
                     if (cfg.inline) {
                         window.__rikkaViewportHeightPx = cfg.px;
                         document.documentElement.style.setProperty('--rikka-panel-vh', cfg.px + 'px');
@@ -127,10 +132,10 @@ const cases = {
 
 assert.equal(cases.large.length, 408196);
 
-async function panel(browser, rev, name, inline, px = 2400, resize = inline) {
+async function panel(browser, rev, name, inline, px = 2400, resize = inline, dpr = 3) {
     const html = cases[name];
     const key = (rev === versions[0] ? 'n' : 'n#m') + (inline ? '' : '#fullscreen');
-    const page = await fixture(browser, rev, { html, key, inline, px, resize, late: name === 'late', hold: name === 'hold' });
+    const page = await fixture(browser, rev, { html, key, inline, px, resize, dpr, late: name === 'late', hold: name === 'hold' });
     await page.waitForFunction(() => window.diag.submitted, null, { polling: 50 });
     if (name === 'late') {
         await page.waitForFunction(() => document.querySelector('#test span').textContent === 'wait');
@@ -219,10 +224,64 @@ async function host(browser, rev) {
     await page.close();
 }
 
+// Kotlin driver supplies the actual evaluateJavascript calls, including the initial mount.
+async function viewport(browser) {
+    const inputs = require('node:fs').readFileSync(0, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(inputs.length, 6);
+    for (const [i, { dpr, steps, cap }] of inputs.entries()) {
+        const after = i >= 3;
+        assert.equal(dpr, i % 3 + 1);
+        assert.equal(steps.length, 5);
+        assert.equal(cap, Math.min(1600, Math.floor(4096 / dpr)));
+        const rev = after ? 'HEAD' : 'ffa1a869a';
+        const html = '<div id="box" style="min-height:100vh;display:grid;place-items:center">' +
+            '<div id="half" style="min-height:50vh;display:grid;place-items:center"><span>X</span></div></div>' +
+            '<script>window.runs=(window.runs||0)+1</script>';
+        const cfg = { dpr, html, key: 'n#m', inline: true, resize: true, cap, steps };
+        const page = await fixture(browser, rev, cfg);
+        const positions = [];
+        for (const [n, dp] of [800, 800, 360, 480, 800].entries()) {
+            if (n) {
+                assert.equal(steps[n].length, after && n > 1 ? 1 : 0);
+                await page.evaluate(batch => batch.forEach(js => window.eval(js)), steps[n]);
+            }
+            const expected = after ? dp : 800 * dpr;
+            await page.waitForFunction(h => diag.sizes.at(-1) === h, expected, { polling: 30 });
+            const [ratio, css, height, half, center, runs] = await page.evaluate(() => {
+                const marker = document.querySelector('#half span').getBoundingClientRect();
+                return [devicePixelRatio, window.__rikkaViewportHeightPx, document.querySelector('#box').offsetHeight,
+                    document.querySelector('#half').offsetHeight, marker.top + marker.height / 2, window.runs];
+            });
+            assert.deepEqual([ratio, css, height, half, runs], [dpr, expected, expected, expected / 2, 1]);
+            assert.ok(Math.abs(center - expected / 2) < 2);
+            positions.push([height, center]);
+        }
+        console.log(rev, dpr, 'height/center', JSON.stringify(positions), 'cap', cap);
+        await page.close();
+        if (!after) continue;
+        for (const name of ['static', 'large', 'vh']) {
+            const test = await fixture(browser, rev, { ...cfg, html: cases[name] });
+            await test.waitForFunction(() => diag.settled.length > 0, null, { polling: 50 });
+            const read = () => test.evaluate(() => [diag.sizes, document.querySelector('#test').textContent,
+                window.runs, document.images[0]?.naturalWidth, document.fonts.check('18px localtest'), diag.error]);
+            const first = await read();
+            await test.waitForTimeout(750);
+            assert.deepEqual(await read(), first);
+            assert.equal(first[5], undefined);
+            if (name === 'large') assert.deepEqual(first.slice(0, 5), [[120, 320], '5', 1, 20, true]);
+            if (name === 'static') assert.equal(first[1], 'static');
+            if (name === 'vh') assert.equal(first[0].at(-1), 800);
+            await test.close();
+        }
+        await panel(browser, rev, 'vh', false, 0, false, dpr);
+    }
+}
+
 (async () => {
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
     try {
         console.log('Chromium', browser.version());
+        if (process.argv.includes('--viewport')) return await viewport(browser);
         for (const rev of versions.slice(1)) await host(browser, rev);
         if (process.argv.includes('--host')) return;
         await panel(browser, versions[2], 'vh', true, 800);
