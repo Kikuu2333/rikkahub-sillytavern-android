@@ -25,7 +25,11 @@ export function installGenerationHooks(bus, types, bridge, getRun, current) {
     const once = bus.once;
     bus.once = function (name, fn) {
         if (!stages.includes(name)) return once.call(this, name, fn);
+        let consumed = false;
         this.on(name, function single(...args) {
+            // Concurrent dispatches may already hold the same wrapper in their snapshots.
+            if (consumed) return;
+            consumed = true;
             this.removeListener(name, single);
             return fn.apply(this, args);
         });

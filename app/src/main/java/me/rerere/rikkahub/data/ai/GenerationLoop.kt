@@ -172,6 +172,7 @@ class GenerationLoop(
 
     // Cache plugin fragments together with the system prompt across tool steps.
     val pluginPrompts = pluginToolProvider.getPluginSystemPrompts().toList()
+    var cachedPluginSource: Uuid? = null
     val pluginSystemPromptText = pluginPrompts.joinToString("\n\n")
 
     // 缓存 system prompt，避免每步重建 PromptContext 和 tool.systemPrompt。
@@ -293,7 +294,9 @@ class GenerationLoop(
         }
         return buildList {
             if (mainText.isNotBlank()) {
-                add(UIMessage.system(prompt = mainText))
+                val main = UIMessage.system(prompt = mainText)
+                if (pluginSystemPromptText.isNotBlank()) cachedPluginSource = main.id
+                add(main)
             }
             // 官方拆分：角色卡字段独立消息（charDescription/charPersonality/scenario，世界书 before/after char 锚点）
             if (useOfficialSplit && !conversationOverride) {
@@ -438,6 +441,7 @@ class GenerationLoop(
                     conversationLorebookIds = conversationLorebookIds,
                     generationHooks = generationHooks,
                     pluginPrompts = pluginPrompts,
+                    cachedPluginSource = cachedPluginSource,
                     prebuiltSystemMessages = prebuiltSystemMessages,
                     prebuiltRecentChats = prebuiltRecentChats,
                     ragRecall = ragRecall,
@@ -690,6 +694,7 @@ class GenerationLoop(
         conversationLorebookIds: Set<Uuid> = emptySet(),
         generationHooks: GenerationHooks?,
         pluginPrompts: List<String>,
+        cachedPluginSource: Uuid?,
         prebuiltSystemMessages: List<UIMessage> = emptyList(),
         workspaceCwd: String? = null,
         conversationId: Uuid? = null,
@@ -703,7 +708,8 @@ class GenerationLoop(
         val tavernMode = settings.huadengSettings.enableTavernMode
         // Use the same snapshot for assembly, hook masking and debug redaction.
         val pluginSystemPromptText = pluginPrompts.joinToString("\n\n")
-        val internalMessages = buildList {
+        var pluginSource = cachedPluginSource
+        val assembled = buildList {
             // 延迟构建：prebuiltSystemMessages 几乎总是非空，fallback 每步白算一遍是纯浪费
             val fallbackSystem = { buildString {
                 // ── s10: 使用 SystemPromptAssembler 替代硬编码 ──
@@ -777,7 +783,9 @@ class GenerationLoop(
             if (prebuiltSystemMessages.isNotEmpty()) {
                 addAll(prebuiltSystemMessages)
             } else if (fallbackSystem().isNotBlank()) {
-                add(UIMessage.system(prompt = fallbackSystem()))
+                val fallback = UIMessage.system(prompt = fallbackSystem())
+                if (pluginSystemPromptText.isNotBlank()) pluginSource = fallback.id
+                add(fallback)
             }
 
             // 记忆（上游语义）：按文件组织的记忆库内容注入。
@@ -996,7 +1004,10 @@ class GenerationLoop(
             } else {
                 base
             }
-        }.transforms(
+        }
+        // Keep provenance outside the messages. Normal copy-based transforms retain UUIDs.
+        val knownIds = pluginSource?.let { assembled.mapTo(hashSetOf()) { it.id } }
+        val internalMessages = assembled.transforms(
             transformers = transformers,
             context = context,
             model = model,
@@ -1044,10 +1055,18 @@ class GenerationLoop(
             disableReasoning = assistant.reasoningLevel == me.rerere.ai.core.ReasoningLevel.OFF,
         )
         // One isolated request per model step, before XML escaping and outside both retry loops.
+        // Protect new rows too (possible splits). If the source was dropped or duplicated,
+        // the scope can no longer be recovered, so hide the entire step from both readers.
+        val protectedIds = if (knownIds == null) emptySet() else {
+            val uncertain = internalMessages.count { it.id == pluginSource } != 1
+            internalMessages.mapNotNullTo(hashSetOf()) {
+                it.id.takeIf { id -> uncertain || id == pluginSource || id !in knownIds }
+            }
+        }
         val original = HookRequest(internalMessages, originalParams)
         val redactions = pluginPrompts.filter { it.isNotBlank() }.flatMap { listOf(it, it.escapeXmlTags()) }.distinct()
         val result = try {
-            generationHooks?.runGenerationHooks(original, assistant.id.toString(), stream, generationType.value, redactions)
+            generationHooks?.runGenerationHooks(original, assistant.id.toString(), stream, generationType.value, redactions, protectedIds)
                 ?: HookResult(HookStatus.UNAVAILABLE, original)
         } catch (e: CancellationException) {
             processingStatus.value = null
@@ -1085,7 +1104,12 @@ class GenerationLoop(
                     synchronized(PromptDebugCache) {
                         if (!modified || generationHooks?.valid() == true) {
                             PromptDebugCache.setRedactions(redactions)
-                            PromptDebugCache.store(conversationId, it.messages)
+                            val debug = if (protectedIds.isEmpty()) it.messages else it.messages.map { message ->
+                                if (message.id !in protectedIds) message else message.copy(
+                                    name = null, parts = listOf(UIMessagePart.Text("[插件注入内容 · 已遮蔽]")),
+                                )
+                            }
+                            PromptDebugCache.store(conversationId, debug)
                         }
                     }
                     prepared = it

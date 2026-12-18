@@ -36,13 +36,17 @@ private data class Input(
 @Serializable
 private data class Output(val messages: List<Row>, val sampling: Sampling)
 
-internal class GenerationHookProjection(private val source: HookRequest, redactions: List<String>) {
-    private class Entry(val message: UIMessage, redactions: List<String>) {
+internal class GenerationHookProjection(
+    private val source: HookRequest,
+    redactions: List<String>,
+    protectedIds: Set<Uuid> = emptySet(),
+) {
+    private class Entry(val message: UIMessage, redactions: List<String>, protectedSource: Boolean) {
         val id = Uuid.random().toString()
         private val texts = message.parts.filterIsInstance<UIMessagePart.Text>()
         private val text = texts.joinToString("\n") { it.text }
-        private val masked = redactions.any { text.contains(it) }
-        val row = Row(message.role.name.lowercase(), if (masked) "[插件注入内容 · 已遮蔽]" else text, message.name, id)
+        private val masked = protectedSource || redactions.any { text.contains(it) }
+        val row = Row(message.role.name.lowercase(), if (masked) "[插件注入内容 · 已遮蔽]" else text, message.name.takeUnless { masked }, id)
         val tool = message.role == MessageRole.TOOL || message.parts.any {
             it is UIMessagePart.Tool || it is UIMessagePart.ToolCall || it is UIMessagePart.ToolResult ||
                 it is UIMessagePart.ServerTool
@@ -60,7 +64,7 @@ internal class GenerationHookProjection(private val source: HookRequest, redacti
         }
     }
 
-    private val entries = source.messages.map { Entry(it, redactions) }
+    private val entries = source.messages.map { Entry(it, redactions, it.id in protectedIds) }
     private val sampling = with(source.params) { Sampling(temperature, topP, topK, maxTokens) }
 
     fun encode(stream: Boolean, type: String): String =

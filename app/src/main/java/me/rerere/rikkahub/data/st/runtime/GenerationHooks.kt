@@ -63,6 +63,7 @@ class GenerationHooks internal constructor(
         stream: Boolean,
         type: String,
         redactions: List<String>,
+        protectedIds: Set<Uuid> = emptySet(),
     ): HookResult {
         currentCoroutineContext().ensureActive()
         fun fallback(status: HookStatus) = HookResult(status, original)
@@ -75,7 +76,7 @@ class GenerationHooks internal constructor(
             true -> Unit
         }
         val id = Uuid.random().toString()
-        val projection = GenerationHookProjection(original, redactions)
+        val projection = GenerationHookProjection(original, redactions, protectedIds)
         val task = Pending(projection.encode(stream, type))
         currentCoroutineContext().ensureActive()
         pending[id] = task
