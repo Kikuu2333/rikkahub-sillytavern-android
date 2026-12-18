@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**2026-12-19 · HD-P2B 候选**　HD-P2A 已审查。从调查提交 ffa1a869a 建立 review/hd-p2b，仅修内嵌视口单位和同内容配置更新，附有界诊断。详见 [HD-P2B](HD_P2B.md)。HD-G4C 和 F05 结论不变。待独立审查及真机复核。
+
 **2026-12-19 · HD-G4C 正式收尾**　F05 在第 5 节记录的范围内正式接受，HD-G4 结束。业务提交 `9310d86d8882564f7f1a7219f7fe62b421dd5793`。G4-T02 普通生成通过，渲染及性能仅部分通过。内嵌面板及 PERF-02 转 HD-P2A 独立调查。以下按阶段保留当时的结论。
 
 **HD-3A.1 · 第一轮审查修订**　在 `73d34b5a5` 上追加，等待第二轮独立审查。[复现、修订及边界](HD_3A.md)。并发快照中的 once 从执行两次降至一次。合成插件宏替换后原先会在 JS 包中暴露，现按来源 UUID 同步保护 Hook 和调试缓存。两种 HTTP 请求均保留插件语义。来源失效时整步遮蔽，无法识别将变形片段移至其他既有 UUID 并保留原来源的转换器。
@@ -650,6 +652,10 @@ HD-3A.1 已通过两轮独立代码审查，HD-G4A 已通过独立产物审查�
 
 仅接受已验证的生命周期和并发场景。保留 HD-3A.1 P02 限制，任意 Transformer 保留原来源却将变形插件内容传播到另一已有 UUID 时，现有保护无法可靠识别。普通会话两条 `message_received id=1` 相隔约 3 秒，缺完整事件身份与操作对应关系，仅记观察项，不能据此判为 F04 去重回归。PERF-02 仍开放。
 
+### HD-P2B · 内嵌视口专项
+
+[调查](HD_P2A_INVESTIGATION.md)确认三版共有的单位问题。[修订和复跑](HD_P2B.md)经生产 Kotlin 取值与挂载状态机连接 Chromium，DPR 3、逻辑高 800 的居中位置从 1200 回到 400。未断定为 F05 回归。G4-T02 仍为部分通过，PERF-02、缓存所有者和事件转发另案。
+
 ## 6. 技术决策记录
 
 「用户已明确」表示项目任务中明确授权的约束。「待确认」为尚未选定的设计提议。各阶段的人工批准及证据边界见第 5、7 节。
@@ -695,6 +701,7 @@ HD-3A.1 已通过两轮独立代码审查，HD-G4A 已通过独立产物审查�
 | 2026-12-18 · HD-3A | F05 生成前 Hook 候选 | 旧探针 950ea3466、业务 7e6dccdee、测试 fdae29f92，见第 5 节 | 仅 review/hd-3a，等待独立审查 |
 | HD-3A.1 | P01 并发 once、P02 插件遮蔽 | 探针 c428b72a2，业务 e36987c71。Node 118/118、独立 Kotlin 60/60、F05 Chromium + HTTP 和三组 MVU 回归通过 | 仅 review/hd-3a，待第二轮审查 |
 | 2026-12-19 · HD-G4C | F05 两轮审查、独立产物审查及核心真机验收通过 | 正式快进至 9310d86d8 后仅补验收文档，沿用既有自动化和 Release，不重建 | HD-G4 结束，G4-T02 部分通过，详见第 5 节 |
+| 2026-12-19 · HD-P2B | 业务及探针 4c77aac19，保留调查 | Node 118/118、独立 Kotlin 60/60、P2A、视口专项、MVU 与 F05 HTTP 通过 | 仅候选，独立 HD-P2C 构建，待审查和真机验收 |
 
 ## 8. 维护与续接
 
@@ -704,7 +711,7 @@ HD-3A.1 已通过两轮独立代码审查，HD-G4A 已通过独立产物审查�
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G3、HD-P1、HD-G4 已收尾。保留审查及构建分支。HD-P2A 从本次验收记录提交建立 review/hd-p2a，仅调查内嵌 WebView 及 PERF-02 关联。等待人工审查，不开始 HD-3B/F06。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3、HD-P1、HD-G4 已收尾。保留审查及构建分支。HD-P2A 已审查，HD-P2B 仅在 review/hd-p2b 提交。等待人工审查，不开始 HD-3B/F06。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
