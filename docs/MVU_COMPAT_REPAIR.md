@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**HD-3A.1 · 第一轮审查修订**　在 `73d34b5a5` 上追加，等待第二轮独立审查。[复现、修订及边界](HD_3A.md)。并发快照中的 once 从执行两次降至一次。合成插件宏替换后原先会在 JS 包中暴露，现按来源 UUID 同步保护 Hook 和调试缓存。两种 HTTP 请求均保留插件语义。来源失效时整步遮蔽，无法识别将变形片段移至其他既有 UUID 并保留原来源的转换器。
+
 **2026-12-18 · HD-3A 候选**　只修 F05，待独立审查。[专项记录、验收矩阵及复跑方法](HD_3A.md)。本地 OpenAI 兼容端点已捕获流式和非流式改写。Android 工程编译受既有签名检查阻断，未构建 APK，未开始 F06。
 
 **2026-12-18 · HD-P1C 正式收尾**　HD-P1 的 Release 构建和 MVU 核心真机复验通过，独立审查已确认实际 Actions 日志及分支差异；PERF-01 在 Release 显著缓解，停止主动调查，PERF-02 保留观察。后续个人验收默认使用同包同证 Release 覆盖安装。固定业务基线不变，下一阶段 HD-3A / F05，详见第 5、6、8 节。本次仅更新开发记录，不构建 APK、不改业务代码。
@@ -660,6 +662,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | HD-G3D | HD-G3C 人工审查通过，F04 在限定范围内正式验收 | 正式分支快进至 f0d47268d，验收记录单独提交 | 保留部分通过项与遗留问题，等待人工审查 |
 | 2026-12-18 · HD-P1C | 用户授权纯文档收尾；独立核查两组 Release 构建日志、分支差异并登记用户真机结果 | 本次提交仅修改 docs/MVU_COMPAT_REPAIR.md，沿用既有回归；未重新构建或执行测试 | HD-P1 结束，PERF-02 保留观察；下一阶段 HD-3A/F05，保持固定上游基线 |
 | 2026-12-18 · HD-3A | F05 生成前 Hook 候选 | 旧探针 950ea3466、业务 7e6dccdee、测试 fdae29f92，见第 5 节 | 仅 review/hd-3a，等待独立审查 |
+| HD-3A.1 | P01 并发 once、P02 插件遮蔽 | 探针 c428b72a2，业务 e36987c71。Node 118/118、独立 Kotlin 60/60、F05 Chromium + HTTP 和三组 MVU 回归通过 | 仅 review/hd-3a，待第二轮审查 |
 
 ## 8. 维护与续接
 
@@ -669,7 +672,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G3 和 HD-P1 已收尾，保留审查和构建分支。HD-3A/F05 候选已在 review/hd-3a 完成自动化验证。等待 ChatGPT 独立审查实际提交后决定修订或进入 HD-G4 Release 真机复验。不合并正式分支，不提前开展 F06。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3 和 HD-P1 已收尾，保留审查和构建分支。HD-3A/F05 候选已在 review/hd-3a 完成自动化验证。等待 ChatGPT 第二轮独立审查实际提交后决定修订或进入 HD-G4 Release 真机复验。不合并正式分支，不提前开展 F06。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat

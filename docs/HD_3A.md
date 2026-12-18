@@ -1,8 +1,25 @@
 # HD-3A · F05 原生生成前 Hook 候选
 
-2026-12-18。华灯 3.3.2（254）。本地 OpenAI 兼容端点已经分别收到流式和非流式改写。Android 宿主尚未编译或真机验收。等待独立审查。
+2026-12-18。华灯 3.3.2（254）。本地 OpenAI 兼容端点已经分别收到流式和非流式改写。Android 宿主尚未编译或真机验收。首轮审查修订见下文。
 
-## 比较范围
+## HD-3A.1 第一轮独立审查修订
+
+在 `73d34b5a547a2cae215a08e83463983b8e6b9cc3` 上追加。先提交复现用例 `c428b72a2cd86161da7750ac9e6e167cf2ea9057`，再修订业务 `e36987c711cdd15c5af1b7b50bc3c39aa26480b1`。以下结果更新首轮记录。等待第二轮独立审查。
+
+| 问题 | 仅加探针时 | 修订后 |
+| --- | --- | --- |
+| P01 并发快照 | 两个原生请求在同一 Promise 处暂停，解除后 prompt once 执行 2 次。JS 与原生 settings 竞争时 once、eventOnce 分别执行 2、1 次 | 分别为 1 次及 1、1 次。获胜请求等待异步改写并收到结果 |
+| P02 插件宏 | 静态插件通过。确定性输入转换将合成的 `PRIVATE_SENTINEL {{char}}` 改成 `PRIVATE_SENTINEL Alice` 后，发往 JS 的包暴露标记，断言中断 | 两种内容均未出现在 JS 包和调试 HTML。非流式 HTTP 收到 `&lt;private-plugin&gt;`，流式收到 `PRIVATE_SENTINEL Alice`，两者均含普通消息改写，无遮蔽占位符或临时行标识 |
+
+**P01**　只改生成阶段的 once 包装器。在真正调用时同步检查并置位闭包中的消费状态，随后注销并返回监听器返回值。即使另一份快照仍持有同一函数也不能再调用。酒馆助手沿用 removeRegistration 的保护，普通事件总线不变。
+
+**P02**　GenerationLoop 组装缓存或备用主系统消息时在宿主侧记录其 UUID。存在插件来源时才收集输入 UUID 集合。转换后按来源整行保护，覆盖姓名和文本，保留原文与 XML 片段匹配作为补充。新 UUID 可能来自拆分，也保守遮蔽。来源消失或重复时遮蔽该步全部行。投影锁定受保护行，PromptDebugCache 写入前使用独立的遮蔽副本，保留原有片段过滤。Provider 和历史不接收保护标记，不重跑 Transformer。
+
+**边界和成本**　生产 PlaceholderTransformer 的 copy 保留消息身份。若未来转换器保留唯一来源行又把变形片段移入另一条已有 UUID 的消息，仅凭身份无法识别，须在接入前显式传播来源或扩大遮蔽。与插件共用一行的普通内容以及转换器新增行也会失去可编辑性。无插件跳过新增的集合构建与调试副本，无监听器仍跳过投影及桥派发。有插件时为保护调试缓存，每步增加随消息数线性增长的扫描和集合空间。未做耗时基准，未使用真实付费插件。
+
+**复验**　边界测试 `e789a9b74016d1a4116a14a4adeee831f42b1243`，交付 HEAD 为紧接其后的文档提交。沿用下文命令和已有依赖，运行 compile.sh、JUnit 60/60、Node 118/118、mvu-browser.cjs 的 F05、默认、lab、lab + reason 四组，均通过。plain 验证无插件的系统行可改、无监听时零派发。lost 更换来源 UUID，JS 全行遮蔽，监听器因读不到预期用户文本报错，原请求安全回退，缓存同样遮蔽。扩充夹具时遇到 HTTP 200 后 SSE 取消日志混入 JSON 管道和流式替身预设三次重试与单次断言冲突。已将该特定日志转至 stderr，并让 lost 独立使用非流式，保留两种重试及 wire 断言。差异检查以 `73d34b5a5` 为起点。未重跑固定历史 G3C 对照、Gradle、APK 或真机验证。
+
+## 首轮 HD-3A 比较范围
 
 | 对象 | SHA |
 | --- | --- |
@@ -12,7 +29,7 @@
 | 业务 | `7e6dccdee8a889c5e72a1bc8500bf3fbec405068` |
 | 新测试，已验证的代码与测试 HEAD | `fdae29f92eff0d50b15c9cc061c11f3eb09e8a26` |
 
-候选 [review/hd-3a](https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/review/hd-3a) 的交付 HEAD 是上述测试提交的直接子提交，仅增加本记录和更新总记录。用 `git log -1 --format=%H -- docs/HD_3A.md` 读取本文档所在提交，避免自引用。起点工作树干净，origin 为 Kikuu2333/rikkahub-sillytavern-android，创建前远端无同名候选。只读核对了 `test/mvu-release` 的 `docs/HD_P1.md`（7e493c62cd76483f212c98c23e6e48f1cf7456f0）。未同步上游。
+首轮候选 [review/hd-3a](https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/review/hd-3a) 的原交付 HEAD 为 `73d34b5a5`，是上述测试提交的直接子提交，仅增加本记录和更新总记录。用 `git log -1 --format=%H -- docs/HD_3A.md` 读取本文档所在提交，避免自引用。起点工作树干净，origin 为 Kikuu2333/rikkahub-sillytavern-android，创建前远端无同名候选。只读核对了 `test/mvu-release` 的 `docs/HD_P1.md`（7e493c62cd76483f212c98c23e6e48f1cf7456f0）。未同步上游。
 
 ## 旧缺陷
 
@@ -26,7 +43,7 @@
 
 1. `ChatService` 在发送、触发、重生成和工具审批恢复时建立 F04 的 `TavernOperation`。它同时捕获主 Host 的回执投递函数和当时的 `GenerationHooks`。普通入口 `handleMessageComplete` 将其传入 `GenerationLoop.generateText`。续写、代写和 `ProactiveMessageTriggerService` 同样显式传递。后台会话没有匹配接收端时直接使用原请求。群聊、子代理、直接 Provider 调用、未显式绑定的辅助生成不借用当前前台运行时。
 2. `ChatService.buildGenerationInputTransformers` 按原顺序装配时间提醒、PromptInjection（含世界书）、作者注释、Placeholder 宏、文档、OCR、技能、模板和预请求 MCP。酒馆模式移除时间提醒、OCR、技能，普通模式追加工作区及可选跨窗口记忆。用户输入正则、组装阶段已有处理和输出正则保持原位置。F05 不重跑扫描、宏、模板或正则。插件提示词与预构建 system 共用一次快照，消除跨步骤重新查询与实际注入不一致的风险。
-3. 每个真正调用模型的步骤，`GenerationLoop.generateInternal` 在 `internalMessages.transforms` 完成、原生 `TextGenerationParams` 构造后调用 `GenerationHooks.runGenerationHooks`（业务提交 GenerationLoop.kt L1050）。扩展可读未转义标签。应用有效结果后按原开关只转换各角色顶层 Text 的尖括号一次。原文和转义形式都登记遮蔽，`PromptDebugCache` 的设置及写入以同一锁保护。缓存记录该步骤转义后的请求基准，沿用微扰前口径。精确片段遮蔽无法识别其他转换器打散或改写的任意秘密。
+3. 每个真正调用模型的步骤，`GenerationLoop.generateInternal` 在 `internalMessages.transforms` 完成、原生 `TextGenerationParams` 构造后调用 `GenerationHooks.runGenerationHooks`（业务提交 GenerationLoop.kt L1050）。扩展可读未转义标签。应用有效结果后按原开关只转换各角色顶层 Text 的尖括号一次。原文和转义形式都登记遮蔽，`PromptDebugCache` 的设置及写入以同一锁保护。缓存记录该步骤转义后的请求基准，沿用微扰前口径。首轮仅做片段匹配，HD-3A.1 已增加来源保护。
 4. 两处 `attempt(emptyRetryCount)` 向 `usageRecorder.wrap` 包装的 Provider 传入成对的消息和参数，流式走 streamText，非流式走 generateText。历史合并仍使用原来的 responseBaseMessages / baseMessages。普通网络重试复用快照，空回复重试从改写并转义后的基准微扰末条 user 的首个非空 Text，不累积。工具执行及审批等待本身不运行 Hook，下一模型步骤重新组装、重新执行。审批恢复可以是新操作。若发送或重试前发现接收端失效，放弃旧改写并用原始请求重算转义和微扰。已发出的请求无法撤回。
 
 ## 事件与参数
