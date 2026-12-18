@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**2026-12-18 · HD-P1C 正式收尾**　HD-P1 的 Release 构建和 MVU 核心真机复验通过，独立审查已确认实际 Actions 日志及分支差异；PERF-01 在 Release 显著缓解，停止主动调查，PERF-02 保留观察。后续个人验收默认使用同包同证 Release 覆盖安装。固定业务基线不变，下一阶段 HD-3A / F05，详见第 5、6、8 节。本次仅更新开发记录，不构建 APK、不改业务代码。
+
 **HD-G3D 正式收尾**　HD-G3C 独立人工审查通过。F04 在 COMPAT 核心功能及已验证的原生事件范围内通过验收。正式分支快进保留 HD-2B.2 和调查历史，仅追加验收记录。T06、T07、T11、T12 部分通过，详见第 5 节。保留以下各轮交接时的原始结论。
 
 **HD-G3C**　用户确认 HD-2B.2 独立审查及 COMPAT 真机 G3-P01 复验通过。G3-P04 的输入栏 /js 指向离屏 Host，三版都没有正确的整页路由。建议不阻塞 F04 合并审查，整页内置 MVU 自动更新不能宣称通过。见[专项调查与复验步骤](HD_G3C_INVESTIGATION.md)。仅提交调查与测试，等待独立审查。
@@ -246,7 +248,7 @@ digest 为旧会话数组经 Kotlin JsonArray.toString() 紧凑序列化后 UTF-
 | --- | --- | --- |
 | 隔离 Node | **HD-0 已执行。** 5 个 Runtime/shim 文件通过 `node --check`，探针确认 F01、F02、F03 及 F06 的相关行为。**HD-1A 已执行。** F01 的 5 个 ESM 回归用例通过。**HD-1B 已执行。** F02 10 项与 F01 5 项合跑通过。 | 后续改动补充相应契约回归，包括事件注销、过期回调、Swipe 写回与注入载荷。 |
 | JVM | **HD-1B 独立运行 RuntimeBindingTest 两项通过。** Gradle 工程测试未执行到用例。 可沿用 `MacroEngineTest`、`MacroVarSlashOpsTest`、`CardMvuPerFloorTest`、`RegexDisplayLayerTest`、`RegexStreamingTailTest` 和 `PromptInjectionTransformerTest`。 | 先运行受影响用例，再执行全量 JVM 单测与相关迁移校验。 |
-| 构建与 Android 仪器测试 | **未执行。** HD-0 的 wrapper 工具探测在下载步骤失败，未编译 APK。 | 先构建 Debug APK，再用 Android WebView 验证生命周期、会话隔离及进程重启。确定性 OpenAI 兼容测试 Provider 捕获最终请求，不依赖模型自行复述校验码。 |
+| 构建与 Android 仪器测试 | **未执行。** HD-0 的 wrapper 工具探测在下载步骤失败，未编译 APK。 | 后续按 HD-P1C 默认构建独立 Release APK，再用 Android WebView 验证生命周期、会话隔离及进程重启；Debug 仅用于专项诊断。确定性 OpenAI 兼容测试 Provider 捕获最终请求，不依赖模型自行复述校验码。 |
 | Android 15 真机 | **历史 3.3.1 已有实验。** 3.3.2 HD-G1 人工结果见下，具体设备系统版本未提供。HD-2A 待测。 | 记录 APK 提交、版本号、模式、系统及 Android System WebView 版本，再按各问题验收条件逐项记录。 |
 
 HD-0 云端有 OpenJDK **运行时** 21.0.13、Node 24.22.3、npm 11.19.1、pnpm 11.25.0。缺 `javac`、Gradle 下载缓存、Android SDK、ADB、模拟器和 `/dev/kvm`。普通沙箱中 `./gradlew --version` 下载被拒，另外的只读探测中 Gradle 镜像与 SDK 索引返回 HTTP 200。项目固定 Gradle 9.6.0、AGP 9.4.0、`compileSdk/targetSdk=37`、`minSdk=26`、NDK 28.2.13676358、CMake 3.22.1，CI 使用完整 JDK 21。后续任务需复核自己的工具链与设备。 [Wrapper][wrapper] · [版本目录][versions] · [Android 配置][buildVersion] · [构建 CI][ci]
@@ -590,9 +592,25 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 
 **收尾回归**　快进后重跑 Node 全量（`node --test --test-isolation=none tools/st-runtime/*.test.mjs`）110/110，无失败或跳过。按 HD-G3C 独立编译方式重跑 Kotlin 的 RuntimeBindingTest、TavernMessageDataTest、TavernEventsTest，JUnit 50/50。沿用此前浏览器联合测试及用户真机结果，本轮未重跑 Chromium 或 Android 集成。
 
+### HD-P1C · 2026-12-18 性能专项正式验收
+
+**判定**　接受 HD-P1A 构建验证及 HD-P1B 在已测范围内的核心真机复验，结束本次性能专项。构建细节见 [HD_P1.md（固定构建提交）](https://github.com/Kikuu2333/rikkahub-sillytavern-android/blob/7e493c62cd76483f212c98c23e6e48f1cf7456f0/docs/HD_P1.md)。正式业务父提交为 `243d5c708ec894932943b8d8c82ad94c25d46560`。
+
+| 组 | 业务基线 | 构建提交 | Actions |
+| --- | --- | --- | --- |
+| MVU Release | 243d5c708ec894932943b8d8c82ad94c25d46560 | 7e493c62cd76483f212c98c23e6e48f1cf7456f0 | [50220831702](https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/50220831702) |
+| Baseline Release | dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158 | 4d24f2cf2d4ba4287324e51946174ed0255faa6f | [50220838451](https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/50220838451) |
+
+- 独立审查通过 GitHub 核对上述两组 Job 154887697503 / 154887742897 的实际步骤和日志：R8、ART Profile 编译、签名、原 Debug 身份认证、Room v34 标识、APK 验证及上传成功。两组分别较各自业务基线新增三个提交、七个构建/验证/文档文件，无 app/src/main 业务差异。MVU APK 118780805 字节，SHA-256 为 `ddfcbf398ae6c15d67e2d26368735e32e2c84412c8a8dad5d1125f80174d8bf9`。本次未重新下载 APK 独立检验二进制，也未重跑自动化、Chromium 或 Android 测试。
+- 用户真机报告（HD-P1B）：MVU Release 覆盖安装保留历史会话和变量；COMPAT /js 正常读取；原生 message_received 正常投递；MVU 自动更新；强制结束进程再启动后持久化正常。实验卡主会话 f0e32abb-3883-45bf-b1c8-ca53fc962b29 的计数器序列为 [0,0,1,1,2,2,3,3,4,4,5]，此前第 4 楼的两个 Swipe 均为 2（沿用 HD-G3 证据，不宣称本轮再次测过 Swipe）。设备和 WebView 具体版本未补录。沿用既有 Node 110/110、独立 Kotlin 50/50 及相关联合夹具证据。
+- PERF-01：两组 Debug 曾卡顿；用户报告 Release 性能显著改善。没有完成完整四组定量对照，未确定唯一根因、实际 ART 安装后编译程度或全部性能问题是否消失。暂不继续性能重构。
+- PERF-02：保留观察；重复脚本加载、辅助 WebView 开销尚未定因，没有证据证明监听器重复注册或内存泄漏。G3-P02 至 P05 及此前生命周期风险继续保留，不因本次构建验收而关闭。
+- 后续默认在独立测试分支构建优化 Release（debuggable=false），沿用个人包名 `me.rerere.rikkahub.huadeng.debug`、固定签名 Secret 名 `MVU_DEBUG_KEYSTORE_BASE64`、证书 SHA-256 `6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774`。默认同 Android 用户正常覆盖更新，保留 API 设置、角色卡、世界书、历史及变量；若要求卸载或清数据则停止。Baseline 使用 `me.rerere.rikkahub.huadeng.baseline`，仅专项对照使用。保留原 Debug 和 Release 分支；不将构建专用改动合入正式业务分支，不改变官方构建安全检查、插件解密算法或签名机制。后续构建继续校验来源、证书、版本代码、DEX、资源及升级兼容条件；独立签名不保证官方加密插件兼容。
+- 上游观察：2026-12-18 核对 huadeng HEAD `f21971d54c7ecdc100e05f8b823d46f1be01118d`，较固定基线新增 12 提交，含 NovelAI、自定义思考标签、构建校验和主动消息缓存修复；原生 GenerationLoop 仍未接入 F05。按用户授权保持固定基线，不合并上游；HD-3 完成后评估同步必要性，HD-6 前核查届时上游。未执行合并试验。
+
 ## 6. 技术决策记录
 
-「用户已明确」表示当前项目任务中的约束。「待确认」为 HD-0 的设计提议，等待人工选定实现。本文没有记录额外的人工技术批准。
+「用户已明确」表示项目任务中明确授权的约束。「待确认」为尚未选定的设计提议。各阶段的人工批准及证据边界见第 5、7 节。
 
 | 议题 | 状态与选择 | 理由及替代方案 |
 | --- | --- | --- |
@@ -600,7 +618,8 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | 事件来源与载荷 | HD-1B 已按要求保留本地对象事件并使用标准字符串 ID。HD-2B 的保存和生成边界见第 5 节 | 仅观察 UI 重组或流式文本无法可靠表达并发、取消、终态与跨会话身份。 |
 | Swipe 写回 | HD-G2 核心验收通过，原生分支对象为权威，按会话、节点和分支 UUID 定向提交，版本冲突拒绝 | 全量替换易覆盖其他分支。消息与独立会话变量保留现有作用域。 |
 | 同作用域变量 | 待确认，建议用现有存储适配及兼容迁移 | 直接合并所有作用域会使同名变量冲突，且可能改变已保存数据的含义。 |
-| 生成 Hook 与注入 | 待确认，建议分别在扫描前和请求发送前接线 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
+| 生成 Hook 与注入 | HD-3A 方案获用户认可，F05 在最终请求发送前接线，F06 独立处理扫描和插入；具体适配契约待源码验证 | 只在发送前插入无法影响世界书扫描。用扁平文本替换整份请求可能丢失附件和工具数据。 |
+| 个人验收构建 | HD-P1C 已确认，默认独立优化 Release、同包同证覆盖安装 | 保留正式业务分支及官方安全机制，Debug/Baseline 用于专项诊断。 |
 | PR 与内部文档 | 用户已明确，阶段变更保持便于审查，由人工决定文档是否进入上游 PR | 避免在业务修复 PR 默认带入内部交接记录。 |
 
 ## 7. 开发日志
@@ -630,6 +649,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 | HD-G3B / HD-2B.2 | T01、T02 通过，T03、T03.1 失败。修订事件内正文编辑凭据 | 业务 dc6ae1e1d、测试 d4bbf8a3c。Node 110、独立 Kotlin 48、三组联合测试通过 | 仅追加审查分支，真机验收暂停 |
 | HD-G3C | G3-P04 整页脚本上下文调查 | 从 69ed62051 建立 review/hd-g3c，测试 367019a27，详见专项调查 | 仅推送调查分支，等待独立审查 |
 | HD-G3D | HD-G3C 人工审查通过，F04 在限定范围内正式验收 | 正式分支快进至 f0d47268d，验收记录单独提交 | 保留部分通过项与遗留问题，等待人工审查 |
+| 2026-12-18 · HD-P1C | 用户授权纯文档收尾；独立核查两组 Release 构建日志、分支差异并登记用户真机结果 | 本次提交仅修改 docs/MVU_COMPAT_REPAIR.md，沿用既有回归；未重新构建或执行测试 | HD-P1 结束，PERF-02 保留观察；下一阶段 HD-3A/F05，保持固定上游基线 |
 
 ## 8. 维护与续接
 
@@ -639,7 +659,7 @@ java -cp "$L/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflec
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G3 已收尾，保留审查和构建分支。后续工作等待另行授权。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3 和 HD-P1 已收尾，保留审查和构建分支。下一阶段 HD-3A/F05 从 HD-P1C 正式文档提交建立独立 review/hd-3a 候选分支；优先以确定性 Provider 捕获实际请求验证，先独立代码审查、后 Release 真机复验，不提前开展 F06。业务开发由 Codex 按独立任务提示词实施。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
