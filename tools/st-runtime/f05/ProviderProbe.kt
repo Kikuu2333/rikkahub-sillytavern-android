@@ -14,6 +14,8 @@ import me.rerere.rikkahub.data.ai.*
 import me.rerere.rikkahub.data.ai.transformers.*
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.CustomThoughtRule
+import me.rerere.rikkahub.data.model.CustomThoughtSettings
 import me.rerere.rikkahub.data.repository.*
 import me.rerere.rikkahub.data.st.runtime.*
 import me.rerere.rikkahub.plugin.provider.PluginToolProvider
@@ -34,6 +36,8 @@ private class Recording(val api: ChatCompletionsAPI) : Provider<ProviderSetting>
         val response = when {
             scenario == "retry" && calls.size == 1 -> throw IOException()
             scenario == "retry" && calls.size == 2 -> UIMessage.assistant("")
+            scenario.startsWith("ask") && calls.size == 1 ->
+                UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Tool("ask", "ask_user", "{}")))
             scenario in listOf("tool", "approval") && calls.size == 1 ->
                 UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Tool("call-1", "plugin_probe", "{}")))
             else -> UIMessage.assistant("ok")
@@ -83,6 +87,7 @@ object ProviderProbe {
         val bodies = LinkedBlockingQueue<JsonObject>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/chat/completions") { exchange ->
+            check(exchange.protocol == "HTTP/1.1")
             val body = Json.parseToJsonElement(exchange.requestBody.bufferedReader().readText()).jsonObject
             bodies.add(body)
             val stream = body.getValue("stream").jsonPrimitive.boolean
@@ -94,7 +99,7 @@ object ProviderProbe {
             exchange.responseBody.use { it.write(response.toByteArray()) }
         }
         server.start()
-        val client = OkHttpClient()
+        val client = OkHttpClient.Builder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
         try {
             val provider = Recording(ChatCompletionsAPI(client, KeyRoulette.default()))
             fun loop(plugin: String) = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
@@ -116,11 +121,17 @@ object ProviderProbe {
             suspend fun generate(stream: Boolean, input: List<UIMessage> = history): List<UIMessage> {
                 val operation = TavernEvents.operation(chat)
                 val plugin = if (provider.scenario == "plain") "" else if (stream || provider.scenario == "lost") "PRIVATE_SENTINEL {{char}}" else "<private-plugin>"
+                val settings = Settings(listOf(config), enableSystemPromptEscape = provider.scenario != "structure")
+                if (provider.scenario == "thought") {
+                    settings.customThought = CustomThoughtSettings(true, true,
+                        listOf(CustomThoughtRule(startTag = "<cot>", endTag = "</cot>")))
+                }
                 return loop(plugin).generateText(
-                    settings = Settings(listOf(config), enableSystemPromptEscape = provider.scenario != "structure"), model = Model(modelId = "probe"),
+                    settings = settings, model = Model(modelId = "probe"),
                     messages = input, inputTransformers = listOf(transform),
                     assistant = Assistant(assistant, stream), conversationId = chat, generationHooks = operation.hooks,
-                    tools = listOf(Tool("plugin_probe", "fixture", needsApproval = { provider.scenario == "approval" }) {
+                    headless = provider.scenario == "ask-background",
+                    tools = listOf(Tool("ask_user", "ask fixture") { error("unexpected ask execution") }, Tool("plugin_probe", "fixture", needsApproval = { provider.scenario == "approval" }) {
                         listOf(UIMessagePart.Text("paired"))
                     }),
                 ).filterIsInstance<GenerationChunk.Messages>().last().messages
@@ -133,6 +144,19 @@ object ProviderProbe {
                 generate(false)
                 check(dispatches == 0 && provider.calls.last().params.temperature == 0.8f)
             }
+            provider.calls.clear()
+            provider.scenario = "ask-foreground"
+            val pendingAsk = generate(false).last().getTools().single()
+            check(pendingAsk.approvalState == ToolApprovalState.Pending)
+            val front = provider.calls.single()
+            provider.calls.clear()
+            provider.scenario = "ask-background"
+            val backgroundReply = withTimeout(5000) { generate(false) }
+            check(backgroundReply.last().parts.filterIsInstance<UIMessagePart.Text>().single().text == "ok" && provider.calls.size == 2)
+            check(provider.calls.last().messages.flatMap { it.getTools() }.single().approvalState is ToolApprovalState.Denied)
+            check(front.messages.map { it.toText() } == provider.calls.first().messages.map { it.toText() })
+            check(front.params.tools.map { it.name } == provider.calls.first().params.tools.map { it.name })
+            println("""{"passed":"ask_user foreground pending, headless denied, identical prefix"}""")
             TavernEvents.host = inbox
             endpoint.listening = true
             provider.calls.clear()
@@ -148,7 +172,7 @@ object ProviderProbe {
             inbox.attach(key, endpoint)
             println("""{"passed":"direct, background, cancelled"}""")
             for ((scenario, stream) in listOf("wire" to false, "wire" to true, "retry" to false, "retry" to true,
-                "tool" to false, "approval" to false, "structure" to false, "plain" to false, "lost" to false,
+                "thought" to false, "tool" to false, "approval" to false, "structure" to false, "plain" to false, "lost" to false,
                 "invalid" to false, "throw" to false, "abort" to false)) {
                 provider.calls.clear()
                 provider.scenario = scenario
@@ -158,6 +182,18 @@ object ProviderProbe {
                     check(runCatching { generate(false) }.exceptionOrNull() is CancellationException)
                     check(provider.calls.isEmpty() && endpoint.size == 0)
                     println("""{"passed":"abort","calls":0}""")
+                    continue
+                }
+                if (scenario == "thought") {
+                    val raw = "<cot>hidden-thought</cot><div>html</div><UpdateVariable>keep</UpdateVariable>\n<StatusPlaceHolderImpl/>"
+                    val source = UIMessage.assistant(raw).copy(mvuData = "private-state", mvuRevision = 9)
+                    val output = generate(false, listOf(source, user))
+                    check(output.first() == source && output.first().toText() == raw)
+                    val sent = provider.calls.single().messages.single { it.id == source.id }
+                    check(sent.mvuData == source.mvuData && sent.mvuRevision == 9L)
+                    check("hidden-thought" !in sent.toText() && "StatusPlaceHolder" !in sent.toText())
+                    check("html" in sent.toText() && "keep" in sent.toText())
+                    println("""{"passed":"thought + MVU, immutable original"}""")
                     continue
                 }
                 if (scenario == "plain") {

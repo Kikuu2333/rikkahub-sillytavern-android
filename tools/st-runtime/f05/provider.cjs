@@ -59,6 +59,10 @@ module.exports = async function verify(page) {
             if (!packet.id) continue;
             assert.ok(!packet.payload.includes("PRIVATE_SENTINEL"), "transformed plugin leaked to JS");
             assert.doesNotMatch(packet.payload, /private-plugin|fake-private-key|private-state|127\.0\.0\.1/);
+            if (scenario === 'thought') {
+                assert.ok(packet.payload.includes('<div>html</div><UpdateVariable>keep</UpdateVariable>'));
+                assert.doesNotMatch(packet.payload, /hidden-thought/);
+            }
             if (scenario === 'lost') {
                 assert.ok(JSON.parse(packet.payload).messages.every(row => row.content.includes('已遮蔽')));
             }

@@ -1,0 +1,218 @@
+package me.rerere.rikkahub.data.repository
+
+import android.util.Log
+import java.sql.DriverManager
+import java.sql.ResultSet
+import java.time.Instant
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.*
+import kotlinx.serialization.json.*
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.MessageFlush
+import me.rerere.rikkahub.service.ConversationSession
+import me.rerere.rikkahub.utils.*
+
+const val TAG = "test"
+class SQLiteBlobTooBigException : RuntimeException()
+typealias SupportSQLiteDatabase = Db
+data class MessageNodeEntity(val id: String, val conversationId: String, val nodeIndex: Int,
+                             val messages: String, val selectIndex: Int)
+class Entity(val id: String)
+class Cursor(val rs: ResultSet) : AutoCloseable {
+    fun moveToFirst() = rs.next()
+    fun moveToNext() = rs.next()
+    fun getString(i: Int) = rs.getString(i + 1)
+    fun getInt(i: Int) = rs.getInt(i + 1)
+    fun isNull(i: Int) = rs.getObject(i + 1) == null
+    override fun close() = rs.statement.close()
+}
+
+// Only the DAO/transaction boundary is adapted. Metadata and FTS are outside the test.
+class Db(path: String) : AutoCloseable {
+    val conn = DriverManager.getConnection("jdbc:sqlite:$path")
+    override fun close() = conn.close()
+    fun query(sql: String) = Cursor(conn.createStatement().executeQuery(sql))
+    fun exec(sql: String, vararg args: Any) = conn.prepareStatement(sql).use { s ->
+        args.forEachIndexed { i, value -> s.setObject(i + 1, value) }
+        s.executeUpdate()
+    }
+    suspend fun <T> withTransaction(block: suspend () -> T): T {
+        if (!conn.autoCommit) return block()
+        conn.autoCommit = false
+        try {
+            return block().also { conn.commit() }
+        } catch (t: Throwable) {
+            conn.rollback()
+            throw t
+        } finally { conn.autoCommit = true }
+    }
+    fun getConversationById(id: String): Entity? = Entity(id)
+    fun update(c: Conversation) = Unit
+    fun indexConversation(c: Conversation) = Unit
+    fun getFavoriteNodeIdsOfConversation(id: String) = emptyList<String>()
+    fun insertAll(nodes: List<MessageNodeEntity>) = nodes.forEach {
+        exec("INSERT INTO message_node VALUES(?,?,?,?,?)", it.id, it.conversationId, it.nodeIndex, it.messages, it.selectIndex)
+    }
+    fun countNodesOfConversation(id: String) =
+        query("SELECT COUNT(*) FROM message_node WHERE conversation_id='$id'").use { it.moveToFirst(); it.getInt(0) }
+    fun deleteByConversation(id: String) = exec("DELETE FROM message_node WHERE conversation_id=?", id)
+    fun updateBranchData(chat: String, node: String, messages: String) =
+        exec("UPDATE message_node SET messages=? WHERE conversation_id=? AND id=?", messages, chat, node)
+    var fault = ""
+    fun getNodesOfConversationPaged(id: String, limit: Int, offset: Int): List<MessageNodeEntity> {
+        if (offset == 64 && fault == "throw") throw SQLiteBlobTooBigException()
+        val rows = mutableListOf<MessageNodeEntity>()
+        query("SELECT * FROM message_node WHERE conversation_id='$id' ORDER BY node_index LIMIT $limit OFFSET $offset").use {
+            while (it.moveToNext()) rows += MessageNodeEntity(it.getString(0), it.getString(1), it.getInt(2), it.getString(3), it.getInt(4))
+        }
+        return if (offset == 64 && fault == "short") rows.dropLast(1) else rows
+    }
+    fun rows(chat: String) = getNodesOfConversationPaged(chat, 1000, 0)
+}
+
+suspend fun blocked(block: suspend () -> Unit) {
+    try { block(); error("unsafe operation succeeded") } catch (_: IncompleteHistory) {}
+}
+
+fun main(args: Array<String>) = runBlocking {
+    val path = args[0] + "/history.db"
+    val draft = Conversation(assistantId = Uuid.random(), messageNodes = List(67) { i ->
+        MessageNode(messages = List(2) { b ->
+            UIMessage.assistant("damaged").copy(mvuData = """{"floor":$i,"branch":$b,"字":"😀"}""")
+        }, selectIndex = i % 2)
+    })
+    val id = draft.id
+    val chat = id.toString()
+    var persisted = emptyList<MessageNodeEntity>()
+    Db(path).use { db ->
+        db.exec("CREATE TABLE ConversationEntity(id TEXT PRIMARY KEY)")
+        db.exec("INSERT INTO ConversationEntity VALUES(?)", chat)
+        db.exec("CREATE TABLE message_node(id TEXT PRIMARY KEY,conversation_id TEXT,node_index INTEGER,messages TEXT,select_index INTEGER)")
+        val old = Old(db, draft)
+        val repo = Candidate(db, draft)
+        old.updateConversation(draft)
+        val original = db.rows(chat)
+        val base = repo.getConversationById(id)!!
+        check(base.historyOwner == id)
+        blocked { repo.updateConversation(draft, true) }
+        blocked { repo.updateConversation(base.copy(historyOwner = Uuid.random())) }
+        check(repo.updateIfUnchanged(draft, base.messageNodes) == null)
+        check(repo.updateIfUnchanged(base, base.messageNodes.reversed()) == null)
+        check(repo.updateIfUnchanged(base, base.messageNodes.drop(1)) == null)
+        check(db.rows(chat) == original)
+        fun reset() { db.deleteByConversation(chat); db.insertAll(original) }
+        fun damage(i: Int, data: String = "[") = db.exec("UPDATE message_node SET messages=? WHERE node_index=?", data, i)
+        damage(1)
+        val partial = old.getConversationById(id)!!
+        check(partial.messageNodes.map { it.id } == draft.messageNodes.filterIndexed { i, _ -> i != 1 }.map { it.id })
+        old.updateConversation(partial)
+        check(db.rows(chat)[1] == original[2].copy(nodeIndex = 1))
+        println("BEFORE unsafe: 67 -> 66, B lost, C (both original swipes) moved to floor 1")
+        reset()
+        db.fault = "throw"
+        check(old.getConversationById(id)!!.messageNodes.size == 64)
+        db.fault = ""
+        println("BEFORE unsafe: second page fault -> 64/67")
+        suspend fun refuse() {
+            val raw = db.rows(chat)
+            blocked { repo.getConversationById(id) }
+            blocked { repo.updateConversation(base.copy(messageNodes = partial.messageNodes), true) }
+            blocked { repo.updateIfUnchanged(base, partial.messageNodes) }
+            blocked { repo.saveBranchData(id, listOf(base.messageNodes[3])) }
+            blocked { repo.deleteRescueBranch(id, base.messageNodes[3].id, base.messageNodes[3].currentMessage.id) }
+            check(raw == db.rows(chat))
+            db.fault = ""
+            reset()
+        }
+        for (i in listOf(0,1,63,64,66)) { damage(i); refuse() }
+        for (fault in listOf("short","throw")) { db.fault = fault; refuse() }
+        for (set in listOf("select_index=-1","select_index=2","node_index=99")) {
+            db.exec("UPDATE message_node SET $set WHERE node_index=1")
+            refuse()
+        }
+        val swipe = JsonInstant.parseToJsonElement(original[1].messages).jsonArray
+        val noId = JsonObject(swipe[1].jsonObject - "id")
+        for (bad in listOf("[]", "[${swipe[0]},{}]", "[${swipe[0]},$noId]", original[2].messages)) {
+            damage(1, bad)
+            refuse()
+        }
+        println("AFTER 14 integrity faults x read/full/background/branch/rescue refused, all raw rows identical")
+        val ambiguous = original[1].messages.replaceFirst("damaged\"", "damaged\uD800\uDC22")
+            .replaceFirst("😀", "\uD800\uDC22")
+        damage(1, ambiguous)
+        refuse()
+        println("AFTER ambiguous repair, foreign and unproven owner, shortened/reordered background refused")
+        val damaged = original[1].messages.replaceFirst("damaged\"", "damaged\uD800\uDC22")
+        check(damaged != original[1].messages)
+        damage(1, damaged)
+        val repaired = repo.getConversationById(id)!!
+        repo.updateConversation(repaired)
+        check(db.rows(chat)[1] == original[1].copy(messages = original[1].messages.replaceFirst("damaged","damaged�")))
+        reset()
+        repo.updateConversation(base)
+        check(original == db.rows(chat))
+        val first = base.messageNodes.first()
+        val dirty = first.copy(messages = first.messages.map { it.copy(mvuData = "中😀\uD800a\uDC00") })
+        val clean = base.copy(messageNodes = listOf(dirty)).normalizeBranches().messageNodes.single()
+        check(clean.messages.all { it.mvuData == "中😀�a�" })
+        repo.saveBranchData(id, listOf(dirty))
+        check(repo.getConversationById(id)!!.messageNodes.first() == clean)
+        check(repo.updateIfUnchanged(base, base.messageNodes) == null)
+        check(db.rows(chat).drop(1) == original.drop(1))
+        val snapshot = db.rows(chat)
+        blocked { repo.saveBranchData(id, listOf(first.copy(messages = first.messages.reversed()))) }
+        blocked { repo.saveBranchData(id, listOf(first.copy(messages = first.messages.take(1)))) }
+        blocked { repo.saveBranchData(id, listOf(first, first.copy(id = Uuid.random(), messages = first.messages.map { it.copy(id = Uuid.random()) }))) }
+        check(db.rows(chat) == snapshot)
+        println("AFTER valid Unicode, merged quote repair, isolated surrogates, stale background and rollback OK")
+        val session = ConversationSession(id, base, this, {})
+        session.pendingDeletes.add(first.id)
+        session.variableNodes[first.id] = 0
+        session.rejectIncompleteHistory()
+        session.rehydrate(draft)
+        check(!session.contentTrusted && session.pendingDeletes.isEmpty() && session.variableNodes.isEmpty())
+        session.rehydrate(base)
+        check(session.contentTrusted && !session.publishSavedConversation(base, allowShrink = true))
+        val changes = base.messageNodes.drop(1).take(8).map { node ->
+            node.copy(messages = node.messages.map { it.copy(mvuData = "changed-${it.id}") })
+        }
+        changes.map { node -> async(Dispatchers.IO) {
+            session.saveMutex.withLock { repo.saveBranchData(id, listOf(node)) }
+        } }.awaitAll()
+        persisted = db.rows(chat)
+        check(persisted == original.mapIndexed { i, row ->
+            val changed = (listOf(clean) + changes).getOrNull(i)
+            if (changed == null) row else row.copy(messages = encodeBranches(changed.messages))
+        })
+        val inventory = nodeInventory(db)
+        check(nodeInventory(db, validate = false) == inventory)
+        check(repo.updateIfUnchanged(repo.getConversationById(id)!!, repo.getConversationById(id)!!.messageNodes) != null)
+        check(db.rows(chat) == persisted)
+        db.exec("VACUUM INTO ?", "$path.copy")
+        Db("$path.copy").use { staging ->
+            check(nodeInventory(staging) == inventory && staging.rows(chat) == persisted)
+            staging.exec("UPDATE message_node SET messages='[' WHERE node_index=1")
+            blocked { nodeInventory(staging) }
+        }
+        check(db.rows(chat) == persisted)
+        Db("$path.copy").use { staging ->
+            staging.exec("DELETE FROM ConversationEntity")
+            check(runCatching { nodeInventory(staging) }.isFailure)
+        }
+        val flush = MessageFlush()
+        check(flush.enqueue(setOf(first.id), false))
+        var failures = 0
+        withTimeout(1000) { flush.drain({ failures++ }) { _, _ -> throw IncompleteHistory(chat, 0, null) } }
+        check(failures == 1)
+    }
+    Db(path).use { db ->
+        check(db.rows(chat) == persisted)
+        val c = Candidate(db, draft).getConversationById(id)!!
+        check(c.messageNodes.map { it.id to it.selectIndex } == draft.messageNodes.map { it.id to it.selectIndex })
+        check(c.messageNodes.map { encodeBranches(it.messages) } == persisted.map { it.messages })
+    }
+    println("AFTER 8 serialized writers, terminal flush, VACUUM copy + corrupt staging, close/reopen 67 rows 134 swipes OK")
+}

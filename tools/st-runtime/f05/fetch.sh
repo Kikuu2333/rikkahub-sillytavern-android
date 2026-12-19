@@ -19,3 +19,7 @@ download org/json json 20250517
 download com/squareup/okhttp3 okhttp-jvm 5.5.0
 download com/squareup/okhttp3 okhttp-sse 5.5.0
 download com/squareup/okio okio-jvm 3.17.0
+download org/apache/commons commons-text 1.13.1
+download org/apache/commons commons-lang3 3.17.0
+download org/xerial sqlite-jdbc 3.49.1.0
+download org/jetbrains/kotlinx kotlinx-coroutines-test-jvm 1.11.0
