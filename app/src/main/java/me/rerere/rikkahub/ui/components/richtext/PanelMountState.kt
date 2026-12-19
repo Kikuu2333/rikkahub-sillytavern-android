@@ -315,6 +315,12 @@ internal class PanelMountState {
         appliedViewportCssPx = 0
     }
 
+    // Stop bridge delivery immediately. AndroidView release owns final destruction.
+    fun retire() {
+        isDisposed = true
+        webView?.let { TavernRuntimeManager.unregisterAuxWebView(it) }
+    }
+
     fun release() {
         onPanelMount = null
         isDisposed = true

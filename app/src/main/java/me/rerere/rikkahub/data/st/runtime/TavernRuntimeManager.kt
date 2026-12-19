@@ -2298,17 +2298,10 @@ object TavernRuntimeManager {
         val old = binding
         val next = old.bind(conversationId, assistantId)
         if (old === next) return
+        me.rerere.rikkahub.ui.components.richtext.PanelSessions.invalidate()
         binding = next
         bindEventInbox(next)
         isMvuActive = false
-        val previous = old.chatId
-        if (previous != null && previous != conversationId) {
-            runCatching {
-                me.rerere.rikkahub.ui.components.richtext.TavernPanelLoadScheduler.resetForTest()
-                me.rerere.rikkahub.ui.components.richtext.ActivePanelWebViewPool.clearAll()
-                me.rerere.rikkahub.ui.components.richtext.DetachedPanelWebViewCache.clearAll()
-            }
-        }
         postEvent(
             next,
             "active_conversation_changed",
@@ -2645,8 +2638,16 @@ object TavernRuntimeManager {
             val file = File(dir, LOG_FILE_NAME)
             synchronized(logFileLock) {
                 if (file.exists() && file.length() > LOG_FILE_MAX_BYTES) {
-                    val tail = file.readText().takeLast((LOG_FILE_MAX_BYTES / 2).toInt())
-                    file.writeText(tail.substringAfter('\n', tail))
+                    val contents = file.readText()
+                    val tail = contents.takeLast((LOG_FILE_MAX_BYTES / 2).toInt())
+                    // Keep a bounded history of short panel transitions across noisy script bursts.
+                    val history = contents.dropLast(tail.length).lineSequence()
+                        .filter { it.length <= 180 && it.contains("][debug] [P2F] g=") }
+                        .toList().takeLast(96)
+                    file.writeText(buildString {
+                        history.forEach { appendLine(it) }
+                        append(tail.substringAfter('\n', tail))
+                    })
                 }
                 file.appendText(line + "\n")
             }

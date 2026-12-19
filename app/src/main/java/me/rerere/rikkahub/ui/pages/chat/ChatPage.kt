@@ -54,6 +54,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -121,6 +122,8 @@ import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.st.extensions.buildRuntimeExtensionsJson
 import me.rerere.rikkahub.data.st.extensions.listExtensions
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
+import me.rerere.rikkahub.ui.components.richtext.LocalPanelRoute
+import me.rerere.rikkahub.ui.components.richtext.PanelRoute
 import me.rerere.rikkahub.data.st.runtime.buildCharacterJson
 import me.rerere.rikkahub.data.st.runtime.buildLorebookJson
 import me.rerere.rikkahub.data.st.runtime.buildTavernChatJson
@@ -486,10 +489,14 @@ private fun ChatPageContent(
     val pageState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val canBind = pageState == Lifecycle.State.RESUMED && conversationReady && !setting.init &&
         assistant.id == setting.getAssistantOf(conversation).id
-    LaunchedEffect(vm, canBind, tavernRuntimeEnabled, conversation.id, assistant.id) {
+    val panelRoute = remember(vm, conversation.id, assistant.id, assistant.frontendCardMode) {
+        PanelRoute(conversation.id.toString(), assistant.id.toString(), assistant.frontendCardMode.name)
+    }
+    LaunchedEffect(panelRoute, canBind) {
         if (!canBind) return@LaunchedEffect
         if (!tavernRuntimeEnabled) {
             TavernRuntimeManager.setActiveConversation(null)
+            panelRoute.publish()
             return@LaunchedEffect
         }
         val appContext = context.applicationContext
@@ -572,7 +579,8 @@ private fun ChatPageContent(
             if (hadGeneration) vm.stopGeneration()
             hadGeneration
         }
-        TavernRuntimeManager.setActiveConversation(conversation.id.toString(), assistant.id.toString())
+        TavernRuntimeManager.setActiveConversation(panelRoute.chat, panelRoute.assistant)
+        panelRoute.publish()
         TavernRuntimeManager.appendLog(
             "info",
             "[route] tavern bound conv=" + conversation.id + " assistant=" + assistant.id,
@@ -1626,6 +1634,7 @@ private fun ChatPageContent(
                 }
                 }
             } else {
+            CompositionLocalProvider(LocalPanelRoute provides panelRoute) {
             ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
@@ -1713,6 +1722,7 @@ private fun ChatPageContent(
                 },
 
             )
+            }
             }
         }
 

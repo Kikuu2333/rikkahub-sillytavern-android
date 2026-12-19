@@ -97,6 +97,28 @@ fun HtmlWebViewBlock(
     /** 面板所属消息 id：runtime 靠它定位楼层变量；为空退化为内容哈希。 */
     messageKey: String = "",
 ) {
+    val route = LocalPanelRoute.current
+    val session = if (route == null) PanelSessions.current else route.session
+    if (session == null || !session.open) {
+        Box(modifier.fillMaxWidth().height(CARD_MIN_HEIGHT))
+        return
+    }
+    var reload by remember(session, messageKey) { mutableIntStateOf(0) }
+    key(session, messageKey, reload) {
+        BoundPanel(session, html, modifier, onCollapse, panelTitleOverride, messageKey) { reload++ }
+    }
+}
+
+@Composable
+private fun BoundPanel(
+    session: PanelSession,
+    html: String,
+    modifier: Modifier,
+    onCollapse: (() -> Unit)?,
+    panelTitleOverride: String?,
+    messageKey: String,
+    restart: () -> Unit,
+) {
     TrackWebViewPresence()
     val displaySetting = LocalDisplaySettings.current
     val density = LocalDensity.current.density
@@ -115,11 +137,12 @@ fun HtmlWebViewBlock(
         String.format(Locale.US, "#%06X", 0xFFFFFF and colorScheme.onSurface.toArgb())
     }
 
+    val lease = remember(panelKey) { PanelLease(session, panelKey) }
     val mountState = remember(panelKey) {
-        DetachedPanelWebViewCache.getMountState(panelKey) ?: PanelMountState()
+        DetachedPanelWebViewCache.getMountState(lease.key) ?: PanelMountState()
     }
     var heightDp by remember(panelKey) {
-        mutableIntStateOf(PanelHeightCache.get(panelKey, contentHash))
+        mutableIntStateOf(PanelHeightCache.get(lease.key, contentHash))
     }
     val heightOwner = remember(panelKey) { PanelGeometry(heightDp) }
     var stage by remember(panelKey) {
@@ -127,28 +150,27 @@ fun HtmlWebViewBlock(
     }
     var slotGranted by remember(panelKey) { mutableStateOf(false) }
     var localCrashCount by remember(panelKey) { mutableIntStateOf(0) }
-    var rendererEpoch by remember(panelKey) { mutableIntStateOf(0) }
+    val rendererEpoch = lease
 
     val activeKeys by ActivePanelWebViewPool.activeKeys.collectAsState()
-    val hibernated = slotGranted && !activeKeys.contains(panelKey)
+    val hibernated = slotGranted && (lease.superseded || !activeKeys.contains(lease.key))
 
-    LaunchedEffect(panelKey) {
-        val slot = TavernPanelLoadScheduler.enqueue(panelKey, panelTitle)
+    LaunchedEffect(lease, slotGranted, hibernated) {
+        lease.trace("slotGranted=$slotGranted hibernated=$hibernated")
+    }
+    LaunchedEffect(lease) {
+        val slot = lease.enqueue(panelTitle) ?: return@LaunchedEffect
         stage = PanelLoadStage.Queued(
             panelTitle = panelTitle,
-            position = TavernPanelLoadScheduler.positionOf(panelKey) ?: 1,
+            position = TavernPanelLoadScheduler.positionOf(lease.key) ?: 1,
             totalQueued = maxOf(1, TavernPanelLoadScheduler.queueSize()),
         )
-        if (!slot.awaitTurn()) return@LaunchedEffect
+        if (!slot.awaitTurn() || !lease.acquire(slot)) return@LaunchedEffect
         stage = PanelLoadStage.LoadingWebView(panelTitle)
-        ActivePanelWebViewPool.acquire(panelKey)
         slotGranted = true
     }
-    DisposableEffect(panelKey) {
-        onDispose {
-            TavernPanelLoadScheduler.cancel(panelKey)
-            ActivePanelWebViewPool.release(panelKey)
-        }
+    DisposableEffect(lease) {
+        onDispose { lease.dispose() }
     }
     // 资源 settle 兜底：运行时 2500ms 未回调也不让阶段卡在资源加载
     LaunchedEffect(panelKey, slotGranted) {
@@ -166,29 +188,25 @@ fun HtmlWebViewBlock(
     }
 
     val applyHeight: (Int) -> Unit = { raw ->
-        if (raw > 0) {
+        if (raw > 0 && session.open && !lease.superseded && !mountState.isDisposed) {
             val (bounded, capped) = computePanelHeightConstraint(raw, density)
             if (capped) Log.w(TAG, "[panel] height $raw dp exceeds GPU safe max, clamped to $bounded dp")
-            PanelHeightCache.put(panelKey, contentHash, bounded)
+            PanelHeightCache.put(lease.key, contentHash, bounded)
             heightDp = bounded
             heightOwner.requestedDp = bounded
             stage = PanelLoadStage.ResourcesLoading(panelTitle)
-            TavernPanelLoadScheduler.markDone(panelKey)
+            lease.done()
         }
     }
 
     val reloadPanel: () -> Unit = {
-        PanelHeightCache.invalidateForMessage(panelKey)
-        DetachedPanelWebViewCache.evictAndDestroy(panelKey)
-        mountState.reloadNow()
-        heightDp = 0
-        heightOwner.requestedDp = 0
-        localCrashCount = 0
-        rendererEpoch += 1
-        if (!slotGranted) {
-            ActivePanelWebViewPool.acquire(panelKey)
-            slotGranted = true
-            stage = PanelLoadStage.LoadingWebView(panelTitle)
+        if (lease.current) {
+            lease.trace("reload")
+            PanelHeightCache.invalidateForMessage(lease.key)
+            DetachedPanelWebViewCache.evictAndDestroy(lease.key)
+            mountState.retire()
+            lease.dispose()
+            restart()
         }
     }
 
@@ -225,6 +243,7 @@ fun HtmlWebViewBlock(
                             createPanelContainer(
                                 ctx = ctx,
                                 key = panelKey,
+                                lease = lease,
                                 mountState = mountState,
                                 owner = heightOwner,
                                 onHeight = applyHeight,
@@ -237,12 +256,13 @@ fun HtmlWebViewBlock(
                         },
                         onRelease = { container ->
                             container.stopSampling()
-                            TavernPanelLoadScheduler.markDone(panelKey)
-                            if (!mountState.isDisposed && mountState.mounted) {
-                                DetachedPanelWebViewCache.parkContainer(panelKey, container, mountState)
+                            lease.done()
+                            session.untrack(mountState)
+                            container.event("release")
+                            if (lease.mayPark && !mountState.isDisposed && mountState.mounted) {
+                                DetachedPanelWebViewCache.parkContainer(lease.key, container, mountState, lease::trace)
                             } else {
-                                DetachedPanelWebViewCache.evictAndDestroy(panelKey)
-                                ActivePanelWebViewPool.release(panelKey)
+                                mountState.release()
                             }
                         },
                         // LazyColumn leaves height unbounded. Measure against the resolved Box
@@ -311,6 +331,7 @@ fun HtmlWebViewBlock(
                         createPanelContainer(
                             ctx = ctx,
                             key = "$panelKey#fullscreen",
+                            lease = lease,
                             mountState = fullscreenState,
                             owner = null,
                             onHeight = {},
@@ -323,6 +344,8 @@ fun HtmlWebViewBlock(
                     },
                     onRelease = { container ->
                         container.stopSampling()
+                        container.event("release")
+                        session.untrack(fullscreenState)
                         fullscreenState.release()
                     },
                     modifier = Modifier.fillMaxSize().onSizeChanged { fullscreenGeometry.slot = it },
@@ -378,6 +401,10 @@ private class PanelContainer(
     private var lastRaw = 0
     private var active = false
     private var earlyRaw = 0
+    var lifecycleLog: ((String) -> Unit)? = null
+    fun event(name: String) {
+        lifecycleLog?.invoke("id=${System.identityHashCode(getChildAt(0))} $name")
+    }
 
     fun markRestored() {
         restored = true
@@ -397,10 +424,12 @@ private class PanelContainer(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         active = true
+        event("attach")
         if (state.mounted) begin(if (restored) "restore" else "attach")
     }
 
     override fun onDetachedFromWindow() {
+        event("detach")
         stopSampling()
         super.onDetachedFromWindow()
     }
@@ -418,7 +447,10 @@ private class PanelContainer(
     }
 
     fun begin(reason: String) {
-        if (!active || current == null || samples >= MAX_SAMPLES) return
+        if (!active || current == null || samples >= MAX_SAMPLES) {
+            event("skip=$reason active=$active owner=${current != null} samples=$samples")
+            return
+        }
         cancelWindow()
         generation = TavernRuntimeManager.panelLogGeneration
         heights = 0
@@ -472,6 +504,7 @@ private class PanelContainer(
         val owner = current ?: return
         val token = epoch
         if (!valid(token, view)) {
+            event("invalid disposed=${state.isDisposed} mounted=${state.mounted} same=${state.webView === view} runtime=$generation/${TavernRuntimeManager.panelLogGeneration}")
             cancelWindow()
             return
         }
@@ -512,6 +545,7 @@ private class PanelContainer(
 private fun createPanelContainer(
     ctx: Context,
     key: String,
+    lease: PanelLease,
     mountState: PanelMountState,
     owner: PanelGeometry?,
     onHeight: (Int) -> Unit,
@@ -521,15 +555,24 @@ private fun createPanelContainer(
     TavernRuntimeManager.ensureContext(appContext)
     TavernRuntimeManager.ensureStarted(appContext)
 
-    DetachedPanelWebViewCache.takeContainer(key)?.let { cached ->
+    val inline = owner != null
+    val resourceKey = if (inline) lease.key else lease.key + "#fullscreen"
+    if (inline && DetachedPanelWebViewCache.getMountState(resourceKey) !== mountState) {
+        DetachedPanelWebViewCache.evictAndDestroy(resourceKey)
+    }
+    if (inline) DetachedPanelWebViewCache.takeContainer(resourceKey)?.let { cached ->
         val cachedContainer = cached.container as? PanelContainer ?: return@let
         mountState.attach(cached.webView ?: return@let)
-        TavernPanelLoadScheduler.markDone(key)
+        cachedContainer.lifecycleLog = lease::trace
+        cachedContainer.event("take")
+        lease.session.track(mountState)
+        lease.done()
         cachedContainer.markRestored()
         return cachedContainer
     }
 
     val container = PanelContainer(ctx, owner, mountState)
+    container.lifecycleLog = lease::trace
     container.layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -557,7 +600,7 @@ private fun createPanelContainer(
         isLongClickable = false
         setOnTouchListener { v, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                ActivePanelWebViewPool.touch(key)
+                if (inline && lease.session.open) ActivePanelWebViewPool.touch(resourceKey)
                 TavernRuntimeManager.recordWebViewBootStage("panel", key, "first_interaction")
                 if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
                     isFocusable = true
@@ -602,7 +645,7 @@ private fun createPanelContainer(
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                if (mountState.isDisposed) return
+                if (mountState.isDisposed || mountState.webView !== view) return
                 TavernRuntimeManager.recordWebViewBootStage("panel", key, "dom_content_loaded")
                 probePanelRuntime(view, mountState, key, retried = false)
             }
@@ -611,6 +654,12 @@ private fun createPanelContainer(
                 view: WebView,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
+                if (mountState.webView !== view) {
+                    TavernRuntimeManager.unregisterAuxWebView(view)
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    runCatching { view.destroy() }
+                    return true
+                }
                 val wasDisposed = mountState.isDisposed
                 Log.w(TAG, "panel renderer gone key=$key crashed=${detail?.didCrash()}")
                 me.rerere.rikkahub.utils.CrashHandler.logRendererCrash(
@@ -618,10 +667,10 @@ private fun createPanelContainer(
                     "HtmlWebViewBlock",
                     "renderer crashed=${detail?.didCrash()}",
                 )
-                DetachedPanelWebViewCache.evictAndDestroy(key)
+                if (inline && lease.current) DetachedPanelWebViewCache.evictAndDestroy(resourceKey)
                 container.stopSampling()
                 mountState.onRendererGone()
-                TavernPanelLoadScheduler.markDone(key)
+                if (inline) lease.done()
                 TavernRuntimeManager.onPanelRendererGone(
                     panelView = view,
                     messageKey = key,
@@ -636,8 +685,13 @@ private fun createPanelContainer(
                 return true
             }
         }
+        var firstHeight = true
         addJavascriptInterface(
             PanelBridge(Handler(Looper.getMainLooper()), mountState) { raw ->
+                if (firstHeight && raw > 0) {
+                    firstHeight = false
+                    container.event("height=$raw")
+                }
                 onHeight(raw)
                 container.observeHeight(raw)
             },
@@ -645,12 +699,17 @@ private fun createPanelContainer(
         )
         addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(this, panel = true), "RikkaBridge")
         mountState.attach(this)
-        mountState.onPanelMount = { container.begin("mount") }
+        mountState.onPanelMount = {
+            container.event("mount")
+            container.begin("mount")
+        }
         TavernRuntimeManager.registerAuxWebView(this, "panel")
         TavernRuntimeManager.recordWebViewBootStage("panel", key, "webview_created")
         loadUrl(TavernRuntimeManager.BASE_URL + "panel.html")
     }
     container.addView(webView)
+    lease.session.track(mountState)
+    container.event("create inline=$inline")
     return container
 }
 
@@ -662,7 +721,7 @@ private fun probePanelRuntime(
     retried: Boolean,
 ) {
     view.evaluateJavascript("typeof window.__rikkaPanelMount") { result ->
-        if (mountState.isDisposed) return@evaluateJavascript
+        if (mountState.isDisposed || mountState.webView !== view) return@evaluateJavascript
         if (result?.contains("function") == true) {
             TavernRuntimeManager.recordWebViewBootStage("panel", key, "runtime_ready")
             mountState.onPageReady()

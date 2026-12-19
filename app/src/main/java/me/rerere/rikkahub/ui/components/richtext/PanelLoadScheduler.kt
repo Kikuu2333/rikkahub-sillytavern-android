@@ -39,14 +39,24 @@ internal object TavernPanelLoadScheduler {
     const val SINGLE_PANEL_TIMEOUT_MS = 2500L
     const val INTER_PANEL_COOLDOWN_MS = 60L
 
-    class Slot internal constructor(val key: String, val title: String) {
+    class Slot internal constructor(val key: String, val title: String, private val epoch: Long) {
         internal val gate = CompletableDeferred<Unit>()
         internal val done = CompletableDeferred<Unit>()
 
+        @Volatile private var cancelled = false
+        val usable get() = !cancelled && epoch == generation && gate.isCompleted && !gate.isCancelled
+
+        internal fun cancel() {
+            cancelled = true
+            gate.cancel()
+            done.complete(Unit)
+        }
+
         /** 挂起直到轮到本面板；被取消时返回 false。 */
-        suspend fun awaitTurn(): Boolean = runCatching { gate.await() }.isSuccess
+        suspend fun awaitTurn(): Boolean = runCatching { gate.await() }.isSuccess && usable
     }
 
+    @Volatile private var generation = 0L
     private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val pendingQueue = ArrayDeque<Slot>()
@@ -73,7 +83,7 @@ internal object TavernPanelLoadScheduler {
                 ensurePumpLocked()
                 return existing
             }
-            slot = Slot(key, title)
+            slot = Slot(key, title, generation)
             if (prioritize) pendingQueue.addFirst(slot) else pendingQueue.addLast(slot)
             publishLocked()
             Log.i(PANEL_TAG, "[scheduler] queued key=$key pending=${pendingQueue.size}")
@@ -83,33 +93,18 @@ internal object TavernPanelLoadScheduler {
     }
 
     /** 面板完成首次装载（onPageFinished/首帧高度），放行下一个。 */
-    fun markDone(key: String) {
+    fun markDone(slot: Slot) {
         synchronized(lock) {
-            val active = activeRequest
-            if (active != null && active.key == key) active.done.complete(Unit)
-            val idx = pendingQueue.indexOfFirst { it.key == key }
-            if (idx >= 0) {
-                pendingQueue.removeAt(idx).done.complete(Unit)
-                publishLocked()
-            }
+            if (activeRequest === slot) slot.done.complete(Unit)
         }
     }
 
-    fun cancel(key: String) {
+    fun cancel(slot: Slot) {
         synchronized(lock) {
-            val active = activeRequest
-            if (active != null && active.key == key) {
-                active.gate.cancel()
-                active.done.complete(Unit)
-            }
-            val idx = pendingQueue.indexOfFirst { it.key == key }
-            if (idx >= 0) {
-                val removed = pendingQueue.removeAt(idx)
-                removed.gate.cancel()
-                removed.done.complete(Unit)
-                publishLocked()
-            }
-            Log.i(PANEL_TAG, "[scheduler] cancel key=$key")
+            slot.cancel()
+            if (activeRequest === slot) activeRequest = null
+            pendingQueue.remove(slot)
+            publishLocked()
         }
     }
 
@@ -124,11 +119,13 @@ internal object TavernPanelLoadScheduler {
 
     fun queueSize(): Int = synchronized(lock) { pendingQueue.size + (if (activeRequest != null) 1 else 0) }
 
-    fun resetForTest() {
+    fun reset() {
         synchronized(lock) {
+            generation++
             pumpJob?.cancel()
             pumpJob = null
-            activeRequest?.done?.complete(Unit)
+            activeRequest?.cancel()
+            pendingQueue.forEach { it.cancel() }
             activeRequest = null
             pendingQueue.clear()
             _queueSnapshot.value = emptyList()
@@ -144,10 +141,11 @@ internal object TavernPanelLoadScheduler {
 
     private fun ensurePumpLocked() {
         if (pumpJob?.isActive == true) return
-        pumpJob = scope.launch { pumpLoop() }
+        val epoch = generation
+        pumpJob = scope.launch { pumpLoop(epoch) }
     }
 
-    private suspend fun pumpLoop() {
+    private suspend fun pumpLoop(epoch: Long) {
         var waited = 0L
         while (!hostReadyProvider() && waited < HOST_READY_WAIT_MAX_MS) {
             delay(50L)
@@ -155,18 +153,21 @@ internal object TavernPanelLoadScheduler {
         }
         while (true) {
             val next = synchronized(lock) {
+                if (generation != epoch) return
                 if (pendingQueue.isEmpty()) {
+                    pumpJob = null
                     activeRequest = null
                     publishLocked()
                     return
                 }
                 pendingQueue.removeFirst().also { activeRequest = it }.also { publishLocked() }
             }
-            Log.i(PANEL_TAG, "[scheduler] grant key=${next.key} title=${next.title}")
+            Log.i(PANEL_TAG, "[scheduler] grant key=${next.key}")
             next.gate.complete(Unit)
             withTimeoutOrNull(SINGLE_PANEL_TIMEOUT_MS) { next.done.await() }
             synchronized(lock) {
-                if (activeRequest?.key == next.key) activeRequest = null
+                if (generation != epoch) return
+                if (activeRequest === next) activeRequest = null
                 publishLocked()
             }
             delay(INTER_PANEL_COOLDOWN_MS)

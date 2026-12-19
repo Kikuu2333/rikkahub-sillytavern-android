@@ -88,6 +88,7 @@ internal object DetachedPanelWebViewCache {
         val key: String,
         val container: FrameLayout,
         val mountState: PanelMountState,
+        val trace: (String) -> Unit,
     ) {
         val webView: WebView? get() = container.getChildAt(0) as? WebView
     }
@@ -105,6 +106,7 @@ internal object DetachedPanelWebViewCache {
     fun takeContainer(key: String): CachedPanelEntry? = synchronized(lock) {
         val entry = entries.remove(key) ?: return null
         mainHandler.post {
+            if (entry.mountState.isDisposed) return@post
             entry.webView?.let { wv ->
                 wv.onResume()
                 runCatching {
@@ -119,10 +121,11 @@ internal object DetachedPanelWebViewCache {
         entry
     }
 
-    fun parkContainer(key: String, container: FrameLayout, mountState: PanelMountState) {
+    fun parkContainer(key: String, container: FrameLayout, mountState: PanelMountState, trace: (String) -> Unit) {
+        trace("park")
         val overflow = mutableListOf<CachedPanelEntry>()
         synchronized(lock) {
-            val old = entries.put(key, CachedPanelEntry(key, container, mountState))
+            val old = entries.put(key, CachedPanelEntry(key, container, mountState, trace))
             if (old != null && old.container !== container) overflow += old
             while (entries.size > MAX_DETACHED_WEBVIEWS) {
                 val eldest = entries.entries.firstOrNull() ?: break
@@ -154,8 +157,14 @@ internal object DetachedPanelWebViewCache {
     }
 
     private fun destroy(entry: CachedPanelEntry) {
+        entry.trace("evict")
+        entry.mountState.retire()
         mainHandler.post {
-            entry.mountState.release()
+            if (entry.mountState.isDisposed && entry.mountState.webView === entry.webView) {
+                entry.mountState.release()
+            } else {
+                entry.webView?.let { runCatching { it.destroy() } }
+            }
             (entry.container.parent as? ViewGroup)?.removeView(entry.container)
             entry.container.removeAllViews()
         }
