@@ -275,17 +275,15 @@ internal class InteractionsAPI(
     // 酒馆模式强制关闭与档位 OFF 等效：省略 thinking_level 时 Gemini 会沿用默认（思考照开）
     private fun thinkingLevel(params: TextGenerationParams): String? {
         val level = if (params.disableReasoning) ReasoningLevel.OFF else params.reasoningLevel
+        val extendedLevels = ModelRegistry.GEMINI_3_SERIES.match(modelId = params.model.modelId) ||
+            ModelRegistry.GEMINI_4.match(modelId = params.model.modelId)
         return when (level) {
             ReasoningLevel.AUTO -> null
-            ReasoningLevel.OFF -> {
-                val supportsMinimal = ModelRegistry.GEMINI_3_SERIES.match(modelId = params.model.modelId) ||
-                    ModelRegistry.GEMINI_4.match(modelId = params.model.modelId)
-                if (supportsMinimal) "minimal" else "low"
-            }
+            ReasoningLevel.OFF -> if (extendedLevels) "minimal" else "low"
             ReasoningLevel.LOW -> "low"
             ReasoningLevel.MEDIUM -> "medium"
             ReasoningLevel.HIGH -> "high"
-            ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "xhigh"
+            ReasoningLevel.XHIGH, ReasoningLevel.MAX -> if (extendedLevels) "xhigh" else "high"
         }
     }
 

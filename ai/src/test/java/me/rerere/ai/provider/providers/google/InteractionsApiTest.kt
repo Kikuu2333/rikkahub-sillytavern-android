@@ -134,6 +134,9 @@ class InteractionsApiTest {
         assertEquals("minimal", thinkingLevel("gemini-3-flash-preview", ReasoningLevel.OFF))
         assertEquals("low", thinkingLevel("gemini-2.5-flash", ReasoningLevel.OFF))
         assertEquals("high", thinkingLevel("gemini-2.5-pro", ReasoningLevel.XHIGH))
+        assertEquals("high", thinkingLevel("gemini-2.5-flash", ReasoningLevel.MAX))
+        assertEquals("xhigh", thinkingLevel("gemini-3.8-flash", ReasoningLevel.XHIGH))
+        assertEquals("xhigh", thinkingLevel("gemini-4-pro", ReasoningLevel.MAX))
         // 酒馆模式强制关闭：档位是 AUTO 也必须显式下发关闭，省略参数会被服务端默认开启
         assertEquals("minimal", thinkingLevel("gemini-3-flash-preview", ReasoningLevel.AUTO, disableReasoning = true))
         assertEquals("low", thinkingLevel("gemini-2.5-flash", ReasoningLevel.AUTO, disableReasoning = true))
