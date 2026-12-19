@@ -206,7 +206,7 @@ class BackupManagerTest {
             input.messageNodes.forEachIndexed { i, node ->
                 old.execSQL(
                     "INSERT INTO message_node(id,conversation_id,node_index,messages,select_index) VALUES (?,?,?,?,?)",
-                    arrayOf(node.id.toString(), key, i, encodeBranches(node.messages), node.selectIndex),
+                    arrayOf<Any>(node.id.toString(), key, i, encodeBranches(node.messages), node.selectIndex),
                 )
             }
             DatabaseBackup.createSnapshot(old, source)
