@@ -11,8 +11,14 @@ image='system-images;android-35;google_apis;x86_64'
 sdkmanager --install platform-tools emulator "$image"
 emulator -no-window -version
 emulator -accel-check
-echo no | avdmanager create avd -n hd_u3a -k "$image" --device pixel_6
-config="${ANDROID_AVD_HOME:-$HOME/.android/avd}/hd_u3a.avd/config.ini"
+export ANDROID_AVD_HOME="$RUNNER_TEMP/u3-avds"
+mkdir -p "$ANDROID_AVD_HOME"
+avd="$ANDROID_AVD_HOME/hd_u3a.avd"
+echo no | avdmanager create avd -n hd_u3a -k "$image" --device pixel_6 --path "$avd"
+config="$avd/config.ini"
+test -f "$config"
+avdmanager list avd
+emulator -list-avds | grep -Fx hd_u3a
 sed -i -e '/^vm.heapSize/d' -e '/^disk.dataPartition.size/d' "$config"
 printf 'vm.heapSize=1024\ndisk.dataPartition.size=8192M\n' >>"$config"
 adb start-server
