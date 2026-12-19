@@ -43,6 +43,8 @@ data class Conversation(
     val newConversation: Boolean = false,
     // In-memory fence against detached saves predating a script structure change.
     @Transient internal val messageEpoch: Long = 0,
+    // Only a complete read or confirmed new chat owns writable history. Never deserialize trust.
+    @Transient internal val historyOwner: Uuid? = null,
 ) {
     val files: List<Uri>
         get() = messageNodes

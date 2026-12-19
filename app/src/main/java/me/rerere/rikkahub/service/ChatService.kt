@@ -164,6 +164,8 @@ import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withAssistantUpdate
 import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.repository.normalizeBranches
+import me.rerere.rikkahub.data.repository.IncompleteHistory
 import me.rerere.rikkahub.data.repository.CoupleRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -587,6 +589,9 @@ class ChatService(
     suspend fun initializeConversation(conversationId: Uuid) {
         sessionManager.withSession(conversationId) { session ->
             ensureInitialized(session)
+            if (!session.contentTrusted || session.state.value.historyOwner != conversationId) {
+                throw IncompleteHistory(conversationId.toString(), -1, null)
+            }
             settingsStore.selectAssistant(session.state.value.assistantId)
 
         }
@@ -619,7 +624,7 @@ class ChatService(
                     id = session.id,
                     assistantId = assistant.id,
                     newConversation = true
-                )
+                ).copy(historyOwner = session.id)
                 val draftFolderId = session.state.value.folderId
                 // 合并开场白：几条开场白是同一条消息的多个 swipe，而不是几条独立消息
                 if (assistant.mergeGreetings && presetMessages.size > 1) {
@@ -3022,7 +3027,9 @@ class ChatService(
         synchronized(session) {
             if (!session.contentTrusted || !valid()) return false
             val before = session.state.value
-            val change = transform(before)
+            if (before.historyOwner != id) return false
+            val raw = transform(before)
+            val change = raw.copy(conversation = raw.conversation.normalizeBranches(raw.nodes))
             if (sessionManager.get(id) !== session || !valid()) return false
             if (change.nodes.isEmpty()) return true
             session.publishMessageChange(change)
@@ -3032,10 +3039,15 @@ class ChatService(
         }
         appScope.launch(Dispatchers.IO) {
             try {
-                session.messageFlush.drain({ Log.e(TAG, "Retrying message save for $id", it) }) { ids, content ->
+                session.messageFlush.drain({
+                    if (it is IncompleteHistory) {
+                        session.rejectIncompleteHistory()
+                        addError(it, id)
+                    } else Log.e(TAG, "Retrying message save for $id", it)
+                }) { ids, content ->
                     session.saveMutex.withLock {
                         if (sessionManager.get(id) !== session) return@withLock
-                        check(session.contentTrusted)
+                        if (!session.contentTrusted) throw IncompleteHistory(id.toString(), -1, null)
                         val (current, targets, receipts) = synchronized(session) {
                             val snapshot = session.state.value
                             val targets = ids.mapNotNull { nodeId ->
@@ -3160,15 +3172,18 @@ class ChatService(
         }
 
         val exists = conversationRepo.existsConversationById(conversation.id)
+        if (exists && conversation.historyOwner != conversationId) {
+            throw IncompleteHistory(conversationId.toString(), -1, null)
+        }
         if (!exists && conversation.title.isBlank() && conversation.messageNodes.isEmpty()) {
             return false // 新会话且为空时不保存
         }
 
         // 防「把对话改属主」：已有会话的 assistantId 绝不该被一次保存改掉
         // （后台触发时的空会话曾导致全部对话被改属主、消息被清空）。
-        if (exists) {
-            val existing = conversationRepo.getConversationById(conversation.id)
-            if (existing != null && existing.assistantId != conversation.assistantId) {
+        val existing = if (exists) conversationRepo.getConversationById(conversation.id) else null
+        if (existing != null) {
+            if (existing.assistantId != conversation.assistantId) {
                 Log.e(
                     TAG,
                     "Refusing to save conversation $conversationId: assistantId would change " +
@@ -3183,7 +3198,7 @@ class ChatService(
         // 防「节点数倒退」：分页/摘要轻量对象的 messageNodes 恒为空，
         // 直接整行写回会静默截断历史；删除走 allowShrink = true 显式声明。
         if (exists && !allowShrink) {
-            val existingNodes = conversationRepo.getConversationById(conversation.id)?.messageNodes
+            val existingNodes = existing?.messageNodes
             if (!existingNodes.isNullOrEmpty() && conversation.messageNodes.size < existingNodes.size) {
                 Log.e(
                     TAG,
@@ -3198,7 +3213,10 @@ class ChatService(
 
         // 会话落库即视为开始，此时把助手的配置固定到会话上
         val settings = settingsStore.awaitLoaded()
-        fun prepare(value: Conversation) = value.bindConfig(settings).fillModelSnapshots(settings)
+        fun prepare(value: Conversation): Conversation {
+            val prepared = value.bindConfig(settings).fillModelSnapshots(settings).normalizeBranches()
+            return if (exists) prepared else prepared.copy(historyOwner = conversationId)
+        }
         var before = conversation
         var receipts = emptyList<() -> Unit>()
         val toSave = if (publish) {
@@ -3223,7 +3241,7 @@ class ChatService(
         if (!exists) {
             conversationRepo.insertConversation(toSave)
         } else {
-            conversationRepo.updateConversation(toSave)
+            conversationRepo.updateConversation(toSave, allowShrink)
         }
 
         // A native full save can overtake the F03 writer. Release earlier

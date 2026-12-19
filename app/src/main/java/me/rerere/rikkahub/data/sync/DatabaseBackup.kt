@@ -5,7 +5,13 @@ import android.util.Log
 import androidx.sqlite.db.SupportSQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.uuid.Uuid
+import me.rerere.rikkahub.data.repository.NodeSequence
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.data.db.AppDatabaseSchema
 import me.rerere.rikkahub.data.db.DatabaseSchemaReconciler
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
@@ -47,10 +53,18 @@ internal object DatabaseBackup {
      * 「备份库能不能变成当前结构」，所以这里显式跑迁移链（覆盖 v1 → 当前版本），再把结构对齐到
      * AppDatabaseSchema，最后删掉 room_master_table，让 Room 按当前 schema 校验并重写 identity hash。
      */
-    fun upgradeToCurrent(context: Context, databaseFile: File, json: Json) {
+    fun upgradeToCurrent(context: Context, databaseFile: File) {
         val target = AppDatabaseSchema.VERSION
         open(context, databaseFile, SQLiteDatabase.OPEN_READWRITE) { database ->
             val from = database.version
+            // Work only on staging. Legacy migration code can silently skip rows.
+            val legacy = !tableExists(database, "message_node")
+            val expected = if (legacy) {
+                check(from < 12) { "备份缺少消息表，已停止恢复" }
+                legacyInventory(database)
+            } else {
+                nodeInventory(database, validate = from >= target)
+            }
             // 别的发行版（上游 rikkahub）的版本号可能比本地高。本地没有它的新结构，但迁移链是为了
             // 「本地旧库」写的，从更高版本往回跑只会读到不存在的列，所以跳过迁移，由下面的一致性
             // 对齐把结构收敛到当前 schema：本地缺的表/列补上，多出来的删掉。
@@ -68,7 +82,10 @@ internal object DatabaseBackup {
                 }
             }
             DatabaseSchemaReconciler.reconcile(database)
-            dropUnreadableMessages(database, json)
+            val actual = nodeInventory(database, generatedNodeIds = legacy)
+            check(actual == expected) {
+                "消息节点或分支身份在升级中发生变化，已停止恢复。请保留原始备份。"
+            }
             database.version = target
             database.execSQL("DROP TABLE IF EXISTS room_master_table")
             checkpoint(database)
@@ -76,35 +93,65 @@ internal object DatabaseBackup {
         removeSidecars(databaseFile)
     }
 
-    /**
-     * 把消息里本地读不懂的部件丢掉。
-     *
-     * 上游写进消息的部件类型（例如 Notice）本地没有对应实现，留着会让该会话每次打开都反序列化
-     * 失败——整个会话从列表里消失。这里在交给 Room 之前按行重写一次，读得懂的部件原样保留，
-     * 只有确实改过内容的行才会被 UPDATE。
-     */
-    private fun dropUnreadableMessages(database: SupportSQLiteDatabase, json: Json) {
-        if (!tableExists(database, "message_node")) return
-        val updates = mutableListOf<Pair<String, String>>()
-        database.query("SELECT id, messages FROM message_node").use { cursor ->
+    // Migration 11→12 allocates node IDs. Compare original chat, floor, selection and swipe IDs.
+    private fun legacyInventory(database: SupportSQLiteDatabase): List<String> = buildList {
+        database.query("SELECT id,nodes FROM ConversationEntity ORDER BY id").use { cursor ->
             while (cursor.moveToNext()) {
-                val id = cursor.getString(0) ?: continue
-                val messages = cursor.getString(1) ?: continue
-                val sanitized = ForeignBackupCompat.sanitizeMessagesJson(messages, json) ?: continue
-                updates.add(id to sanitized)
+                val chat = requireNotNull(cursor.getString(0))
+                JsonInstant.parseToJsonElement(cursor.getString(1)).jsonArray.forEachIndexed { index, item ->
+                    val node = item.jsonObject
+                    val selected = node["selectIndex"]?.jsonPrimitive?.int ?: 0
+                    val branches = branchIds(node.getValue("messages").jsonArray)
+                    add("$chat//$index/$selected/$branches")
+                }
             }
         }
-        if (updates.isEmpty()) return
-        database.beginTransaction()
-        try {
-            for ((id, messages) in updates) {
-                database.execSQL("UPDATE message_node SET messages = ? WHERE id = ?", arrayOf(messages, id))
+    }
+
+    private fun branchIds(messages: kotlinx.serialization.json.JsonArray) = messages.joinToString {
+        Uuid.parse(it.jsonObject.getValue("id").jsonPrimitive.content).toString()
+    }
+
+    // Staging and compatibility exports must never silently filter a damaged swipe.
+    fun nodeInventory(
+        database: SupportSQLiteDatabase,
+        validate: Boolean = true,
+        generatedNodeIds: Boolean = false,
+    ): List<String> {
+        database.query(
+            "SELECT 1 FROM message_node m LEFT JOIN ConversationEntity c ON c.id=m.conversation_id WHERE c.id IS NULL LIMIT 1"
+        ).use { check(!it.moveToFirst()) { "备份存在无所属会话的消息，已停止操作" } }
+        val result = mutableListOf<String>()
+        var previous: String? = null
+        var sequence: NodeSequence? = null
+        database.query(
+            "SELECT conversation_id,id,node_index,select_index,messages FROM message_node ORDER BY conversation_id,node_index"
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val chat = requireNotNull(cursor.getString(0))
+                val id = requireNotNull(cursor.getString(1))
+                require(!cursor.isNull(2) && !cursor.isNull(3))
+                val index = cursor.getInt(2)
+                val selected = cursor.getInt(3)
+                val data = requireNotNull(cursor.getString(4))
+                if (chat != previous) {
+                    previous = chat
+                    sequence = NodeSequence(chat)
+                }
+                val branches = if (validate) {
+                    checkNotNull(sequence).read(id, index, data, selected).messages.joinToString { it.id.toString() }
+                } else {
+                    // Older part type names may not decode until migrations run.
+                    branchIds(JsonInstant.parseToJsonElement(data).jsonArray)
+                }
+                val identity = if (generatedNodeIds) "" else id
+                result.add("$chat/$identity/$index/$selected/$branches")
             }
-            database.setTransactionSuccessful()
-        } finally {
-            database.endTransaction()
         }
-        Log.w(TAG, "清理了 ${updates.size} 条消息里本地不支持的内容")
+        database.query("SELECT count(*) FROM message_node").use {
+            check(it.moveToFirst() && it.getInt(0) == result.size)
+        }
+        return result
     }
 
     private fun tableExists(database: SupportSQLiteDatabase, name: String): Boolean =

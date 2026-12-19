@@ -121,7 +121,12 @@ class ChatVM(
 
         // 初始化对话
         viewModelScope.launch {
-            chatService.initializeConversation(_conversationId)
+            try {
+                chatService.initializeConversation(_conversationId)
+            } catch (e: me.rerere.rikkahub.data.repository.IncompleteHistory) {
+                chatService.addError(e, _conversationId)
+                return@launch
+            }
             withContext(Dispatchers.IO) {
                 TavernVariableStore.ensureInitialized(context)
                 val old = TavernVariableStore.getMessageVars(_conversationId.toString()) as? JsonArray

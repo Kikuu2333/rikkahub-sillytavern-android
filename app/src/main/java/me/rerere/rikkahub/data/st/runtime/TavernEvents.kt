@@ -230,6 +230,8 @@ internal class TavernReceipts {
         branches == null || (nodes != null && branches.containsAll(nodes))
     }.keys.toList()
 
+    fun discardUncommitted() = waiting.clear()
+
     fun committed(batch: List<() -> Unit>) {
         for (receipt in batch) if (waiting.keys.remove(receipt)) receipt()
     }

@@ -100,7 +100,7 @@ class RescueVM(
         }
     }
 
-    // 逐条丢弃读不懂的消息，既然目标是修闪退，解不开的那条也要能列出来删掉
+    // 仅供预览。删除需重新校验完整会话，禁止回写此处的宽松解码结果。
     private suspend fun readMessages(conversationId: Uuid): List<RescueMessage> =
         messageNodeDAO.getNodesOfConversation(conversationId.toString()).flatMap { entity ->
             ForeignBackupCompat.decodeMessages(entity.messages, JsonInstant).map { message ->
@@ -136,21 +136,11 @@ class RescueVM(
     }
 
     private suspend fun dropMessageFromNode(conversationId: Uuid, message: RescueMessage): Boolean {
-        val entity = messageNodeDAO.getNodesOfConversation(conversationId.toString())
-            .firstOrNull { it.id == message.nodeId } ?: return false
-        val remaining = ForeignBackupCompat.decodeMessages(entity.messages, JsonInstant)
-            .filterNot { it.id.toString() == message.messageId }
-        if (remaining.isEmpty()) {
-            messageNodeDAO.deleteById(entity.id)
-        } else {
-            messageNodeDAO.update(
-                entity.copy(
-                    messages = JsonInstant.encodeToString(remaining),
-                    selectIndex = 0,
-                )
-            )
+        return try {
+            conversationRepository.deleteRescueBranch(conversationId, Uuid.parse(message.nodeId), Uuid.parse(message.messageId))
+        } catch (_: me.rerere.rikkahub.data.repository.IncompleteHistory) {
+            false
         }
-        return true
     }
 
     fun clearConversation(conversationId: Uuid, onDone: (Boolean) -> Unit) {

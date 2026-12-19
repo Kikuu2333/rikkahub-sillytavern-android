@@ -26,7 +26,7 @@ interface MessageNodeDAO {
         offset: Int
     ): List<MessageNodeEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAll(nodes: List<MessageNodeEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

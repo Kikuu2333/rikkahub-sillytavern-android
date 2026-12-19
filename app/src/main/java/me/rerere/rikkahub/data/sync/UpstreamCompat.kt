@@ -116,6 +116,7 @@ internal object UpstreamCompat {
         )
         SQLiteDatabase.openDatabase(configuration, null) { error("Upstream backup database is corrupt") }
             .use { database ->
+                val inventory = DatabaseBackup.nodeInventory(database)
                 database.version = DATABASE_VERSION
                 database.execSQL(
                     "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)"
@@ -128,6 +129,7 @@ internal object UpstreamCompat {
                 dropLocalTables(database)
                 dropLocalColumns(database)
                 dropLocalAnnotations(database, json)
+                check(DatabaseBackup.nodeInventory(database) == inventory)
                 DatabaseBackup.checkpoint(database)
             }
         DatabaseBackup.removeSidecars(databaseFile)

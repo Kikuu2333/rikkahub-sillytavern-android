@@ -85,9 +85,20 @@ class ConversationSession(
         }
     }
 
+    // Do not release receipts from a failed write on a later successful save.
+    @Synchronized
+    internal fun rejectIncompleteHistory() {
+        contentTrusted = false
+        eventReceipts.discardUncommitted()
+        variableNodes.clear()
+        pendingDeletes.clear()
+    }
+
     /** 用数据库里的真实内容重新填充，并恢复可信标记。 */
+    @Synchronized
     fun rehydrate(conversation: Conversation) {
-        _state.value = conversation
+        if (contentTrusted || conversation.id != id || conversation.historyOwner != id) return
+        _state.value = conversation.copy(messageEpoch = state.value.messageEpoch + 1)
         contentTrusted = true
     }
 
