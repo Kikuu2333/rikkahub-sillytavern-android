@@ -10,8 +10,8 @@ const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rec
 
 async function fixture(browser, rev, config) {
     const page = await browser.newPage({
-        viewport: { width: 360, height: config.inline ? 80 : 800 },
-        screen: { width: 360, height: 800 }, deviceScaleFactor: config.dpr ?? 3, isMobile: true,
+        viewport: { width: 360, height: config.inline ? 80 : (config.dialogDp ?? 800) },
+        screen: { width: 360, height: config.screenDp ?? 800 }, deviceScaleFactor: config.dpr ?? 3, isMobile: true,
     });
     page.setDefaultTimeout(10000);
     page.on('pageerror', e => console.warn(rev, e.message));
@@ -277,10 +277,41 @@ async function viewport(browser) {
     }
 }
 
+// Model the Android height response only. Native constraints are tested separately in p2d/layout.py.
+async function layoutSamples(browser) {
+    for (const inline of [true, false]) {
+        for (const [from, to, delay] of [[86], [86, 667, 1150], [932, 931, 630],
+            [2925], [3765, 3841, 76], ['100vh']]) {
+            const style = from === '100vh' ? 'min-height:100vh;' : 'height:' + from + 'px';
+            const change = to ? `setTimeout(()=>document.getElementById('box').style.height='${to}px',${delay})` : '';
+            const html = `<div id="box" style="${style}"></div><script>
+                window.runs=(window.runs||0)+1;window.initial=innerHeight;${change}</script>`;
+            const page = await fixture(browser, 'HEAD', {
+                inline, resize: inline, cap: 1489, px: 873, dpr: 2.75, screenDp: 873, dialogDp: 816,
+                key: inline ? 'n#m' : 'n#m#fullscreen', html,
+            });
+            const expected = from === '100vh' ? [873] : to ? [from, to] : [from];
+            const h = inline ? Math.min(1489, expected.at(-1)) : 816;
+            await page.waitForFunction(([raw, target]) => diag.sizes.at(-1) === raw && innerHeight === target,
+                [expected.at(-1), h], { polling: 50 });
+            await page.waitForTimeout(1600);
+            const result = await page.evaluate(() => ({
+                raw: diag.sizes, initial: window.initial, final: innerHeight, dpr: devicePixelRatio,
+                runs: window.runs, error: diag.error,
+            }));
+            console.log(inline ? 'inline' : 'fullscreen', from, JSON.stringify(result));
+            assert.deepEqual(result, { raw: expected, initial: inline ? 80 : 816, final: h,
+                dpr: 2.75, runs: 1, error: undefined });
+            await page.close();
+        }
+    }
+}
+
 (async () => {
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
     try {
         console.log('Chromium', browser.version());
+        if (process.argv.includes('--layout')) return await layoutSamples(browser);
         if (process.argv.includes('--viewport')) return await viewport(browser);
         for (const rev of versions.slice(1)) await host(browser, rev);
         if (process.argv.includes('--host')) return;

@@ -23,6 +23,7 @@ internal class PanelMountState {
     var webView: WebView? = null
         private set
 
+    internal var onPanelMount: (() -> Unit)? = null
     private var pageReady = false
 
     @Volatile
@@ -298,6 +299,7 @@ internal class PanelMountState {
     }
 
     fun onRendererGone() {
+        onPanelMount = null
         cancelReadyProbe()
         if (coalescedRemountScheduled) {
             coalescedRemountScheduled = false
@@ -314,6 +316,7 @@ internal class PanelMountState {
     }
 
     fun release() {
+        onPanelMount = null
         isDisposed = true
         cancelReadyProbe()
         coalescedRemountScheduled = false
@@ -409,6 +412,7 @@ internal class PanelMountState {
                     "}catch(e){console.error('[panel] remount err',e);}",
                 null,
             )
+            onPanelMount?.invoke()
             return
         }
         everMounted = true
@@ -427,6 +431,7 @@ internal class PanelMountState {
                 "}catch(e){console.error('[panel] mount err',e);}",
             null,
         )
+        onPanelMount?.invoke()
     }
 }
 

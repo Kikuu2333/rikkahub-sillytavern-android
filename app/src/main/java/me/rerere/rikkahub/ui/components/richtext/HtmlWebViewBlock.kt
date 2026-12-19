@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -53,10 +54,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -112,13 +115,13 @@ fun HtmlWebViewBlock(
         String.format(Locale.US, "#%06X", 0xFFFFFF and colorScheme.onSurface.toArgb())
     }
 
-    val heightOwner = remember(panelKey) { Any() }
     val mountState = remember(panelKey) {
         DetachedPanelWebViewCache.getMountState(panelKey) ?: PanelMountState()
     }
     var heightDp by remember(panelKey) {
         mutableIntStateOf(PanelHeightCache.get(panelKey, contentHash))
     }
+    val heightOwner = remember(panelKey) { PanelGeometry(heightDp) }
     var stage by remember(panelKey) {
         mutableStateOf<PanelLoadStage>(PanelLoadStage.WaitingHost(panelTitle))
     }
@@ -168,6 +171,7 @@ fun HtmlWebViewBlock(
             if (capped) Log.w(TAG, "[panel] height $raw dp exceeds GPU safe max, clamped to $bounded dp")
             PanelHeightCache.put(panelKey, contentHash, bounded)
             heightDp = bounded
+            heightOwner.requestedDp = bounded
             stage = PanelLoadStage.ResourcesLoading(panelTitle)
             TavernPanelLoadScheduler.markDone(panelKey)
         }
@@ -178,6 +182,7 @@ fun HtmlWebViewBlock(
         DetachedPanelWebViewCache.evictAndDestroy(panelKey)
         mountState.reloadNow()
         heightDp = 0
+        heightOwner.requestedDp = 0
         localCrashCount = 0
         rendererEpoch += 1
         if (!slotGranted) {
@@ -197,6 +202,7 @@ fun HtmlWebViewBlock(
                     if (heightDp > 0) Modifier.height(heightDp.dp)
                     else Modifier.heightIn(min = CARD_MIN_HEIGHT)
                 )
+                .onSizeChanged { heightOwner.box = it }
         ) {
             if (localCrashCount > MAX_RENDERER_CRASH_REBUILDS) {
                 RendererCrashCard(onReload = reloadPanel, modifier = Modifier.fillMaxSize())
@@ -230,6 +236,7 @@ fun HtmlWebViewBlock(
                             container.observeOwner(heightOwner, density, screenHeightDp)
                         },
                         onRelease = { container ->
+                            container.stopSampling()
                             TavernPanelLoadScheduler.markDone(panelKey)
                             if (!mountState.isDisposed && mountState.mounted) {
                                 DetachedPanelWebViewCache.parkContainer(panelKey, container, mountState)
@@ -238,7 +245,9 @@ fun HtmlWebViewBlock(
                                 ActivePanelWebViewPool.release(panelKey)
                             }
                         },
-                        modifier = Modifier.fillMaxSize(),
+                        // LazyColumn leaves height unbounded. Measure against the resolved Box
+                        // (including its initial minimum), never an UNSPECIFIED WebView height.
+                        modifier = Modifier.matchParentSize().onSizeChanged { heightOwner.slot = it },
                     )
                 }
                 if (heightDp == 0) {
@@ -287,12 +296,16 @@ fun HtmlWebViewBlock(
     }
 
     if (showFullscreen) {
+        val fullscreenGeometry = remember(panelKey) { PanelGeometry() }
         val fullscreenState = remember(panelKey) { PanelMountState() }
         Dialog(
             onDismissRequest = { showFullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Box(modifier = Modifier.fillMaxSize().background(colorScheme.surface)) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(colorScheme.surface)
+                    .onSizeChanged { fullscreenGeometry.box = it },
+            ) {
                 AndroidView(
                     factory = { ctx ->
                         createPanelContainer(
@@ -306,10 +319,13 @@ fun HtmlWebViewBlock(
                     },
                     update = { container ->
                         fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")
-                        container.observeOwner(null, density, screenHeightDp)
+                        container.observeOwner(fullscreenGeometry, density, screenHeightDp)
                     },
-                    onRelease = { fullscreenState.release() },
-                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { container ->
+                        container.stopSampling()
+                        fullscreenState.release()
+                    },
+                    modifier = Modifier.fillMaxSize().onSizeChanged { fullscreenGeometry.slot = it },
                 )
                 IconButton(
                     onClick = { showFullscreen = false },
@@ -326,59 +342,169 @@ fun HtmlWebViewBlock(
     }
 }
 
-/** 面板容器：不拦截触摸，WebView 拿到完整手势，按钮点击才算"真点击"。 */
-private class PanelContainer(context: Context, private val callbackOwner: Any?) : FrameLayout(context) {
-    // Diagnostic only. Never replace the bridge callback or keep a composition alive.
-    private var currentOwner = callbackOwner
-    private var density = 0f
-    private var windowDp = 0
-    var restored = false
-    private var callbackDensity = 0f
-    private var samples = 0
-    private var lastRaw = 0
-    private var heights = 0
+// Plain fields only: observing a layout must never invalidate Compose measurements.
+private class PanelGeometry(initialDp: Int = 0) {
+    var box = IntSize.Zero
+    var slot = IntSize.Zero
+    var changes = 0
+    var requestedDp = initialDp
+        set(value) {
+            if (value != field) changes++
+            field = value
+        }
+}
 
-    fun observeOwner(owner: Any?, newDensity: Float, screenDp: Int) {
-        val changed = currentOwner !== owner || windowDp != screenDp || density != newDensity
-        if (callbackDensity == 0f) callbackDensity = newDensity
-        currentOwner = owner
-        windowDp = screenDp
-        density = newDensity
-        if (changed && lastRaw > 0) sample("update")
+/** Single-view diagnostic budget, shared across document reloads and cache restores. */
+private class PanelContainer(
+    context: Context,
+    private val callbackOwner: PanelGeometry?,
+    private val state: PanelMountState,
+) : FrameLayout(context) {
+    private companion object {
+        const val MAX_SAMPLES = 12
     }
 
-    fun observeHeight(raw: Int) {
-        if (raw <= 0) return
-        lastRaw = raw
-        if (heights < 2) {
-            heights++
-            sample("height")
+    // A dedicated handler: cancellation must never remove application callbacks.
+    private val timer = Handler(Looper.getMainLooper())
+    private var epoch = 0
+    private var generation = -1L
+    private var current: PanelGeometry? = null
+    private var density = 0f
+    private var windowDp = 0
+    private var restored = false
+    private var samples = 0
+    private var layouts = 0
+    private var heights = 0
+    private var lastRaw = 0
+    private var active = false
+    private var earlyRaw = 0
+
+    fun markRestored() {
+        restored = true
+        current = null // Wait for this composition's geometry before comparing owners.
+    }
+
+    fun observeOwner(owner: PanelGeometry, newDensity: Float, screenDp: Int) {
+        val first = current == null
+        val changed = current != null && (current !== owner || windowDp != screenDp || density != newDensity)
+        current = owner
+        windowDp = screenDp
+        density = newDensity
+        if (first && active && state.mounted) begin(if (restored) "restore" else "attach")
+        if (changed && active && generation >= 0) sample("config")
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        active = true
+        if (state.mounted) begin(if (restored) "restore" else "attach")
+    }
+
+    override fun onDetachedFromWindow() {
+        stopSampling()
+        super.onDetachedFromWindow()
+    }
+
+    fun stopSampling() {
+        active = false
+        earlyRaw = 0
+        cancelWindow()
+    }
+
+    private fun cancelWindow() {
+        epoch++
+        generation = -1L
+        timer.removeCallbacksAndMessages(null)
+    }
+
+    fun begin(reason: String) {
+        if (!active || current == null || samples >= MAX_SAMPLES) return
+        cancelWindow()
+        generation = TavernRuntimeManager.panelLogGeneration
+        heights = 0
+        lastRaw = 0
+        sample(reason)
+        if (earlyRaw > 0) {
+            val pending = earlyRaw
+            earlyRaw = 0
+            observeHeight(pending)
         }
     }
 
+    fun observeHeight(raw: Int) {
+        if (raw <= 0 || !active || samples >= MAX_SAMPLES) return
+        if (generation < 0) {
+            // The JS pending-HTML path can report before the first native mount notification.
+            if (samples == 0) earlyRaw = raw
+            return
+        }
+        lastRaw = raw
+        heights++
+        if (heights <= 2) sample("height")
+        if (heights == 1 && generation >= 0) {
+            for (ms in listOf(500L, 3000L, 8000L)) {
+                timer.postDelayed({ sample("+$ms") }, ms)
+            }
+        }
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        val web = getChildAt(0)
+        val oldWidth = web?.width ?: 0
+        val oldHeight = web?.height ?: 0
+        super.onLayout(changed, l, t, r, b)
+        if (
+            active && generation >= 0 && layouts < 3 && web != null &&
+            (oldWidth != web.width || oldHeight != web.height)
+        ) {
+            layouts++
+            timer.post { sample("layout") }
+        }
+    }
+
+    private fun valid(token: Int, view: WebView): Boolean =
+        active && token == epoch && !state.isDisposed && state.webView === view &&
+            state.mounted && generation == TavernRuntimeManager.panelLogGeneration
+
     private fun sample(reason: String) {
-        if (samples >= 6 || density <= 0f) return
+        if (!active || samples >= MAX_SAMPLES) return
         val view = getChildAt(0) as? WebView ?: return
-        samples++
+        val owner = current ?: return
+        val token = epoch
+        if (!valid(token, view)) {
+            cancelWindow()
+            return
+        }
+        val id = "${System.identityHashCode(view)}/$token/${++samples}"
         val mode = if (callbackOwner == null) "fullscreen" else "inline"
-        val limit = if (callbackOwner == null) "fill" else computePanelHeightConstraint(lastRaw, callbackDensity).first.toString()
-        val prefix = "[P2B] id=${System.identityHashCode(view)} mode=$mode reason=$reason density=$density" +
-            " windowDp=$windowDp raw=$lastRaw limitDp=$limit restored=$restored ownerMatch=${currentOwner === callbackOwner}"
+        val limit = callbackOwner?.requestedDp?.toString() ?: "fill"
+        val rect = Rect()
+        val visible = if (view.isAttachedToWindow && view.getGlobalVisibleRect(rect)) rect.flattenToString() else "none"
+        fun View.metrics() = "${measuredWidth}x$measuredHeight/${width}x$height," +
+            "${isAttachedToWindow.toIntFlag()}${isLaidOut.toIntFlag()}${isLayoutRequested.toIntFlag()}${isShown.toIntFlag()}/$visibility"
+        // Write native geometry even if the renderer never answers.
+        TavernRuntimeManager.appendLog("debug", "[P2B] [P2D] id=$id mode=$mode reason=$reason density=$density" +
+            " windowDp=$windowDp raw=$lastRaw limitDp=$limit restored=$restored ownerMatch=${callbackOwner == null || current === callbackOwner}" +
+            " h=$heights reqDp=${owner.requestedDp}#${owner.changes} boxPx=${owner.box} slotPx=${owner.slot}" +
+            " framePx=${metrics()} webPx=${view.metrics()} rectPx=$visible alpha=${view.alpha} hw=${view.isHardwareAccelerated} layer=${view.layerType}")
         runCatching {
             view.evaluateJavascript(
                 """(function(){
                     var root=document.getElementById('rikka-panel-root');
                     return [window.__rikkaViewportHeightPx||0,
                         parseFloat(document.documentElement.style.getPropertyValue('--rikka-panel-vh'))||0,
-                        devicePixelRatio,innerHeight,root?root.offsetHeight:0];
+                        devicePixelRatio,innerHeight,root?root.offsetHeight:0,innerWidth];
                 })()""",
             ) { result ->
-                val geometry = result?.takeIf { it.length <= 96 && it.matches(Regex("""\[[0-9., ]+\]""")) }
-                TavernRuntimeManager.appendLog("debug", "$prefix [injectedCss,vhCss,dpr,inner,root]=$geometry")
+                if (valid(token, view)) {
+                    val geometry = result?.takeIf { it.length <= 96 && it.matches(Regex("""\[[0-9., ]+\]""")) }
+                    TavernRuntimeManager.appendLog("debug", "[P2D] id=$id [injectedCss,vhCss,dpr,inner,root,width]=$geometry")
+                }
             }
         }
     }
 
+    private fun Boolean.toIntFlag() = if (this) 1 else 0
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = false
 }
 
@@ -387,7 +513,7 @@ private fun createPanelContainer(
     ctx: Context,
     key: String,
     mountState: PanelMountState,
-    owner: Any?,
+    owner: PanelGeometry?,
     onHeight: (Int) -> Unit,
     onCrash: () -> Unit,
 ): PanelContainer {
@@ -399,11 +525,11 @@ private fun createPanelContainer(
         val cachedContainer = cached.container as? PanelContainer ?: return@let
         mountState.attach(cached.webView ?: return@let)
         TavernPanelLoadScheduler.markDone(key)
-        cachedContainer.restored = true
+        cachedContainer.markRestored()
         return cachedContainer
     }
 
-    val container = PanelContainer(ctx, owner)
+    val container = PanelContainer(ctx, owner, mountState)
     container.layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -493,6 +619,7 @@ private fun createPanelContainer(
                     "renderer crashed=${detail?.didCrash()}",
                 )
                 DetachedPanelWebViewCache.evictAndDestroy(key)
+                container.stopSampling()
                 mountState.onRendererGone()
                 TavernPanelLoadScheduler.markDone(key)
                 TavernRuntimeManager.onPanelRendererGone(
@@ -518,6 +645,7 @@ private fun createPanelContainer(
         )
         addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(this, panel = true), "RikkaBridge")
         mountState.attach(this)
+        mountState.onPanelMount = { container.begin("mount") }
         TavernRuntimeManager.registerAuxWebView(this, "panel")
         TavernRuntimeManager.recordWebViewBootStage("panel", key, "webview_created")
         loadUrl(TavernRuntimeManager.BASE_URL + "panel.html")

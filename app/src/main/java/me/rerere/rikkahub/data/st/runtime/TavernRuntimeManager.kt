@@ -719,6 +719,7 @@ object TavernRuntimeManager {
     /** 当前焦点会话（由聊天页面/生成流程更新）。 */
     @Volatile private var binding = RuntimeBinding()
     val activeConversationId: String? get() = binding.chatId
+    internal val panelLogGeneration: Long get() = binding.generation
 
     /** 当前焦点会话所属的助手 ID（用于立绘/CG 资源解析与 Node 伴生服务会话隔离）。 */
     val activeAssistantId: String?
