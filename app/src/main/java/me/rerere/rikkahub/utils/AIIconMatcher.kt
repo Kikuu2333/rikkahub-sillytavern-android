@@ -54,6 +54,7 @@ fun computeAIIconByName(name: String): String? {
         PATTERN_LONGCAT.containsMatchIn(lowerName) -> "longcat-color.svg"
         PATTERN_ELEVENLABS.containsMatchIn(lowerName) -> "elevenlabs.svg"
         PATTERN_FISH_AUDIO.containsMatchIn(lowerName) -> "fish-audio.svg"
+        PATTERN_NOVELAI.containsMatchIn(lowerName) -> "novelai.svg"
         PATTERN_RIKKAHUB.containsMatchIn(lowerName) -> "rikkahub.svg"
         PATTERN_SEARCH_LINKUP.containsMatchIn(lowerName) -> "linkup.png"
         PATTERN_SEARCH_BING.containsMatchIn(lowerName) -> "bing.png"
@@ -79,7 +80,7 @@ private val PATTERN_ANTHROPIC = Regex("anthropic")
 private val PATTERN_CLAUDE = Regex("claude")
 private val PATTERN_DEEPSEEK = Regex("deepseek")
 private val PATTERN_GROK = Regex("grok")
-private val PATTERN_QWEN = Regex("qwen|qwq|qvq|\\bwanx?[\\d-]")
+private val PATTERN_QWEN = Regex("qwen|qwq|qvq|happywan|\\bwanx?[\\d-]")
 private val PATTERN_DOUBAO = Regex("doubao|豆包|火山")
 private val PATTERN_OPENROUTER = Regex("openrouter")
 private val PATTERN_ZHIPU = Regex("zhipu|智谱|glm")
@@ -114,11 +115,12 @@ private val PATTERN_VERCEL = Regex("vercel")
 private val PATTERN_GROQ = Regex("groq")
 private val PATTERN_TOKENPONY = Regex("tokenpony|小马算力")
 private val PATTERN_SHATANG = Regex("砂糖|shatang|ota1245")
-private val PATTERN_LING = Regex("ling|ring|百灵")
+private val PATTERN_LING = Regex("\\b(ling|ring)(?![a-z])|百灵")
 private val PATTERN_MIMO = Regex("mimo|xiaomi|小米")
 private val PATTERN_LONGCAT = Regex("longcat")
 private val PATTERN_ELEVENLABS = Regex("elevenlabs")
 private val PATTERN_FISH_AUDIO = Regex("fish.?audio|fishaudio")
+private val PATTERN_NOVELAI = Regex("novelai|\\bnai\\b|nai-diffusion")
 
 private val PATTERN_SEARCH_LINKUP = Regex("linkup")
 private val PATTERN_SEARCH_BING = Regex("bing")
