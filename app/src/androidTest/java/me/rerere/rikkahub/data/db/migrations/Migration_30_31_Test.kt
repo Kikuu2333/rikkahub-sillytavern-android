@@ -3,7 +3,7 @@ package me.rerere.rikkahub.data.db.migrations
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
+import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.db.AppDatabase
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -21,7 +21,7 @@ class Migration_30_31_Test {
         InstrumentationRegistry.getInstrumentation(),
         AppDatabase::class.java,
         emptyList(),
-        RequerySQLiteOpenHelperFactory(),
+        SQLiteConfiguration.openHelperFactory(InstrumentationRegistry.getInstrumentation().targetContext),
     )
 
     @Test

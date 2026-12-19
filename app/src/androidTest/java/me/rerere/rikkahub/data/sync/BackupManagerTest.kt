@@ -1,6 +1,19 @@
 package me.rerere.rikkahub.data.sync
 
 import android.content.Context
+import android.util.Log
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.db.entity.FavoriteEntity
+import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.repository.IncompleteHistory
+import me.rerere.rikkahub.data.repository.RescueAction
+import me.rerere.rikkahub.data.repository.u3Emulator
+import me.rerere.rikkahub.data.repository.u3History
+import me.rerere.rikkahub.data.repository.u3Repository
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -168,6 +181,86 @@ class BackupManagerTest {
         assertTrue(failed)
         assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
         assertEquals("live", probe(liveDatabase))
+    }
+
+    @Test fun twiceThroughZipAndPendingRestore() = runBlocking(Dispatchers.IO) {
+        u3Emulator()
+        val scope = AppScope()
+        try {
+            var store = SettingsStore(context, scope)
+            val original = store.awaitLoaded()
+            val sample = u3History(4, original.getCurrentAssistant().id)
+            val key = sample.id.toString()
+            val file = File(context.filesDir, "${FileFolders.UPLOAD}/fixture.txt")
+            file.parentFile!!.mkdirs()
+            file.writeText("synthetic attachment 😀")
+            val marker = "HD-U3A-${sample.id}"
+            store.update { it.copy(titlePrompt = marker) }
+            manager = BackupManager(context, liveDatabase, store, JsonInstant)
+            liveDatabase.u3Repository(scope).insertConversation(sample)
+            val favorite = FavoriteEntity(
+                id = Uuid.random().toString(), type = "node", refKey = "node:$key:${sample.messageNodes.last().id}",
+                refJson = "{}", snapshotJson = "{}", createdAt = 1, updatedAt = 1,
+            )
+            liveDatabase.favoriteDao().upsert(favorite)
+            suspend fun roundTrip(pass: Int) {
+                val raw = liveDatabase.messageNodeDao().getNodesOfConversation(key)
+                val archive = manager.createBackup(includeDatabase = true, includeFiles = true)
+                ZipFile(archive).use { zip ->
+                    check(zip.getEntry(DatabaseBackup.ARCHIVE_DATABASE) != null)
+                    check(zip.getEntry("settings.json") != null)
+                    check(zip.getEntry("${FileFolders.UPLOAD}/fixture.txt") != null)
+                    check(zip.getEntry(DatabaseBackup.WAL) == null)
+                }
+                // Prove publication actually replaces all four destinations.
+                store.update { it.copy(titlePrompt = "mutated") }
+                file.writeText("mutated")
+                liveDatabase.favoriteDao().deleteById(favorite.id)
+                liveDatabase.messageNodeDao().deleteByConversation(key)
+                manager.stageRestore(archive, includeDatabase = true, includeFiles = true)
+                check(liveDatabase.messageNodeDao().countNodesOfConversation(key) == 0)
+                liveDatabase.close()
+                check(BackupManager.applyPendingRestore(context, JsonInstant))
+                liveDatabase = AppDatabaseFactory.create(context)
+                store = SettingsStore(context, scope)
+                manager = BackupManager(context, liveDatabase, store, JsonInstant)
+                check(store.awaitLoaded().titlePrompt == marker)
+                check(file.readText() == "synthetic attachment 😀")
+                check(liveDatabase.favoriteDao().getByRefKey(favorite.refKey) == favorite)
+                check(liveDatabase.messageNodeDao().getNodesOfConversation(key) == raw)
+                val loaded = checkNotNull(liveDatabase.u3Repository(scope).getConversationById(sample.id))
+                check(loaded.messageNodes.map { it.id.toString() } == raw.map { it.id })
+                check(loaded.messageNodes.map { it.selectIndex } == raw.map { it.selectIndex })
+                check(loaded.messageNodes.map { it.messages } == sample.messageNodes
+                    .filter { n -> raw.any { it.id == n.id.toString() } }.map { it.messages })
+                Log.i("HD-U3A", "ZIP pass=$pass nodes=${raw.size} settings, attachment, favorite and branches OK")
+            }
+            roundTrip(1)
+            roundTrip(2)
+            suspend fun rejected() {
+                val raw = liveDatabase.messageNodeDao().getNodesOfConversation(key)
+                val bad = manager.createBackup(includeDatabase = true, includeFiles = true)
+                val failure = runCatching { manager.stageRestore(bad, true, true) }.exceptionOrNull()
+                check(failure is IncompleteHistory) { "Unexpected staging failure: ${failure?.javaClass}" }
+                check(!File(context.noBackupFilesDir, "backup-restore/pending").exists())
+                check(liveDatabase.messageNodeDao().getNodesOfConversation(key) == raw)
+                check(bad.isFile && file.readText() == "synthetic attachment 😀")
+            }
+            val dao = liveDatabase.messageNodeDao()
+            val row = dao.getNodesOfConversation(key)[1]
+            dao.update(row.copy(messages = "["))
+            rejected()
+            dao.update(row)
+            dao.deleteById(row.id)
+            rejected()
+            val repo = liveDatabase.u3Repository(scope)
+            val plan = repo.inspectRescue(sample.id)
+            check(plan.sparse)
+            checkNotNull(repo.applyRescue(plan, RescueAction.Reindex))
+            roundTrip(3)
+        } finally {
+            scope.cancel()
+        }
     }
 
     private fun probe(database: AppDatabase): String = database.openHelper.readableDatabase

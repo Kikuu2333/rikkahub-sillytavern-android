@@ -1,0 +1,184 @@
+package me.rerere.rikkahub.data.repository
+
+import android.os.Build
+import android.util.Log
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.nio.file.Files
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.db.AppDatabase
+import me.rerere.rikkahub.data.db.AppDatabaseFactory
+import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
+import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.st.runtime.TavernEvents
+import me.rerere.rikkahub.data.st.runtime.TavernInbox
+import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.pages.rescue.RescueVM
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.core.context.GlobalContext
+
+// Tests using the process-wide graph are restricted to a newly created CI emulator.
+internal fun u3Emulator() {
+    check(InstrumentationRegistry.getArguments().getString("u3a") == "fresh-avd")
+    check(Build.HARDWARE in listOf("ranchu", "goldfish"))
+    check(Build.SUPPORTED_ABIS.first() == "x86_64")
+    check(InstrumentationRegistry.getInstrumentation().targetContext.packageName.endsWith(".debug"))
+}
+
+internal fun u3History(n: Int, assistant: Uuid = Uuid.random()) =
+    Conversation(assistantId = assistant, messageNodes = List(n) { i ->
+        MessageNode(messages = List(2) { b ->
+            UIMessage.assistant("indexed $i branch $b").copy(mvuData = """{"i":$i,"b":$b,"test":"😀"}""")
+        }, selectIndex = i % 2)
+    })
+
+internal fun AppDatabase.u3Repository(scope: AppScope, nodes: MessageNodeDAO = messageNodeDao()) =
+    ConversationRepository(conversationDao(), nodes, favoriteDao(), this,
+        FilesManager(InstrumentationRegistry.getInstrumentation().targetContext,
+            FilesRepository(managedFileDao()), GenMediaRepository(genMediaDao()), scope),
+        MessageFtsManager(this))
+
+private fun AppDatabase.indexed(chat: String) = openHelper.writableDatabase.query(
+    "SELECT message_id, text FROM message_fts WHERE conversation_id=? ORDER BY message_id", arrayOf(chat)
+).use { c -> buildList { while (c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
+
+private suspend fun AppDatabase.failIndex(block: suspend () -> Unit) {
+    val sql = openHelper.writableDatabase
+    sql.execSQL("CREATE TRIGGER u3_fail BEFORE INSERT ON message_fts_content BEGIN SELECT RAISE(ABORT,'U3A FTS'); END")
+    try {
+        val error = runCatching { block() }.exceptionOrNull()
+        check(error != null && error.stackTrace.any { it.className.endsWith("MessageFtsManager") }) {
+            "Expected failure in production FTS writer, got ${error?.javaClass}"
+        }
+        Log.i("HD-U3A", "FTS injection reached writer: ${error.javaClass.simpleName}")
+    } finally {
+        sql.execSQL("DROP TRIGGER u3_fail")
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+class U3IntegrationTest {
+    @Test fun nativeFtsRollbackAndPaging() = runBlocking(Dispatchers.IO) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val dir = Files.createTempDirectory(context.cacheDir.toPath(), "u3a").toFile()
+        val path = File(dir, "db").absolutePath
+        val scope = AppScope()
+        val input = u3History(67)
+        val id = input.id
+        val key = id.toString()
+        try {
+            val db = AppDatabaseFactory.create(context, path)
+            val expected = try {
+                val dao = db.messageNodeDao()
+                val repo = db.u3Repository(scope)
+                repo.insertConversation(input)
+                val base = checkNotNull(repo.getConversationById(id))
+                val rows = dao.getNodesOfConversation(key)
+                val index = db.indexed(key)
+                check(rows.size == 67 && index.size == 134)
+                val sql = db.openHelper.writableDatabase
+                check(sql.javaClass.name.startsWith("io.requery."))
+                sql.query("SELECT sqlite_version(), count(*) FROM message_fts WHERE message_fts MATCH 'indexed'").use {
+                    check(it.moveToFirst() && it.getInt(1) == 134)
+                    Log.i("HD-U3A", "driver=${sql.javaClass.name} sqlite=${it.getString(0)} simpleMatches=134")
+                }
+                val maps = File("/proc/self/maps").readText()
+                for (name in listOf("libsqlite3x.so", "libsimple.so")) {
+                    check(name in maps)
+                    Log.i("HD-U3A", "loaded=$name")
+                }
+                val short = object : MessageNodeDAO by dao {
+                    override suspend fun getNodesOfConversationPaged(
+                        conversationId: String, limit: Int, offset: Int
+                    ): List<MessageNodeEntity> {
+                        val page = dao.getNodesOfConversationPaged(conversationId, limit, offset)
+                        return if (offset == 64) page.dropLast(1) else page
+                    }
+                }
+                val partial = db.u3Repository(scope, short)
+                check(runCatching { partial.updateConversation(base) }.exceptionOrNull() is IncompleteHistory)
+                check(dao.getNodesOfConversation(key) == rows)
+                val changed = base.copy(title = "must roll back", messageNodes = base.messageNodes.dropLast(1))
+                db.failIndex { repo.updateConversation(changed, allowShrink = true) }
+                check(dao.getNodesOfConversation(key) == rows && db.indexed(key) == index)
+                check(repo.getConversationById(id)?.title == base.title)
+                db.failIndex { repo.updateIfUnchanged(base, base.messageNodes + u3History(1).messageNodes) }
+                check(dao.getNodesOfConversation(key) == rows && db.indexed(key) == index)
+                val plan = repo.inspectRescue(id)
+                val first = base.messageNodes.first()
+                db.failIndex { repo.applyRescue(plan, RescueAction.Delete(first.id, first.currentMessage.id)) }
+                check(dao.getNodesOfConversation(key) == rows && db.indexed(key) == index)
+                rows to index
+            } finally {
+                db.close()
+            }
+            val reopened = AppDatabaseFactory.create(context, path)
+            try {
+                check(reopened.messageNodeDao().getNodesOfConversation(key) == expected.first)
+                check(reopened.indexed(key) == expected.second)
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun foregroundFailureMustNotLeakIntoNextSwipe() = runBlocking(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        withContext(Dispatchers.Main) { graph.get<RescueVM>() }
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val input = u3History(2, graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id)
+        val id = input.id
+        val key = id.toString()
+        val inbox = TavernInbox(key) {}
+        val token = inbox.open()
+        val host = TavernEvents.host
+        repo.insertConversation(input)
+        service.addConversationReference(id)
+        try {
+            service.initializeConversation(id)
+            val live = service.getConversationFlow(id)
+            val rows = db.messageNodeDao().getNodesOfConversation(key)
+            val index = db.indexed(key)
+            val victim = input.messageNodes[0].messages[1].id
+            TavernEvents.host = inbox
+            db.failIndex { service.deleteMessage(id, victim) }
+            val retained = live.value.messageNodes.first().messages.any { it.id == victim }
+            check(rows == db.messageNodeDao().getNodesOfConversation(key) && index == db.indexed(key))
+            check(inbox.take(token) == "null")
+            Log.i("HD-U3A", "failed deletion: memoryRetained=$retained diskRetained=true indexRetained=true events=0")
+            val other = input.messageNodes[1]
+            service.selectMessageBranch(id, other.id, other.messages[0].id)
+            val events = generateSequence { inbox.take(token).takeUnless { it == "null" } }.toList()
+            val saved = db.messageNodeDao().getNodesOfConversation(key)
+            val present = saved.first() == rows.first()
+            Log.i("HD-U3A", "after unrelated swipe: firstRowIntact=$present indexIntact=${db.indexed(key) == index} events=${events.size}")
+            check(present && retained && saved[1] == rows[1].copy(selectIndex = 0) && db.indexed(key) == index) {
+                "A failed deletion may not be persisted by a subsequent independent swipe"
+            }
+            check(events.size == 2 && "message_swiped" in events.first() && "message_updated" in events.last())
+        } finally {
+            TavernEvents.host = host
+            service.removeConversationReference(id)
+        }
+    }
+}

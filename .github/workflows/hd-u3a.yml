@@ -46,7 +46,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: u3a-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
-      - name: Compile Debug, Room KSP and instrumentation
+      - name: Compile arm64 Debug, Room KSP and instrumentation
         id: compile
         run: bash tools/hd-u3a/gradle.sh :app:compileDebugKotlin :app:compileDebugAndroidTestKotlin
       - name: Android JVM tests
