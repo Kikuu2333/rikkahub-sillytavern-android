@@ -3240,8 +3240,10 @@ class ChatService(
 
         if (!exists) {
             conversationRepo.insertConversation(toSave)
+        } else if (allowShrink && existing != null && toSave.messageNodes.size < existing.messageNodes.size) {
+            conversationRepo.updateConversation(toSave, allowShrink = true)
         } else {
-            conversationRepo.updateConversation(toSave, allowShrink)
+            conversationRepo.updateConversation(toSave)
         }
 
         // A native full save can overtake the F03 writer. Release earlier

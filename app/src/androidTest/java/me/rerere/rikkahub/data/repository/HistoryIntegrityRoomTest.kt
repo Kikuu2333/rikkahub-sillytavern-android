@@ -27,6 +27,15 @@ import org.junit.runner.RunWith
 class HistoryIntegrityRoomTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    private suspend fun <T> withDatabase(file: File, block: suspend (AppDatabase) -> T): T {
+        val db = AppDatabaseFactory.create(context, file.absolutePath)
+        return try {
+            block(db)
+        } finally {
+            db.close()
+        }
+    }
+
     private suspend fun refused(block: suspend () -> Unit) {
         try {
             block()
@@ -54,7 +63,7 @@ class HistoryIntegrityRoomTest {
         })
         val id = input.id
         try {
-            val expected = AppDatabaseFactory.create(context, file.absolutePath).use { db ->
+            val expected = withDatabase(file) { db ->
                 val repo = repository(db)
                 val dao = db.messageNodeDao()
                 repo.insertConversation(input)
@@ -85,7 +94,7 @@ class HistoryIntegrityRoomTest {
             refused { DatabaseBackup.upgradeToCurrent(context, bad) }
             DatabaseBackup.upgradeToCurrent(context, good)
             for (snapshot in listOf(file, good)) {
-                AppDatabaseFactory.create(context, snapshot.absolutePath).use { db ->
+                withDatabase(snapshot) { db ->
                     assertEquals(expected, db.messageNodeDao().getNodesOfConversation(id.toString()))
                     val restored = checkNotNull(repository(db).getConversationById(id))
                     assertEquals(expected.map { it.messages }, restored.messageNodes.map { encodeBranches(it.messages) })
