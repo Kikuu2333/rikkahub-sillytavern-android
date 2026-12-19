@@ -41,6 +41,15 @@ interface MessageNodeDAO {
     @Query("DELETE FROM message_node WHERE conversation_id = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
 
+    @Query("UPDATE message_node SET node_index=:newIndex WHERE conversation_id=:chat AND id=:node AND node_index=:oldIndex")
+    suspend fun moveRescueNode(chat: String, node: String, oldIndex: Int, newIndex: Int): Int
+
+    @Query("DELETE FROM message_node WHERE conversation_id=:chat AND id=:node")
+    suspend fun deleteRescueNode(chat: String, node: String): Int
+
+    @Query("UPDATE message_node SET messages=:data, select_index=:selected WHERE conversation_id=:chat AND id=:node")
+    suspend fun replaceRescueBranches(chat: String, node: String, data: String, selected: Int): Int
+
     @Query("DELETE FROM message_node WHERE id = :nodeId")
     suspend fun deleteById(nodeId: String)
 

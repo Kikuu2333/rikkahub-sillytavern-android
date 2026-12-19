@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -14,28 +15,18 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
-import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.LightConversationEntity
 import me.rerere.rikkahub.data.repository.MemoryRepository
-import me.rerere.rikkahub.data.sync.ForeignBackupCompat
+import me.rerere.rikkahub.data.repository.RescueAction
+import me.rerere.rikkahub.data.repository.RescuePreview
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.CrashHandler
-import me.rerere.rikkahub.utils.JsonInstant
 import java.io.File
 import kotlin.uuid.Uuid
-
-// 一条可单独删除的消息；只带预览文本，不反序列化角色卡
-data class RescueMessage(
-    val nodeId: String,
-    val messageId: String,
-    val role: String,
-    val preview: String,
-    val createdAt: String,
-)
 
 /**
  * 数据救助：备份恢复之外的兜底入口。
@@ -48,7 +39,6 @@ class RescueVM(
     private val settingsStore: SettingsStore,
     private val conversationRepository: ConversationRepository,
     private val conversationDAO: ConversationDAO,
-    private val messageNodeDAO: MessageNodeDAO,
     private val chatService: ChatService,
     private val memoryRepository: MemoryRepository,
     private val filesManager: FilesManager,
@@ -66,8 +56,12 @@ class RescueVM(
     private val _conversations = MutableStateFlow<List<LightConversationEntity>>(emptyList())
     val conversations: StateFlow<List<LightConversationEntity>> = _conversations
 
-    private val _messages = MutableStateFlow<List<RescueMessage>>(emptyList())
-    val messages: StateFlow<List<RescueMessage>> = _messages
+    private val _preview = MutableStateFlow<RescuePreview?>(null)
+    internal val preview: StateFlow<RescuePreview?> = _preview
+    private val _failed = MutableStateFlow<Uuid?>(null)
+    internal val failed: StateFlow<Uuid?> = _failed
+    private var selected: Uuid? = null
+    private var loadGeneration = 0L
 
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy
@@ -95,66 +89,39 @@ class RescueVM(
     }
 
     fun loadMessages(conversationId: Uuid) {
+        val generation = ++loadGeneration
+        selected = conversationId
+        _preview.value = null
+        _failed.value = null
         viewModelScope.launch {
-            _messages.value = withContext(Dispatchers.IO) { readMessages(conversationId) }
+            try {
+                val snapshot = conversationRepository.inspectRescue(conversationId)
+                if (generation == loadGeneration) _preview.value = snapshot
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (generation == loadGeneration) _failed.value = conversationId
+            }
         }
     }
 
-    // 仅供预览。删除需重新校验完整会话，禁止回写此处的宽松解码结果。
-    private suspend fun readMessages(conversationId: Uuid): List<RescueMessage> =
-        messageNodeDAO.getNodesOfConversation(conversationId.toString()).flatMap { entity ->
-            ForeignBackupCompat.decodeMessages(entity.messages, JsonInstant).map { message ->
-                RescueMessage(
-                    nodeId = entity.id,
-                    messageId = message.id.toString(),
-                    role = message.role.name,
-                    preview = message.toText().replace('\n', ' ').take(MESSAGE_PREVIEW_LENGTH),
-                    createdAt = message.createdAt.toString(),
-                )
-            }
+    internal fun rescue(snapshot: RescuePreview, action: RescueAction, onDone: (Boolean) -> Unit) {
+        if (_busy.value || _preview.value !== snapshot) {
+            onDone(false)
+            return
         }
-
-    fun deleteMessage(conversationId: Uuid, message: RescueMessage, onDone: (Boolean) -> Unit) {
+        _busy.value = true
         viewModelScope.launch {
-            _busy.value = true
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { chatService.stopGeneration(conversationId) }
-                val removedInSession = runCatching {
-                    chatService.deleteMessage(
-                        conversationId = conversationId,
-                        messageId = Uuid.parse(message.messageId),
-                        failIfMissing = false,
-                    )
-                }
-                // 会话缓存不可用（例如它就是崩的那个）时退到直接改库，不留半删状态
-                removedInSession.isSuccess || dropMessageFromNode(conversationId, message)
+            val ok = try {
+                withContext(Dispatchers.IO) { chatService.rescueHistory(snapshot, action) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            } finally {
+                _busy.value = false
             }
-            _messages.value = withContext(Dispatchers.IO) { readMessages(conversationId) }
-            _busy.value = false
-            onDone(ok)
-        }
-    }
-
-    private suspend fun dropMessageFromNode(conversationId: Uuid, message: RescueMessage): Boolean {
-        return try {
-            conversationRepository.deleteRescueBranch(conversationId, Uuid.parse(message.nodeId), Uuid.parse(message.messageId))
-        } catch (_: me.rerere.rikkahub.data.repository.IncompleteHistory) {
-            false
-        }
-    }
-
-    fun clearConversation(conversationId: Uuid, onDone: (Boolean) -> Unit) {
-        viewModelScope.launch {
-            _busy.value = true
-            val ok = withContext(Dispatchers.IO) {
-                runCatching { chatService.stopGeneration(conversationId) }
-                runCatching {
-                    messageNodeDAO.deleteByConversation(conversationId.toString())
-                    conversationDAO.resetConversationNodes(conversationId.toString())
-                }.isSuccess
-            }
-            _messages.value = emptyList()
-            _busy.value = false
+            if (selected == snapshot.chat) loadMessages(snapshot.chat)
             onDone(ok)
         }
     }
@@ -204,6 +171,5 @@ class RescueVM(
 
     private companion object {
         const val CONVERSATION_LIST_LIMIT = 200
-        const val MESSAGE_PREVIEW_LENGTH = 160
     }
 }

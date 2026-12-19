@@ -47,10 +47,7 @@ class ConversationRepository(
         return conversationDAO.getRecentConversationsOfAssistant(
             assistantId = assistantId.toString(),
             limit = limit
-        ).map { entity ->
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes).copy(historyOwner = Uuid.parse(entity.id))
-        }
+        ).mapNotNull { entity -> getConversationById(Uuid.parse(entity.id)) }
     }
 
     /**
@@ -283,7 +280,7 @@ class ConversationRepository(
         val entity = conversationDAO.getConversationById(uuid.toString())
         if (entity != null) {
             val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes).copy(historyOwner = Uuid.parse(entity.id))
+            conversationEntityToConversation(entity, nodes).copy(historyOwner = uuid, rescueEpoch = epoch(uuid))
         } else null
     }
 
@@ -307,6 +304,7 @@ class ConversationRepository(
 
     suspend fun insertConversation(conversation: Conversation) {
         database.withTransaction {
+            checkEpoch(conversation.id, conversation.rescueEpoch)
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
@@ -315,9 +313,17 @@ class ConversationRepository(
         messageFtsManager.indexConversation(conversation)
     }
 
+    // Singleton repository. Only rescued chats need entries. Room serializes writes.
+    private val rescueEpochs = java.util.concurrent.ConcurrentHashMap<Uuid, Long>()
+    private fun epoch(id: Uuid) = rescueEpochs[id] ?: 0L
+    internal fun checkEpoch(id: Uuid, expected: Long) {
+        if (expected != epoch(id)) throw IncompleteHistory(id.toString(), -1, null)
+    }
+
     // Caller holds the session save mutex. Never reinsert a deleted node by index.
-    internal suspend fun saveBranchData(chat: Uuid, nodes: List<MessageNode>) {
+    internal suspend fun saveBranchData(chat: Uuid, nodes: List<MessageNode>, expectedEpoch: Long) {
         database.withTransaction {
+            checkEpoch(chat, expectedEpoch)
             val original = loadMessageNodes(chat.toString())
             val stored = original.associateBy { it.id }
             val existingIds = original.flatMap { it.messages }.mapTo(hashSetOf()) { it.id }
@@ -339,22 +345,74 @@ class ConversationRepository(
         }
     }
 
-    // The rescue preview may be lossy. Never persist its list or use a display index as identity.
-    internal suspend fun deleteRescueBranch(chat: Uuid, nodeId: Uuid, messageId: Uuid): Boolean =
+    internal suspend fun inspectRescue(chat: Uuid): RescuePreview = database.withTransaction {
+        inspectRows(chat).first
+    }
+
+    private suspend fun inspectRows(chat: Uuid): Pair<RescuePreview, List<MessageNode>> {
+        checkNotNull(conversationDAO.getConversationById(chat.toString()))
+        val inspection = RescueInspection()
+        val nodes = loadMessageNodes(chat.toString(), inspection)
+        return RescuePreview(chat, epoch(chat), inspection.rows) to nodes
+    }
+
+    // Recheck the exact confirmed snapshot inside the transaction. Only a gap repair
+    // can consume sparse history. Raw messages never get rewritten by that operation.
+    internal suspend fun applyRescue(
+        preview: RescuePreview,
+        action: RescueAction,
+        live: Conversation? = null,
+    ): Conversation? =
         database.withTransaction {
-            val current = getConversationById(chat) ?: return@withTransaction false
-            val node = current.messageNodes.singleOrNull { it.id == nodeId } ?: return@withTransaction false
-            if (node.messages.none { it.id == messageId }) return@withTransaction false
-            val remaining = node.messages.filterNot { it.id == messageId }
-            val nodes = current.messageNodes.mapNotNull {
-                if (it.id != nodeId) it else if (remaining.isEmpty()) null else {
-                    val selected = remaining.indexOfFirst { branch -> branch.id == node.currentMessage.id }
-                    node.copy(messages = remaining, selectIndex = selected.coerceAtLeast(0))
+            val chat = preview.chat
+            val key = chat.toString()
+            val (fresh, disk) = inspectRows(chat)
+            if (fresh.sparse && action != RescueAction.Reindex) throw IncompleteHistory(key, -1, null)
+            if (fresh != preview || fresh.rows.isEmpty() || (!fresh.sparse && action == RescueAction.Reindex)) {
+                return@withTransaction null
+            }
+            // Never replace unpublished edits in an open conversation.
+            if (live != null) {
+                if (live.id != chat || live.rescueEpoch != fresh.epoch) return@withTransaction null
+                if (live.messageNodes != disk) return@withTransaction null
+            }
+            var removed: String? = null
+            when (action) {
+                RescueAction.Reindex -> Unit
+                RescueAction.Clear -> {
+                    messageNodeDAO.deleteByConversation(key)
+                    conversationDAO.resetConversationNodes(key)
+                }
+                is RescueAction.Delete -> {
+                    val node = disk.singleOrNull { it.id == action.node } ?: return@withTransaction null
+                    val remaining = node.messages.filterNot { it.id == action.branch }
+                    if (remaining.size == node.messages.size) return@withTransaction null
+                    val id = node.id.toString()
+                    if (remaining.isEmpty()) {
+                        check(messageNodeDAO.deleteRescueNode(key, id) == 1)
+                        removed = id
+                    } else {
+                        val selected = remaining.indexOfFirst { it.id == node.currentMessage.id }
+                        check(messageNodeDAO.replaceRescueBranches(
+                            key, id, encodeBranches(remaining),
+                            if (selected >= 0) selected else node.selectIndex.coerceAtMost(remaining.lastIndex),
+                        ) == 1)
+                    }
                 }
             }
-            messageNodeDAO.deleteByConversation(chat.toString())
-            saveMessageNodes(chat.toString(), nodes)
-            true
+            val kept = if (action == RescueAction.Clear) emptyList() else fresh.rows.filterNot { it.id == removed }
+            kept.forEachIndexed { index, row ->
+                if (index != row.index) check(messageNodeDAO.moveRescueNode(key, row.id, row.index, index) == 1)
+            }
+            favoriteDAO.removeOrphanNodeFavorites(key)
+            val saved = checkNotNull(getConversationById(chat))
+            check(saved.messageNodes.map { it.id.toString() } == kept.map { it.id })
+            if (action is RescueAction.Delete) check(saved.getMessageNodeByMessageId(action.branch) == null)
+            messageFtsManager.indexOnCurrentThread(saved)
+            // Invalidate detached snapshots before releasing the transaction, even on a late commit error.
+            val next = fresh.epoch + 1
+            rescueEpochs[chat] = next
+            saved.copy(rescueEpoch = next)
         }
 
     private suspend fun replaceRows(conversation: Conversation) {
@@ -365,6 +423,7 @@ class ConversationRepository(
 
     suspend fun updateConversation(conversation: Conversation, allowShrink: Boolean = false) {
         database.withTransaction {
+            checkEpoch(conversation.id, conversation.rescueEpoch)
             if (conversation.historyOwner != conversation.id) {
                 throw IncompleteHistory(conversation.id.toString(), -1, null)
             }
@@ -380,7 +439,7 @@ class ConversationRepository(
     internal suspend fun updateIfUnchanged(base: Conversation, nodes: List<MessageNode>): Conversation? {
         val updated = database.withTransaction {
             val latest = getConversationById(base.id) ?: return@withTransaction null
-            if (base.historyOwner != base.id || latest.assistantId != base.assistantId ||
+            if (base.historyOwner != base.id || base.rescueEpoch != latest.rescueEpoch || latest.assistantId != base.assistantId ||
                 latest.updateAt != base.updateAt || latest.messageNodes != base.messageNodes ||
                 nodes.size < base.messageNodes.size || base.messageNodes.indices.any { i ->
                     val prior = base.messageNodes[i]
@@ -594,7 +653,10 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
+    private suspend fun loadMessageNodes(
+        conversationId: String,
+        inspection: RescueInspection? = null,
+    ): List<MessageNode> {
         val favoriteNodeIds = favoriteDAO
             .getFavoriteNodeIdsOfConversation(conversationId)
             .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
@@ -615,7 +677,11 @@ class ConversationRepository(
                 }
                 for (row in page) {
                     if (row.conversationId != conversationId) throw IncompleteHistory(conversationId, offset, row.id)
-                    val node = sequence.read(row.id, row.nodeIndex, row.messages, row.selectIndex)
+                    val node = if (inspection == null) {
+                        sequence.read(row.id, row.nodeIndex, row.messages, row.selectIndex)
+                    } else checkedHistory(conversationId, sequence.position, row.id) {
+                        inspection.inspect(sequence, row.id, row.nodeIndex, row.messages, row.selectIndex)
+                    }
                     nodes.add(node.copy(isFavorite = node.id in favoriteNodeIds))
                 }
             }

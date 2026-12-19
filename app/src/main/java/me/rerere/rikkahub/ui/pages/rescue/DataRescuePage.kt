@@ -46,6 +46,7 @@ import me.rerere.hugeicons.stroke.FileSearch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.LightConversationEntity
+import me.rerere.rikkahub.data.repository.RescueAction
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
@@ -229,7 +230,10 @@ fun DataRescuePage(
             vm = vm,
             busy = busy,
             onDismiss = { repairConversation = null },
-            onDone = onActionDone,
+            onDone = { ok ->
+                if (ok) onActionDone(true)
+                else toaster.show(context.getString(R.string.rescue_history_retry), type = ToastType.Error)
+            },
         )
     }
 
@@ -267,11 +271,15 @@ private fun RescueMessageSheet(
     onDismiss: () -> Unit,
     onDone: (Boolean) -> Unit,
 ) {
-    val messages by vm.messages.collectAsStateWithLifecycle()
+    val preview by vm.preview.collectAsStateWithLifecycle()
+    val failed by vm.failed.collectAsStateWithLifecycle()
     val sheetState = rememberModalBottomSheetState()
-    var pendingDelete by remember { mutableStateOf<RescueMessage?>(null) }
-    var confirmClear by remember { mutableStateOf(false) }
     val conversationId = Uuid.parse(conversation.id)
+    val snapshot = preview?.takeIf { it.chat == conversationId }
+    var pending by remember(snapshot) { mutableStateOf<RescueAction?>(null) }
+    val messages = remember(snapshot) {
+        snapshot?.rows.orEmpty().flatMap { row -> row.branches.map { row.id to it } }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -287,27 +295,30 @@ private fun RescueMessageSheet(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.rescue_page_chat_repair_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    onClick = { confirmClear = true },
-                    enabled = !busy,
-                ) {
-                    Text(stringResource(R.string.rescue_page_chat_clear))
+            if (failed == conversationId) {
+                Text(stringResource(R.string.rescue_invalid_history), color = MaterialTheme.colorScheme.error)
+            } else if (snapshot != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val sparse = snapshot.sparse
+                    Text(
+                        if (sparse) {
+                            val gaps = snapshot.rows.last().index.toLong() + 1 - snapshot.rows.size
+                            stringResource(R.string.rescue_sparse, gaps)
+                        } else stringResource(R.string.rescue_page_chat_repair_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { pending = if (sparse) RescueAction.Reindex else RescueAction.Clear },
+                        enabled = !busy && messages.isNotEmpty(),
+                    ) {
+                        Text(stringResource(if (sparse) R.string.rescue_reindex else R.string.rescue_page_chat_clear))
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
 
-            if (messages.isEmpty()) {
+            if (snapshot != null && messages.isEmpty()) {
                 Text(
                     text = stringResource(R.string.rescue_page_chat_empty),
                     style = MaterialTheme.typography.bodyMedium,
@@ -319,19 +330,23 @@ private fun RescueMessageSheet(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                items(messages, key = { it.messageId }) { message ->
+                items(messages, key = { it.second.id }) { (node, message) ->
                     CardGroup {
                         item(
-                            onClick = { pendingDelete = message },
+                            onClick = {
+                                if (!busy && snapshot?.sparse == false) {
+                                    pending = RescueAction.Delete(Uuid.parse(node), Uuid.parse(message.id))
+                                }
+                            },
                             headlineContent = {
                                 Text(
-                                    text = message.preview.ifBlank { message.messageId },
+                                    text = message.text.ifBlank { message.id },
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             },
                             supportingContent = { Text(message.role) },
-                            trailingContent = { CardGroupIcon(HugeIcons.Delete01) },
+                            trailingContent = { if (snapshot?.sparse == false) CardGroupIcon(HugeIcons.Delete01) },
                         )
                     }
                 }
@@ -339,31 +354,23 @@ private fun RescueMessageSheet(
         }
     }
 
-    pendingDelete?.let { message ->
+    val action = pending
+    if (action != null && snapshot != null) {
+        val (title, description, confirm) = when (action) {
+            RescueAction.Reindex -> Triple(R.string.rescue_reindex, R.string.rescue_reindex_confirm, R.string.rescue_reindex)
+            RescueAction.Clear -> Triple(R.string.rescue_page_chat_clear, R.string.rescue_page_chat_clear_confirm, R.string.confirm)
+            is RescueAction.Delete -> Triple(R.string.rescue_page_chat_repair_title, R.string.rescue_page_message_delete_confirm, R.string.delete)
+        }
         RikkaConfirm(
-            title = stringResource(R.string.rescue_page_chat_repair_title),
-            text = stringResource(R.string.rescue_page_message_delete_confirm),
-            confirmText = stringResource(R.string.delete),
+            title = stringResource(title),
+            text = stringResource(description),
+            confirmText = stringResource(confirm),
             dismissText = stringResource(R.string.cancel),
             onConfirm = {
-                pendingDelete = null
-                vm.deleteMessage(conversationId, message, onDone)
+                pending = null
+                vm.rescue(snapshot, action, onDone)
             },
-            onDismiss = { pendingDelete = null },
-        )
-    }
-
-    if (confirmClear) {
-        RikkaConfirm(
-            title = stringResource(R.string.rescue_page_chat_clear),
-            text = stringResource(R.string.rescue_page_chat_clear_confirm),
-            confirmText = stringResource(R.string.confirm),
-            dismissText = stringResource(R.string.cancel),
-            onConfirm = {
-                confirmClear = false
-                vm.clearConversation(conversationId, onDone)
-            },
-            onDismiss = { confirmClear = false },
+            onDismiss = { pending = null },
         )
     }
 }

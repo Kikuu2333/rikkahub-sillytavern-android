@@ -91,3 +91,35 @@ internal fun Conversation.normalizeBranches(changed: Set<Uuid>? = null): Convers
     }
     return result?.let { copy(messageNodes = it) } ?: this
 }
+
+internal sealed interface RescueAction {
+    data object Reindex : RescueAction
+    data object Clear : RescueAction
+    data class Delete(val node: Uuid, val branch: Uuid) : RescueAction
+}
+
+internal data class RescuePreview(
+    val chat: Uuid,
+    val epoch: Long,
+    val rows: List<Row>,
+) {
+    data class Row(val id: String, val index: Int, val selected: Int, val fingerprint: String, val branches: List<Branch>)
+    data class Branch(val id: String, val role: String, val text: String)
+    val sparse get() = rows.indices.any { rows[it].index != it }
+}
+
+// Only the rescue reader permits gaps. Never convert this preview to a Conversation.
+internal class RescueInspection {
+    val rows = mutableListOf<RescuePreview.Row>()
+    private val digest = java.security.MessageDigest.getInstance("SHA-256")
+
+    fun inspect(sequence: NodeSequence, id: String, index: Int, data: String, selected: Int): MessageNode {
+        require(index >= 0 && (rows.isEmpty() || index > rows.last().index))
+        val node = sequence.read(id, sequence.position, data, selected)
+        val stamp = digest.digest(data.toByteArray()).toHexString()
+        rows += RescuePreview.Row(id, index, selected, stamp, node.messages.map {
+            RescuePreview.Branch(it.id.toString(), it.role.name, it.toText().replace('\n', ' ').take(160))
+        })
+        return node
+    }
+}

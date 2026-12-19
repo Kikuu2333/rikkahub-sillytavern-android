@@ -166,6 +166,8 @@ import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.normalizeBranches
 import me.rerere.rikkahub.data.repository.IncompleteHistory
+import me.rerere.rikkahub.data.repository.RescueAction
+import me.rerere.rikkahub.data.repository.RescuePreview
 import me.rerere.rikkahub.data.repository.CoupleRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -539,7 +541,8 @@ class ChatService(
             // Background append has already passed the Room baseline check. Only
             // accept it if its prefix still coincides with the current session.
             val current = session.state.value
-            if (conversation.messageNodes.size < current.messageNodes.size ||
+            if (session.rescuing || conversation.rescueEpoch != current.rescueEpoch ||
+                conversation.messageNodes.size < current.messageNodes.size ||
                 conversation.messageNodes.subList(0, current.messageNodes.size) != current.messageNodes
             ) return
             session.updateConversation(current.copy(
@@ -3025,7 +3028,7 @@ class ChatService(
     ): Boolean {
         val session = sessionManager.get(id) ?: return false
         synchronized(session) {
-            if (!session.contentTrusted || !valid()) return false
+            if (session.rescuing || !session.contentTrusted || !valid()) return false
             val before = session.state.value
             if (before.historyOwner != id) return false
             val raw = transform(before)
@@ -3066,7 +3069,7 @@ class ChatService(
                         } else if (content) {
                             check(saveConversationLocked(id, current, deleted.isNotEmpty(), publish = false))
                         } else {
-                            conversationRepo.saveBranchData(id, targets)
+                            conversationRepo.saveBranchData(id, targets, current.rescueEpoch)
                         }
                         synchronized(session) {
                             session.pendingDeletes.removeAll(deleted)
@@ -3171,6 +3174,7 @@ class ChatService(
             return false
         }
 
+        conversationRepo.checkEpoch(conversationId, conversation.rescueEpoch)
         val exists = conversationRepo.existsConversationById(conversation.id)
         if (exists && conversation.historyOwner != conversationId) {
             throw IncompleteHistory(conversationId.toString(), -1, null)
@@ -3419,6 +3423,29 @@ class ChatService(
     internal suspend fun selectMessageBranch(conversationId: Uuid, nodeId: Uuid, branchId: Uuid) {
         changeMessages(conversationId, setOf(nodeId)) { it.selectBranch(nodeId, branchId) }
     }
+
+    // Operate on the confirmed database snapshot, never the lossy UI preview or an empty session.
+    internal suspend fun rescueHistory(preview: RescuePreview, action: RescueAction): Boolean =
+        sessionManager.withSession(preview.chat) { session ->
+            session.saveMutex.withLock {
+                if (!session.beginRescue()) return@withLock false
+                val before = session.state.value
+                val events = TavernEvents.operation(preview.chat)
+                var saved: Conversation? = null
+                try {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        saved = conversationRepo.applyRescue(preview, action, before.takeIf { it.historyOwner != null })
+                    }
+                } finally {
+                    session.finishRescue(saved)
+                }
+                val after = saved ?: return@withLock false
+                if (action is RescueAction.Delete && before.historyOwner == preview.chat) {
+                    events.changes(before, after, setOf(action.node))
+                }
+                true
+            }
+        }
 
     suspend fun deleteMessage(
         conversationId: Uuid,

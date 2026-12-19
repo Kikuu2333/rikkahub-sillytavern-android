@@ -45,6 +45,8 @@ data class Conversation(
     @Transient internal val messageEpoch: Long = 0,
     // Only a complete read or confirmed new chat owns writable history. Never deserialize trust.
     @Transient internal val historyOwner: Uuid? = null,
+    // Process-local rescue fence, never obtained from a backup or a web request.
+    @Transient internal val rescueEpoch: Long = 0,
 ) {
     val files: List<Uri>
         get() = messageNodes

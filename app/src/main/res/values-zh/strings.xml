@@ -3839,4 +3839,9 @@
   <string name="local_tool_generate_image_desc">允许助手调用已配置的图像生成模型（如 NovelAI）生成图片</string>
   <string name="setting_page_preferences_network_force_http1">强制使用 HTTP/1.1</string>
   <string name="setting_page_preferences_network_force_http1_desc">部分代理环境下长对话请求报 \"stream was reset\" 时可尝试开启，重启应用后生效</string>
+  <string name="rescue_invalid_history">部分节点或分支无法完整校验。已停止修改，请保留原库并恢复完整备份。</string>
+  <string name="rescue_sparse">消息序号中有 %1$d 个空位。可能来自旧版删除，也可能已有数据丢失。</string>
+  <string name="rescue_reindex">整理序号</string>
+  <string name="rescue_reindex_confirm">请先导出本地原始备份。仅按原顺序连续排列现存节点，保留消息、分支和变量。不能找回缺失消息，也不会按新楼层分配旧变量。会清理已无对应节点的收藏。确认整理？</string>
+  <string name="rescue_history_retry">未确认修改成功。请等生成和保存结束，重新打开会话核对。若仍失败，请保留原库及备份。</string>
 </resources>

@@ -85,6 +85,33 @@ class ConversationSession(
         }
     }
 
+    @Volatile
+    internal var rescuing = false
+        private set
+
+    @Synchronized
+    internal fun beginRescue(): Boolean {
+        if (rescuing || activeJobs.isNotEmpty() || messageQueue.state.value.messages.isNotEmpty() ||
+            messageFlush.hasWork() || pendingDeletes.isNotEmpty() || eventReceipts.snapshot().isNotEmpty()
+        ) return false
+        rescuing = true
+        return true
+    }
+
+    @Synchronized
+    internal fun finishRescue(saved: Conversation?) {
+        try {
+            if (saved != null) {
+                require(saved.id == id && saved.historyOwner == id)
+                rejectIncompleteHistory()
+                rehydrate(saved)
+                initialized = true
+            }
+        } finally {
+            rescuing = false
+        }
+    }
+
     // Do not release receipts from a failed write on a later successful save.
     @Synchronized
     internal fun rejectIncompleteHistory() {
@@ -119,7 +146,9 @@ class ConversationSession(
         // Only a named local intent may be re-evaluated against a newer epoch.
         val conversation = change?.invoke(latest) ?: snapshot
         require(conversation.id == id)
-        if (conversation.messageEpoch != latest.messageEpoch) return false
+        if (rescuing || conversation.rescueEpoch < latest.rescueEpoch ||
+            conversation.messageEpoch != latest.messageEpoch
+        ) return false
         val first = conversation.messageNodes.firstOrNull()
         val current = if (first != null && first.messages.size > 1 && first.messages.first().pendingGreetingNode != null) {
             val branches = first.messages.map { it.copy(pendingGreetingNode = null) }
@@ -202,6 +231,10 @@ class ConversationSession(
 
     @Synchronized
     fun setJob(job: Job?, cancelPrevious: Boolean = true) {
+        if (rescuing && job != null) {
+            job.cancel()
+            return
+        }
         val previous = _generationJob.value
         _generationJob.value = job
         if (cancelPrevious) previous?.cancel()

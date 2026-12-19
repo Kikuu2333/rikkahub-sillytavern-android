@@ -3843,4 +3843,9 @@
   <string name="local_tool_generate_image_desc">Let the assistant generate images with your configured image generation model (e.g. NovelAI)</string>
   <string name="setting_page_preferences_network_force_http1">Force HTTP/1.1</string>
   <string name="setting_page_preferences_network_force_http1_desc">Try enabling this if long conversations fail with \"stream was reset\" behind some proxies. Takes effect after restarting the app.</string>
+  <string name="rescue_invalid_history">Some messages or branches could not be verified. Changes are blocked. Keep the original database and restore a complete backup.</string>
+  <string name="rescue_sparse">Missing message positions: %1$d. Older deletions or missing data may have caused them.</string>
+  <string name="rescue_reindex">Reindex</string>
+  <string name="rescue_reindex_confirm">Export an original local backup first. Renumber only surviving nodes in their existing order, keeping messages, branches and variables. This cannot recover missing messages or assign old variables by position. Favorites for missing nodes will be removed. Continue?</string>
+  <string name="rescue_history_retry">Change not confirmed. Let generation and saves finish and reopen the conversation to check. If this persists, keep the original database and backup.</string>
 </resources>

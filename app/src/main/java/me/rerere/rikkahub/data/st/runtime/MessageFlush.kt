@@ -12,6 +12,9 @@ internal class MessageFlush {
     private var content = false
 
     @Synchronized
+    fun hasWork() = running || pending.isNotEmpty()
+
+    @Synchronized
     fun enqueue(nodes: Set<Uuid>, withContent: Boolean): Boolean {
         pending += nodes
         content = content || withContent

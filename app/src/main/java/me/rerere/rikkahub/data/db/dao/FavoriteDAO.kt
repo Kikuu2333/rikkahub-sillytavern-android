@@ -29,6 +29,12 @@ interface FavoriteDAO {
     @Query("DELETE FROM favorites WHERE ref_key LIKE 'node:' || :conversationId || ':%'")
     suspend fun deleteNodeFavoritesOfConversation(conversationId: String): Int
 
+    @Query(
+        "DELETE FROM favorites WHERE ref_key LIKE 'node:' || :chat || ':%' AND NOT EXISTS " +
+            "(SELECT 1 FROM message_node WHERE conversation_id=:chat AND favorites.ref_key='node:' || :chat || ':' || message_node.id)"
+    )
+    suspend fun removeOrphanNodeFavorites(chat: String): Int
+
     @Query("DELETE FROM favorites WHERE ref_key IN (:refKeys)")
     suspend fun deleteByRefKeys(refKeys: List<String>): Int
 
