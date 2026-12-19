@@ -2,6 +2,10 @@ package me.rerere.rikkahub.data.repository
 
 import android.os.Build
 import android.util.Log
+import androidx.room.withTransaction
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
+import me.rerere.rikkahub.data.st.runtime.MessageChange
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -136,6 +140,61 @@ class U3IntegrationTest {
         } finally {
             scope.cancel()
             dir.deleteRecursively()
+        }
+    }
+
+    @Test fun serviceFlushWaitsForDatabaseBeforeAcknowledging() = runBlocking(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val input = u3History(100, graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id)
+        val id = input.id
+        val key = id.toString()
+        val inbox = TavernInbox(key) {}
+        val token = inbox.open()
+        val host = TavernEvents.host
+        repo.insertConversation(input)
+        service.addConversationReference(id)
+        try {
+            service.initializeConversation(id)
+            val live = service.getConversationFlow(id)
+            val rows = db.messageNodeDao().getNodesOfConversation(key)
+            TavernEvents.host = inbox
+            val started = System.nanoTime()
+            db.withTransaction {
+                for (rev in 1L..4L) {
+                    check(service.commitMessageData(id, valid = { true }, refreshVariables = true) { before ->
+                        val last = before.messageNodes.last()
+                        val changed = last.copy(messages = last.messages.mapIndexed { i, m ->
+                            if (i != last.selectIndex) m else m.copy(mvuRevision = rev, mvuData = """{"rev":$rev}""")
+                        })
+                        MessageChange(before.copy(messageNodes = before.messageNodes.dropLast(1) + changed), setOf(last.id), false)
+                    })
+                }
+                check(live.value.messageNodes.last().currentMessage.mvuRevision == 4L)
+                check(db.messageNodeDao().getNodesOfConversation(key) == rows && inbox.take(token) == "null")
+            }
+            val released = System.nanoTime()
+            withTimeout(30_000) {
+                repeat(4) {
+                    var event = inbox.take(token)
+                    while (event == "null") {
+                        delay(1)
+                        event = inbox.take(token)
+                    }
+                    check("message_updated" in event)
+                }
+            }
+            val delivered = System.nanoTime()
+            val after = db.messageNodeDao().getNodesOfConversation(key)
+            check(after == rows.dropLast(1) + rows.last().copy(messages = encodeBranches(live.value.messageNodes.last().messages)))
+            check(inbox.take(token) == "null")
+            Log.i("HD-U3A", "ChatService queued=4 ack=4 gateUs=${(released-started)/1000} totalUs=${(delivered-started)/1000}")
+        } finally {
+            TavernEvents.host = host
+            service.removeConversationReference(id)
         }
     }
 

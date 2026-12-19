@@ -40,27 +40,41 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'platforms;android-36.1' 'build-tools;36.0.0'
           test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
           java -version
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: gradle
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: u3a-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
-      - name: Compile arm64 Debug, Room KSP and instrumentation
-        id: compile
-        run: bash tools/hd-u3a/gradle.sh :app:compileDebugKotlin :app:compileDebugAndroidTestKotlin
-      - name: Android JVM tests
-        run: bash tools/hd-u3a/gradle.sh testDebugUnitTest --continue
-      - name: Unit summary
-        if: always()
+      # Full arm64 compile and testDebugUnitTest are recorded separately in run 50508907792.
+      - name: Verify unchanged application and JVM suite
         run: |
-          python - <<'PY'
-          import glob,xml.etree.ElementTree as ET
-          files=glob.glob('**/build/test-results/testDebugUnitTest/TEST-*.xml',recursive=True)
-          roots=[ET.parse(f).getroot() for f in files]
-          print({k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','skipped','failures','errors')})
-          for r in roots:
-              for t in r.findall('testcase'):
-                  if t.find('failure') is not None: print(r.get('name'),t.get('name'),t.find('failure').get('message','')[:200])
-          PY
-          df -h .
+          git diff --exit-code d5b315281128a906a8ab54cfaf35da96c703da5c HEAD -- '*/src/main/**' '*/src/test/**' app/schemas
+          git show 13b315e61c533502fc975d476d227d34030471ef:app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt |
+            sed -n '/internal suspend fun saveBranchData/,/^    }/p' > "$RUNNER_TEMP/reference"
+          sed -n '/internal suspend fun saveBranchData/,/^    }/p' app/src/androidTest/java/me/rerere/rikkahub/data/repository/U3PerformanceTest.kt |
+            diff "$RUNNER_TEMP/reference" -
+      - name: Package ephemeral x86_64 debug and test APKs
+        id: packages
+        run: |
+          bash tools/hd-u3a/gradle.sh :app:assembleDebug :app:assembleDebugAndroidTest -PhdU3aEmulator=true
+          unzip -Z1 app/build/outputs/apk/debug/app-debug.apk | grep '^lib/x86_64/' | tee "$RUNNER_TEMP/native.txt"
+          for name in libsqlite3x.so libsimple.so libhdguard.so; do
+            grep -Fx "lib/x86_64/$name" "$RUNNER_TEMP/native.txt"
+          done
+      - uses: actions/cache/save@v4
+        if: steps.gradle.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+      - name: Native Room and backup integration on a disposable emulator
+        if: always() && steps.packages.outcome == 'success'
+        timeout-minutes: 26
+        run: bash tools/hd-u3a/emulator.sh
+      - name: Source and schema check
+        if: always()
+        run: git diff --exit-code -- app/src/main app/schemas

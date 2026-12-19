@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+./gradlew --stop
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+test -c /dev/kvm
+sudo chown "$(id -un)" /dev/kvm
+image='system-images;android-35;google_apis;x86_64'
+sdkmanager --install platform-tools emulator "$image"
+emulator -version
+emulator -accel-check
+echo no | avdmanager create avd -n hd_u3a -k "$image" --device pixel_6
+config="$HOME/.android/avd/hd_u3a.avd/config.ini"
+sed -i -e '/^vm.heapSize/d' -e '/^disk.dataPartition.size/d' "$config"
+printf 'vm.heapSize=1024\ndisk.dataPartition.size=8192M\n' >>"$config"
+adb start-server
+emulator -avd hd_u3a -no-window -no-snapshot -wipe-data -noaudio -no-boot-anim \
+  -gpu swiftshader -memory 4096 -cores 2 -accel on -camera-back none -camera-front none \
+  >"$RUNNER_TEMP/emulator.log" 2>&1 &
+pid=$!
+trap 'adb emu kill >/dev/null 2>&1 || true; tail -25 "$RUNNER_TEMP/emulator.log"' EXIT
+for i in {1..120}; do
+  kill -0 "$pid"
+  if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break; fi
+  sleep 2
+done
+test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+for key in ro.build.version.sdk ro.product.cpu.abi ro.hardware dalvik.vm.heapgrowthlimit; do
+  echo "$key=$(adb shell getprop "$key")"
+done
+adb shell df -h /data
+adb shell cmd connectivity airplane-mode enable
+adb install -t app/build/outputs/apk/debug/app-debug.apk
+adb install -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell pm list instrumentation
+runner=me.rerere.rikkahub.huadeng.debug.test/androidx.test.runner.AndroidJUnitRunner
+failed=0
+for suite in repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest \
+  db.migrations.Migration_11_12_Test db.migrations.Migration_30_31_Test \
+  repository.U3IntegrationTest repository.U3PerformanceTest; do
+  echo "=== $suite ==="
+  adb logcat -c
+  log="$RUNNER_TEMP/$suite.log"
+  if ! timeout 600 adb shell am instrument -w -r -e u3a fresh-avd -e class "me.rerere.rikkahub.data.$suite" "$runner" | tee "$log"; then
+    failed=1
+  fi
+  adb logcat -d -v brief -s HD-U3A:I AndroidRuntime:E libc:F | tail -130
+  if ! grep -Eq 'OK \([1-9][0-9]* tests?\)' "$log" || grep -Eq 'INSTRUMENTATION_FAILED|FAILURES!!!|Process crashed|INSTRUMENTATION_STATUS_CODE: -' "$log"; then
+    failed=1
+  fi
+done
+exit "$failed"

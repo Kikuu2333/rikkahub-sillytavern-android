@@ -2,6 +2,10 @@ package me.rerere.rikkahub.data.sync
 
 import android.content.Context
 import android.util.Log
+import androidx.room.testing.MigrationTestHelper
+import me.rerere.rikkahub.data.db.SQLiteConfiguration
+import me.rerere.rikkahub.data.repository.encodeBranches
+import org.junit.Rule
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -181,6 +185,51 @@ class BackupManagerTest {
         assertTrue(failed)
         assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
         assertEquals("live", probe(liveDatabase))
+    }
+
+    @get:Rule
+    val helper = MigrationTestHelper(
+        InstrumentationRegistry.getInstrumentation(), AppDatabase::class.java, emptyList(),
+        SQLiteConfiguration.openHelperFactory(InstrumentationRegistry.getInstrumentation().targetContext),
+    )
+
+    @Test fun stagedRoom33MigratesAndKeepsBranches() = runBlocking(Dispatchers.IO) {
+        u3Emulator()
+        val input = u3History(2)
+        val key = input.id.toString()
+        val source = File(directory, "schema33")
+        helper.createDatabase("u3a-migrate-33", 33).use { old ->
+            old.execSQL(
+                "INSERT INTO ConversationEntity(id,assistant_id,title,nodes,create_at,update_at) VALUES(?,?,'fixture','[]',1,1)",
+                arrayOf(key, input.assistantId.toString()),
+            )
+            input.messageNodes.forEachIndexed { i, node ->
+                old.execSQL(
+                    "INSERT INTO message_node(id,conversation_id,node_index,messages,select_index) VALUES (?,?,?,?,?)",
+                    arrayOf(node.id.toString(), key, i, encodeBranches(node.messages), node.selectIndex),
+                )
+            }
+            DatabaseBackup.createSnapshot(old, source)
+        }
+        val archive = File(directory, "schema33.zip")
+        ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source) }
+        manager.stageRestore(archive, true, false)
+        check(probe(liveDatabase) == "live")
+        liveDatabase.close()
+        check(BackupManager.applyPendingRestore(context, JsonInstant))
+        liveDatabase = AppDatabaseFactory.create(context)
+        val sql = liveDatabase.openHelper.writableDatabase
+        check(sql.version == 34)
+        sql.query("PRAGMA index_info('index_message_node_conversation_id_node_index')").use { cursor ->
+            check(buildList { while (cursor.moveToNext()) add(cursor.getString(2)) } == listOf("conversation_id", "node_index"))
+        }
+        val rows = liveDatabase.messageNodeDao().getNodesOfConversation(key)
+        check(rows.size == input.messageNodes.size)
+        rows.forEachIndexed { i, row ->
+            val node = input.messageNodes[i]
+            check(row.id == node.id.toString() && row.nodeIndex == i && row.selectIndex == node.selectIndex)
+            check(row.messages == encodeBranches(node.messages))
+        }
     }
 
     @Test fun twiceThroughZipAndPendingRestore() = runBlocking(Dispatchers.IO) {
