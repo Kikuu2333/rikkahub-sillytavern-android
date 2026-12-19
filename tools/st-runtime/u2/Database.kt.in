@@ -36,7 +36,7 @@ class Cursor(val rs: ResultSet) : AutoCloseable {
     override fun close() = rs.statement.close()
 }
 
-// Only the DAO/transaction boundary is adapted. Metadata and FTS are outside the test.
+// Only the DAO/transaction boundary is adapted. Conversation metadata is outside the test.
 class Db(path: String) : AutoCloseable {
     val conn = DriverManager.getConnection("jdbc:sqlite:$path")
     override fun close() = conn.close()
@@ -57,7 +57,7 @@ class Db(path: String) : AutoCloseable {
     }
     fun getConversationById(id: String): Entity? = Entity(id)
     fun update(c: Conversation) = Unit
-    fun indexConversation(c: Conversation) = Unit
+    fun indexConversation(c: Conversation) = indexOnCurrentThread(c)
     fun getFavoriteNodeIdsOfConversation(id: String) = buildList {
         query("SELECT ref_key FROM favorites WHERE ref_key LIKE 'node:$id:%'").use {
             while (it.moveToNext()) add(it.getString(0).substringAfterLast(':'))
@@ -67,7 +67,11 @@ class Db(path: String) : AutoCloseable {
         exec("CREATE TABLE IF NOT EXISTS favorites(ref_key TEXT PRIMARY KEY)")
         exec("CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(text,node_id UNINDEXED,message_id UNINDEXED,conversation_id UNINDEXED,title UNINDEXED,update_at UNINDEXED)")
     }
-    fun execSQL(sql: String, values: Array<out Any>) { exec(sql, *values) }
+    var failFts = false
+    fun execSQL(sql: String, values: Array<out Any>) {
+        check(!failFts || !sql.startsWith("INSERT INTO message_fts")) { "injected FTS failure" }
+        exec(sql, *values)
+    }
     fun resetConversationNodes(id: String) = Unit // legacy column outside the fixture
     fun removeOrphanNodeFavorites(chat: String) = exec(
         "DELETE FROM favorites WHERE ref_key LIKE 'node:' || ? || ':%' AND NOT EXISTS " +
@@ -309,6 +313,17 @@ fun main(args: Array<String>) = runBlocking {
         blocked { backgroundSave(latest, latest.messageNodes) }
         check(drain().isEmpty() && background.published == 0)
         db.exec("UPDATE message_node SET messages=? WHERE node_index=1", snapshot[1].messages)
+        val indexedBefore = db.indexed()
+        check(indexedBefore.isNotEmpty())
+        db.failFts = true
+        val failure = runCatching {
+            backgroundSave(latest, latest.messageNodes + UIMessage.assistant("rollback").toMessageNode())
+        }.exceptionOrNull()
+        db.failFts = false
+        check(failure?.message == "injected FTS failure")
+        check(drain().isEmpty() && background.published == 0)
+        check(db.rows(chat) == snapshot && db.indexed() == indexedBefore) { "FTS failure left changed history or index" }
+        println("AFTER failed FTS append preserves all original rows and index, no publication")
         check(backgroundSave(latest, latest.messageNodes + UIMessage.assistant("fresh").toMessageNode()))
         check(drain() == listOf("message_received","generation_ended") && background.published == 1)
         check(db.rows(chat).dropLast(1) == snapshot)

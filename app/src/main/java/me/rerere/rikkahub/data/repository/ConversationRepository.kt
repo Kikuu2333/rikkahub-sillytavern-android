@@ -309,8 +309,8 @@ class ConversationRepository(
                 conversationToConversationEntity(conversation)
             )
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            messageFtsManager.indexOnCurrentThread(conversation)
         }
-        messageFtsManager.indexConversation(conversation)
     }
 
     // Singleton repository. Only rescued chats need entries. Room serializes writes.
@@ -430,14 +430,14 @@ class ConversationRepository(
             val original = loadMessageNodes(conversation.id.toString())
             check(allowShrink || conversation.messageNodes.size >= original.size)
             replaceRows(conversation)
+            messageFtsManager.indexOnCurrentThread(conversation)
         }
-        messageFtsManager.indexConversation(conversation)
     }
 
     // The background writer uses a detached baseline. Branch-only writes do not bump
     // updateAt, so check the actual rows in the same transaction as the replacement.
     internal suspend fun updateIfUnchanged(base: Conversation, nodes: List<MessageNode>): Conversation? {
-        val updated = database.withTransaction {
+        return database.withTransaction {
             val latest = getConversationById(base.id) ?: return@withTransaction null
             if (base.historyOwner != base.id || base.rescueEpoch != latest.rescueEpoch || latest.assistantId != base.assistantId ||
                 latest.updateAt != base.updateAt || latest.messageNodes != base.messageNodes ||
@@ -450,10 +450,11 @@ class ConversationRepository(
             ) {
                 return@withTransaction null
             }
-            latest.copy(messageNodes = nodes, updateAt = Instant.now()).normalizeBranches().also { replaceRows(it) }
-        } ?: return null
-        messageFtsManager.indexConversation(updated)
-        return updated
+            latest.copy(messageNodes = nodes, updateAt = Instant.now()).normalizeBranches().also {
+                replaceRows(it)
+                messageFtsManager.indexOnCurrentThread(it)
+            }
+        }
     }
 
     suspend fun deleteConversation(conversation: Conversation) {

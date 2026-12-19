@@ -35,7 +35,7 @@ class MessageFtsManager(private val database: AppDatabase) {
         indexOnCurrentThread(conversation)
     }
 
-    // Rescue must not switch away from Room's transaction thread.
+    // History writes must not switch away from Room's transaction thread.
     internal fun indexOnCurrentThread(conversation: Conversation) {
         val conversationId = conversation.id.toString()
         db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
