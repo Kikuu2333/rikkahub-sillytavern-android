@@ -4,12 +4,15 @@ set -euo pipefail
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
 test -c /dev/kvm
 sudo chown "$(id -un)" /dev/kvm
+# Ubuntu 26.04 no longer preinstalls the QEMU audio and display runtime.
+sudo apt-get update -qq
+sudo apt-get install -y --no-install-recommends libpulse0 libasound2t64 libx11-xcb1 libxkbcommon0 libxcomposite1 libxcursor1 libxi6 libxtst6 libxrandr2 libgl1 libegl1
 image='system-images;android-35;google_apis;x86_64'
 sdkmanager --install platform-tools emulator "$image"
-emulator -version
+emulator -no-window -version
 emulator -accel-check
 echo no | avdmanager create avd -n hd_u3a -k "$image" --device pixel_6
-config="$HOME/.android/avd/hd_u3a.avd/config.ini"
+config="${ANDROID_AVD_HOME:-$HOME/.android/avd}/hd_u3a.avd/config.ini"
 sed -i -e '/^vm.heapSize/d' -e '/^disk.dataPartition.size/d' "$config"
 printf 'vm.heapSize=1024\ndisk.dataPartition.size=8192M\n' >>"$config"
 adb start-server
