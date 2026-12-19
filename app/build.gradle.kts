@@ -254,7 +254,9 @@ android {
 
         ndk {
             // 只出 arm64-v8a 单一 APK（Chaquopy 要求 ndk.abiFilters，故不再用 splits abi）
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += if (providers.gradleProperty("hdU3aEmulator").orNull == "true" &&
+                gradle.startParameter.taskNames.all { it.contains("Debug", ignoreCase = true) }
+            ) listOf("x86_64") else listOf("arm64-v8a")
         }
 
         externalNativeBuild {
