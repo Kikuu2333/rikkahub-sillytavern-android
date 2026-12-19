@@ -25,7 +25,12 @@ class Migration_30_31_Test {
     )
 
     @Test
-    fun backfillsUsageOfAssistantMessagesInAllBranches() {
+    fun backfillsUsageOfAssistantMessagesInAllBranches() = checkUsage(atCurrentSchema = false)
+
+    @Test
+    fun backfillsUsageAcrossProductionChainTo34() = checkUsage(atCurrentSchema = true)
+
+    private fun checkUsage(atCurrentSchema: Boolean) {
         helper.createDatabase(testDb, 30).apply {
             execSQL(
                 "INSERT INTO ConversationEntity (id, assistant_id, title, nodes, create_at, update_at) " +
@@ -55,7 +60,13 @@ class Migration_30_31_Test {
             close()
         }
 
-        val db = helper.runMigrationsAndValidate(testDb, 31, true, Migration_30_31)
+        val db = if (atCurrentSchema) {
+            helper.runMigrationsAndValidate(
+                testDb, 34, true, Migration_30_31, Migration_31_32, Migration_32_33, Migration_33_34,
+            )
+        } else {
+            helper.runMigrationsAndValidate(testDb, 31, true, Migration_30_31)
+        }
 
         val rows = db.query(
             "SELECT created_at, source, model_id, model_name, assistant_id, conversation_id, " +

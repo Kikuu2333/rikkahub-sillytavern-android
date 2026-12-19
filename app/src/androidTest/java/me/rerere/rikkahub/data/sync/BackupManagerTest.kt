@@ -187,6 +187,52 @@ class BackupManagerTest {
         assertEquals("live", probe(liveDatabase))
     }
 
+    @Test fun futurePayloadMustBePreservedOrRejected() = runBlocking(Dispatchers.IO) {
+        u3Emulator()
+        val scope = AppScope()
+        val input = u3History(1)
+        val source = File(directory, "future-field")
+        val original = AppDatabaseFactory.create(context, source.absolutePath)
+        try {
+            original.u3Repository(scope).insertConversation(input)
+            val sql = original.openHelper.writableDatabase
+            sql.execSQL("ALTER TABLE message_node ADD COLUMN future_payload TEXT")
+            sql.execSQL("UPDATE message_node SET future_payload='must survive'")
+            sql.version = 9999
+            DatabaseBackup.checkpoint(sql)
+        } finally {
+            original.close()
+            scope.cancel()
+        }
+        val archive = File(directory, "future-field.zip")
+        ZipOutputStream(archive.outputStream()).use { addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source) }
+        val originalBytes = archive.readBytes()
+        val result = runCatching { manager.stageRestore(archive, true, false) }
+        val pending = File(context.noBackupFilesDir, "backup-restore/pending")
+        check(probe(liveDatabase) == "live" && originalBytes.contentEquals(archive.readBytes()))
+        if (result.isFailure) {
+            check(!pending.exists())
+        } else {
+            val staged = File(pending, "payload/database/rikka_hub")
+            val copy = staged.copyTo(File(directory, "isolated-inspection"))
+            withRoom(copy) { room ->
+                val sql = room.openHelper.writableDatabase
+                val field = sql.query("PRAGMA table_info(message_node)").use { c ->
+                    buildList { while (c.moveToNext()) add(c.getString(1)) }.contains("future_payload")
+                }
+                val count = sql.query("SELECT count(*) FROM message_node").use { c ->
+                    check(c.moveToFirst())
+                    c.getInt(0)
+                }
+                Log.i("HD-U3A", "v9999 pending=true version=${sql.version} nodes=$count extraField=$field liveAndArchiveIntact=true")
+                check(field && count == 1) { "Staging silently dropped data from a newer schema" }
+                sql.query("SELECT future_payload FROM message_node").use {
+                    check(it.moveToFirst() && it.getString(0) == "must survive")
+                }
+            }
+        }
+    }
+
     @get:Rule
     val helper = MigrationTestHelper(
         InstrumentationRegistry.getInstrumentation(), AppDatabase::class.java, emptyList(),

@@ -143,7 +143,7 @@ class U3IntegrationTest {
         }
     }
 
-    @Test fun serviceFlushWaitsForDatabaseBeforeAcknowledging() = runBlocking(Dispatchers.IO) {
+    @Test fun serviceFlushWaitsForDatabaseBeforeAcknowledging() = runBlocking<Unit>(Dispatchers.IO) {
         u3Emulator()
         val graph = GlobalContext.get()
         val service = graph.get<ChatService>()

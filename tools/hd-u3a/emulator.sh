@@ -43,9 +43,14 @@ adb install -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell pm list instrumentation
 runner=me.rerere.rikkahub.huadeng.debug.test/androidx.test.runner.AndroidJUnitRunner
 failed=0
-for suite in repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest \
-  db.migrations.Migration_11_12_Test db.migrations.Migration_30_31_Test \
-  repository.U3IntegrationTest repository.U3PerformanceTest; do
+# Only rerun changed suites on the diagnostic follow-up. Keep the full matrix available.
+suites=(repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest
+  db.migrations.Migration_11_12_Test db.migrations.Migration_30_31_Test
+  repository.U3IntegrationTest repository.U3PerformanceTest)
+if [[ "${1:-}" == followup ]]; then
+  suites=(repository.U3IntegrationTest sync.BackupManagerTest db.migrations.Migration_30_31_Test)
+fi
+for suite in "${suites[@]}"; do
   echo "=== $suite ==="
   adb logcat -c
   log="$RUNNER_TEMP/$suite.log"

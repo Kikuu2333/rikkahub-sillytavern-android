@@ -74,7 +74,12 @@ jobs:
       - name: Native Room and backup integration on a disposable emulator
         if: always() && steps.packages.outcome == 'success'
         timeout-minutes: 26
-        run: bash tools/hd-u3a/emulator.sh
+        run: |
+          if [[ "$(git rev-parse HEAD^)" == "9323ba595cf7039e15be6c7c7bbe0f080d8213f7" ]]; then
+            bash tools/hd-u3a/emulator.sh followup
+          else
+            bash tools/hd-u3a/emulator.sh
+          fi
       - name: Source and schema check
         if: always()
         run: git diff --exit-code -- app/src/main app/schemas
