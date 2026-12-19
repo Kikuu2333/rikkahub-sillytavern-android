@@ -1,0 +1,51 @@
+
+// Run alone on one JVM thread. Allocation counters exclude native SQLite buffers.
+suspend fun benchmark(root: String) {
+    val bean = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+    check(bean.isThreadAllocatedMemorySupported)
+    bean.isThreadAllocatedMemoryEnabled = true
+    val tid = Thread.currentThread().id
+    val html = "<section>" + "<article><em>status</em><span>text</span></article>".repeat(320) + "</section>"
+    val variable = "x".repeat(32768)
+    println("java=${System.getProperty("java.version")} html=${html.length} variable=${variable.length}")
+    for (size in listOf(100,500,1000)) Db("$root/bench-$size.db").use { db ->
+        db.exec("CREATE TABLE message_node(id TEXT PRIMARY KEY,conversation_id TEXT,node_index INTEGER,messages TEXT,select_index INTEGER)")
+        db.exec("CREATE INDEX by_chat ON message_node(conversation_id,node_index)")
+        val chat = Conversation(assistantId = Uuid.random(), messageNodes = List(size) { i ->
+            MessageNode(messages = List(3) { j ->
+                UIMessage.assistant(html).copy(mvuData = """{"value":"$variable","i":$i,"j":$j}""")
+            }, selectIndex = i % 3)
+        })
+        val old = P2H(db, chat)
+        val current = Candidate(db, chat)
+        old.updateConversation(chat)
+        for (batch in listOf(1,10)) {
+            val times = List(2) { mutableListOf<Long>() }
+            val costs = List(2) { mutableListOf<Long>() }
+            val counts = IntArray(2)
+            repeat(7) { round ->
+                for (k in listOf(round % 2, 1 - round % 2)) {
+                    val changed = chat.messageNodes.takeLast(batch).map { node ->
+                        node.copy(messages = node.messages.mapIndexed { i, msg ->
+                            if (i == node.selectIndex) msg.copy(mvuData = """{"value":"$variable","r":$round,"k":$k}""") else msg
+                        })
+                    }
+                    db.reads = 0
+                    val startBytes = bean.getThreadAllocatedBytes(tid)
+                    val start = System.nanoTime()
+                    if (k == 0) old.saveBranchData(chat.id, changed) else current.saveBranchData(chat.id, changed, chat.rescueEpoch)
+                    val elapsed = System.nanoTime() - start
+                    val allocated = bean.getThreadAllocatedBytes(tid) - startBytes
+                    check(Thread.currentThread().id == tid)
+                    counts[k] = db.reads
+                    if (round >= 2) {
+                        times[k] += elapsed
+                        costs[k] += allocated
+                    }
+                }
+            }
+            for (k in 0..1) println("$size $batch ${listOf("P2H","U21")[k]} rows=${counts[k]} " +
+                "ms=${times[k].sorted()[2]/1e6} MiB=${costs[k].sorted()[2]/1048576.0}")
+        }
+    }
+}

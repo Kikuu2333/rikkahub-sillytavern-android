@@ -20,6 +20,6 @@ java -Xmx3g -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-
  $i/provider/providers/{AccountAuth,ProviderMessageUtils,openai/*,novelai/NovelAIProvider,claude/*,google/*,google/vertex/*,chatgpt/*}.kt \
  $i/util/{RequestLog,KeyRoulette,Json,Request,Serializer,ErrorParser}.kt $http/{Request,Json,sse/*}.kt \
  $a/data/sync/PendingRestore.kt app/src/test/java/me/rerere/rikkahub/{data/sync/PendingRestoreTest,service/ConversationSessionTest,service/ConversationSessionDraftTest}.kt \
- $a/service/{ConversationSession,MessageQueue}.kt $a/data/model/{GenerationType,Conversation,Persona}.kt \
+ app/src/test/java/me/rerere/rikkahub/capability/DataLossPreventionTest.kt $a/service/{ConversationSession,ConversationSessionManager,MessageQueue}.kt $a/data/model/{GenerationType,Conversation,Persona}.kt \
  $a/data/ai/{GenerationLoop,ToolApprovalPolicy,PromptDebugCache,transformers/Transformer,prompts/SystemPromptAssembler}.kt \
  $r/{LegacyMessageData,RuntimeBinding,TavernChatJson,TavernMessageVisibility,MessageFlush,TavernMessageData,TavernEvents,GenerationHook*}.kt $t/*.kt

@@ -13,6 +13,7 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.fts.MessageFtsManager
+import me.rerere.rikkahub.data.db.entity.FavoriteEntity
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
@@ -45,6 +46,72 @@ class HistoryIntegrityRoomTest {
         }
     }
 
+    @Test fun sparseUpgradeRequiresExplicitRecoveryAndInvalidatesOldSnapshots() = runBlocking(Dispatchers.IO) {
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "u21-room-").toFile()
+        val file = File(directory, "sparse")
+        val scope = AppScope()
+        fun repository(db: AppDatabase) = ConversationRepository(
+            db.conversationDao(), db.messageNodeDao(), db.favoriteDao(), db,
+            FilesManager(context, FilesRepository(db.managedFileDao()), GenMediaRepository(db.genMediaDao()), scope),
+            MessageFtsManager(db),
+        )
+        val input = Conversation(assistantId = Uuid.random(), messageNodes = List(4) { floor ->
+            MessageNode(messages = List(if (floor == 1) 1 else 2) { swipe ->
+                UIMessage.assistant("message-$floor-$swipe").copy(mvuData = """{"i":$floor,"b":$swipe}""")
+            }, selectIndex = if (floor == 1) 0 else 1)
+        })
+        val id = input.id
+        try {
+            val expected = withDatabase(file) { db ->
+                val repo = repository(db)
+                val dao = db.messageNodeDao()
+                repo.insertConversation(input)
+                val before = checkNotNull(repo.getConversationById(id))
+                val raw = dao.getNodesOfConversation(id.toString())
+                for (row in raw) {
+                    db.favoriteDao().upsert(FavoriteEntity(
+                        id = Uuid.random().toString(), type = "node", refKey = "node:$id:${row.id}",
+                        refJson = "{}", snapshotJson = "{}", createdAt = 1, updatedAt = 1,
+                    ))
+                }
+                dao.deleteById(raw[1].id) // Exactly the P2H last-swipe DAO operation.
+                val sparse = raw.filterIndexed { i, _ -> i != 1 }
+                refused { repo.getConversationById(id) }
+                val plan = repo.inspectRescue(id)
+                check(plan.sparse)
+                refused { repo.applyRescue(plan, RescueAction.Clear) }
+                assertEquals(sparse, dao.getNodesOfConversation(id.toString()))
+                dao.update(raw[2].copy(nodeIndex = 0))
+                refused { repo.inspectRescue(id) }
+                dao.update(raw[2].copy(messages = "["))
+                refused { repo.applyRescue(plan, RescueAction.Reindex) }
+                dao.update(raw[2])
+                val saved = checkNotNull(repo.applyRescue(plan, RescueAction.Reindex))
+                assertNull(repo.applyRescue(plan, RescueAction.Reindex))
+                refused { repo.updateConversation(before, true) }
+                refused { repo.saveBranchData(id, listOf(before.messageNodes.first()), before.rescueEpoch) }
+                assertNull(repo.updateIfUnchanged(before, before.messageNodes))
+                val missing = RescueAction.Delete(saved.messageNodes.first().id, Uuid.random())
+                assertNull(repo.applyRescue(repo.inspectRescue(id), missing))
+                assertEquals(sparse.map { it.id }.toSet(), db.favoriteDao().getFavoriteNodeIdsOfConversation(id.toString()).toSet())
+                db.openHelper.writableDatabase.query("SELECT message_id FROM message_fts").use { cursor ->
+                    val found = mutableSetOf<String>()
+                    while (cursor.moveToNext()) found += cursor.getString(0)
+                    assertEquals(saved.messageNodes.flatMap { n -> n.messages.map { it.id.toString() } }.toSet(), found)
+                }
+                sparse.mapIndexed { index, row -> row.copy(nodeIndex = index) }
+            }
+            withDatabase(file) { db ->
+                assertEquals(expected, db.messageNodeDao().getNodesOfConversation(id.toString()))
+                val restored = checkNotNull(repository(db).getConversationById(id))
+                assertEquals(expected.map { it.messages }, restored.messageNodes.map { encodeBranches(it.messages) })
+            }
+        } finally {
+            scope.cancel()
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun damagedPageCannotReplaceHistoryOrEnterRestore() = runBlocking(Dispatchers.IO) {
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "u2-room-").toFile()
         val scope = AppScope()
@@ -71,7 +138,7 @@ class HistoryIntegrityRoomTest {
                 repo.updateConversation(base)
                 val first = base.messageNodes.first()
                 val dirty = first.copy(messages = first.messages.map { it.copy(mvuData = "😀\uD800") })
-                repo.saveBranchData(id, listOf(dirty))
+                repo.saveBranchData(id, listOf(dirty), base.rescueEpoch)
                 assertNull(repo.updateIfUnchanged(base, base.messageNodes))
                 val clean = checkNotNull(repo.getConversationById(id))
                 assertEquals("😀�", clean.messageNodes.first().currentMessage.mvuData)
@@ -82,7 +149,7 @@ class HistoryIntegrityRoomTest {
                     val damaged = raw[index].copy(messages = "[")
                     dao.update(damaged)
                     refused { repo.getConversationById(id) }
-                    refused { repo.saveBranchData(id, listOf(first)) }
+                    refused { repo.saveBranchData(id, listOf(first), base.rescueEpoch) }
                     refused { repo.updateConversation(clean, allowShrink = true) }
                     refused { repo.updateIfUnchanged(clean, clean.messageNodes) }
                     assertEquals(raw.toMutableList().apply { set(index, damaged) }, dao.getNodesOfConversation(id.toString()))

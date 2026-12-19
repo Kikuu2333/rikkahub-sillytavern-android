@@ -2,6 +2,7 @@
 set -eu
 cp="${F05_OUT:?}:${F05_LIB:?}/*"
 java -cp "$cp" org.junit.runner.JUnitCore me.rerere.rikkahub.data.st.runtime.{RuntimeBindingTest,TavernMessageDataTest,TavernEventsTest,GenerationHooksTest}
+java -cp "$cp" org.junit.runner.JUnitCore me.rerere.rikkahub.capability.DataLossPreventionTest
 tests=(common/src/test/java/me/rerere/common/novelai/*Test.kt ai/src/test/java/me/rerere/ai/provider/providers/{novelai,claude,google,openai,chatgpt}/*Test.kt)
 classes=()
 for test in "${tests[@]}"; do
