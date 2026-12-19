@@ -1,5 +1,11 @@
 # HD-U2 · 华灯 3.4.0（256）迁移候选
 
+**最新修订见 [HD-U2.1](HD_U2_1.md)。** 旧版稀疏历史须经完整检查和用户确认方可整理。救援不再按正常返回判定删除成功。后台条件保存保留，修订版 DataLossPreventionTest 4/4 通过。已补文件 SQLite 故障回滚和长历史对照。Android、Room 及真实备份恢复仍待验，暂不批准正式升级。
+
+## U2 原始候选记录
+
+以下结果对应 `2da12e3bbf6702e0c7d4b4eae736966678da89b8`，保留修订前证据。
+
 **2026-12-19，review/hd-u2，供独立源码审查。正式升级验收未通过。** 合并后可复现的坏行丢失和错层已在文件型 SQLite 夹具中阻断。Android 应用、Room 驱动、实际备份恢复及设备升级仍待验证。另有一项 P2H 已存在的源码断言失败。保持正式版 P2H，本轮未构建 APK、调度工作流、改密钥、创建 PR 或开始 F06。
 
 ## 历史及差异
@@ -72,10 +78,10 @@ F01 初始化识别与 F02 RuntimeBinding 未改，继续覆盖 initvar、会话
 |上游及扩展 JVM 测试|190/190，含 CustomThought、NovelAI 协议与保护、OpenAI Chat/Responses、流式解码、Claude、Google、ChatGPT/Codex。另有 PendingRestore 和 Session 17/17，模型注册及新 Codex 请求 14/14。|
 |浏览器与生产 F05|MVU 生成和重生成、B15 过期拒写、P02 回执通过。前台 Pending、后台 Denied 后两次调用结束，工具名及提示前缀一致。HTTP/1.1 JSON 和 SSE、重试、异步改写、工具与审批、监听失败及失效回退、取消和中止零调用通过。|
 |P2B / P2D / P2F|DPR 1/2/3 逻辑高 800 均为 800 CSS px，中心 400，配置切换 360、480 后恢复。首次 220px，86→667 对应 237→1834px，932→931 对应 2563→2560px，超限 4095px。T01–T15 通过，含旧版预期失败及 T09 已知限制。Chromium 6 个样本各跑内嵌和全屏，脚本各一次。|
-|额外 DataLossPreventionTest|**3/4，保留失败**。原测试按字符串要求 proactive 服务调用 `conversationRepository.updateConversation(updated)`。相同检查在上游 4/4，P2H、合并点及候选各 3/4。我方既有实现改用 `updateIfUnchanged(base, nodes)`。未删除原断言，未退回无条件写。上述文件数据库用例单独验证了新旧快照。后续需审查如何更新这条旧源码契约。|
+|额外 DataLossPreventionTest|**3/4，保留失败**。原测试按字符串要求 proactive 服务调用 `conversationRepository.updateConversation(updated)`。相同检查在上游 4/4，P2H、合并点及候选各 3/4。我方既有实现改用 `updateIfUnchanged(base, nodes)`。未删除原断言，未退回无条件写。上述文件数据库用例单独验证了新旧快照。U2.1 已按实际生产调用链修订四项契约并加入行为验证。|
 |未执行|Android Gradle 全工程、Room 仪器测试、真实设备、正式签名和 APK 核验。独立夹具仅替代平台、媒体编解码和部分设置外壳，使用真实过滤、消息序列化及 Provider。未覆盖整个 Settings、媒体生成及搜索模块。|
 
-在仓库根目录准备 JDK、Node、Playwright/Chromium、Python 及可写临时目录，按下列命令复核。P2D 需要既有 AndroidX 源码缓存或可访问 Google Maven。额外旧源码断言单独用 JUnitCore 运行 app/src/test 下的 capability.DataLossPreventionTest。
+在仓库根目录准备 JDK、Node、Playwright/Chromium、Python 及可写临时目录，按下列命令复核。P2D 需要既有 AndroidX 源码缓存或可访问 Google Maven。U2.1 起 u2/test.sh 一并执行修订后的 capability.DataLossPreventionTest。
 
 ```sh
 export F05_LIB="$PWD/../lib" F05_OUT="$PWD/../u2.jar" COMPOSE_SOURCES="$PWD/../compose"
