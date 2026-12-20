@@ -29,7 +29,7 @@ class OnboardingTest {
     }
 
     private val page get() =
-        read("src/main/java/me/rerere/rikkahub/ui/pages/onboarding/OnboardingPage.kt")
+        read("src/main/java/me/rerere/rikkahub/ui/pages/onboarding/OnboardingPage.kt").withChineseLabels(read("src/main/res/values-zh/strings.xml"))
     private val vm get() =
         read("src/main/java/me/rerere/rikkahub/ui/pages/onboarding/OnboardingVM.kt")
     private val state get() =
@@ -37,7 +37,7 @@ class OnboardingTest {
     private val route get() =
         read("src/main/java/me/rerere/rikkahub/RouteActivity.kt")
     private val setting get() =
-        read("src/main/java/me/rerere/rikkahub/ui/pages/setting/SettingPage.kt")
+        read("src/main/java/me/rerere/rikkahub/ui/pages/setting/SettingPage.kt").withChineseLabels(read("src/main/res/values-zh/strings.xml"))
 
     @Test
     fun `onboarding only shows on first launch`() {

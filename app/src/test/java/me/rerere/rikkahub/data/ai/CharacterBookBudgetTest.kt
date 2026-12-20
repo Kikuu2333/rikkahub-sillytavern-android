@@ -5,6 +5,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.transformers.transformMessages
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.TavernBookEntry
+import me.rerere.rikkahub.data.model.TavernCharacterData
+import me.rerere.rikkahub.data.model.TavernEmbeddedBook
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -26,30 +33,29 @@ import java.io.File
  */
 class CharacterBookBudgetTest {
 
-    private val source: String by lazy {
-        val candidates = listOf(
-            File("src/main/java/me/rerere/rikkahub/data/ai/transformers/PromptInjectionTransformer.kt"),
-            File("app/src/main/java/me/rerere/rikkahub/data/ai/transformers/PromptInjectionTransformer.kt"),
-        )
-        candidates.firstOrNull { it.exists() }?.readText() ?: ""
+    private fun inject(vararg contents: String): String {
+        val entries = contents.mapIndexed { i, value ->
+            TavernBookEntry(id = i, keys = listOf("trigger"), content = value, constant = true)
+        }
+        val card = TavernCharacterData(name = "fixture", embeddedBook = TavernEmbeddedBook(name = "book", entries = entries))
+        return transformMessages(
+            messages = listOf(UIMessage.system("system"), UIMessage.user("trigger")),
+            assistant = Assistant(tavernData = card), modeInjections = emptyList(), lorebooks = emptyList(),
+            worldInfoBudget = 1, worldInfoBudgetCap = 1,
+        ).flatMap { it.parts }.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
     }
 
     @Test
     fun `character book entries are exempt from the budget cut`() {
-        assertTrue("找不到 PromptInjectionTransformer.kt", source.isNotEmpty())
-        assertTrue(
-            "预算检查必须对卡内条目豁免，否则格式条目会被挤掉",
-            source.contains("characterBookEntryIds") &&
-                source.contains("budgetExempt = entry.ignoreBudget || entry.id in characterBookEntryIds"),
-        )
+        val content = "format ".repeat(128).trim()
+        assertTrue(inject(content).contains(content))
     }
 
     @Test
     fun `overflow break also exempts character book entries`() {
-        assertTrue(
-            "溢出后的 break 也要放行卡内条目，一处溢出不该连带砍掉后面的格式条目",
-            source.contains("exemptFromOverflow = entry.ignoreBudget || entry.id in characterBookEntryIds"),
-        )
+        val content = "oversize ".repeat(128).trim()
+        val result = inject(content, "card-format-after-overflow")
+        assertTrue(result.contains(content) && result.contains("card-format-after-overflow"))
     }
 
     @Test

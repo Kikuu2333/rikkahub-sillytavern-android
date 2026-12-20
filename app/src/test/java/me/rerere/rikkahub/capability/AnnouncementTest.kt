@@ -134,6 +134,7 @@ class AnnouncementTest {
     @Test
     fun `the dialog offers a dont show again option`() {
         val dlg = read("src/main/java/me/rerere/rikkahub/ui/components/ui/AnnouncementDialog.kt")
+            .withChineseLabels(read("src/main/res/values-zh/strings.xml"))
         assertTrue("要有不再提示", dlg.contains("不再提示"))
         assertTrue("要能加图", dlg.contains("BitmapFactory.decodeStream"))
         // 图片解不出来时不该留一块空白
@@ -148,6 +149,7 @@ class AnnouncementTest {
         //
         // 一个弹窗只需要一个决定性的按钮。
         val dlg = read("src/main/java/me/rerere/rikkahub/ui/components/ui/AnnouncementDialog.kt")
+            .withChineseLabels(read("src/main/res/values-zh/strings.xml"))
         assertFalse("不该再有「稍后」这种语义重叠的按钮", dlg.contains("\"稍后\""))
         assertTrue("主按钮是知道了", dlg.contains("\"知道了\""))
         assertTrue("勾选框表达永久关闭", dlg.contains("\"不再提示\""))
@@ -172,6 +174,7 @@ class AnnouncementTest {
         // 点弹窗外 = 关闭但**不**记「不再提示」。
         // 想永久关掉必须显式勾选，免得用户随手点一下就再也看不到后续公告。
         val dlg = read("src/main/java/me/rerere/rikkahub/ui/components/ui/AnnouncementDialog.kt")
+            .withChineseLabels(read("src/main/res/values-zh/strings.xml"))
         val dismissHandler = dlg.substringAfter("onDismissRequest = {").take(200)
         assertTrue(
             "点外部只关闭不落记录",

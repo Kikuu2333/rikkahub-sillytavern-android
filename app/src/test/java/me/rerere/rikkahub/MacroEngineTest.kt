@@ -18,6 +18,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import me.rerere.rikkahub.capability.localized
 import kotlin.uuid.Uuid
 
 /**
@@ -604,14 +605,26 @@ class MacroEngineTest {
     @Test
     fun timeMacros() {
         val e = engine()
-        assertEquals("3小时", e.substitute(
-            "{{timeDiff::2023-01-01 12:00:00::2023-01-01 15:00:00}}",
-            ctx()
-        ))
-        assertEquals("1天", e.substitute(
-            "{{timeDiff::2023-01-01 12:00:00::2023-01-02 12:00:00}}",
-            ctx()
-        ))
+        localized(java.util.Locale.CHINA) {
+            assertEquals("3小时", e.substitute(
+                "{{timeDiff::2023-01-01 12:00:00::2023-01-01 15:00:00}}",
+                ctx()
+            ))
+            assertEquals("1天", e.substitute(
+                "{{timeDiff::2023-01-01 12:00:00::2023-01-02 12:00:00}}",
+                ctx()
+            ))
+        }
+        localized(java.util.Locale.US) {
+            assertEquals("3h", e.substitute(
+                "{{timeDiff::2023-01-01 12:00:00::2023-01-01 15:00:00}}",
+                ctx()
+            ))
+            assertEquals("1d", e.substitute(
+                "{{timeDiff::2023-01-01 12:00:00::2023-01-02 12:00:00}}",
+                ctx()
+            ))
+        }
         assertTrue(e.substitute("{{time}}", ctx()).matches(Regex("\\d{2}:\\d{2}")))
         assertTrue(e.substitute("{{time::UTC+2}}", ctx()).matches(Regex("\\d{2}:\\d{2}")))
     }
