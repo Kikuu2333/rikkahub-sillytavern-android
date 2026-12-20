@@ -45,7 +45,9 @@ class CardHeightMathTest {
         )
         assertTrue(
             "高度必须写进 PanelHeightCache",
-            src.contains("PanelHeightCache.put(panelKey, contentHash, bounded)"),
+            src.contains("PanelHeightCache.put(lease.key, contentHash, bounded)") &&
+                src.contains("PanelHeightCache.get(lease.key, contentHash)") &&
+                src.contains("!lease.superseded") && src.contains("heightDp = bounded"),
         )
         assertTrue("高度按 dp 直接生效", src.contains("Modifier.height(heightDp.dp)"))
         assertFalse("旧的软上限常量必须消失", src.contains("CARD_MAX_HEIGHT"))

@@ -1,0 +1,15 @@
+{
+  "spec": "chara_card_v2",
+  "spec_version": "2.0",
+  "data": {
+    "name": "Synthetic fixture",
+    "description": "Offline import test",
+    "first_mes": "Hello",
+    "avatar": "https://charhub.io.invalid/avatar.png",
+    "character_book": null,
+    "extensions": {
+      "chub": { "id": 7, "full_path": "test/fixture", "expressions": [] },
+      "depth_prompt": { "prompt": "Hello", "depth": 4 }
+    }
+  }
+}

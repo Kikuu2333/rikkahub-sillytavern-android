@@ -16,24 +16,13 @@ import java.io.File
  *
  * 实测结构：标准的 chara_card_v2，但带两处 chub 专有的东西：
  *   · 顶层 extensions.chub —— 一个嵌套对象（id / full_path / expressions…）
- *   · data.avatar —— 指向 chub CDN 的**远程 URL**，而不是本地 PNG 路径
+ *   · data.avatar —— 包含 chub 域名标记，测试使用保留的 .invalid 域名 的**远程 URL**，而不是本地 PNG 路径
  *
  * 这份测试确认解析路径能走通，以及那两处专有字段不会把解析带崩。
  */
 class ChubCardImportTest {
 
-    private val card: File? by lazy {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".")
-        var found: File? = null
-        repeat(4) {
-            if (found == null && dir != null) {
-                val f = File(dir, "111.json")
-                if (f.exists()) found = f
-                dir = dir.parentFile
-            }
-        }
-        found
-    }
+    private val card = javaClass.getResource("/synthetic-v2.json")
 
     private fun read(rel: String): String {
         val cwd = File(System.getProperty("user.dir") ?: ".")
@@ -95,11 +84,11 @@ class ChubCardImportTest {
 
     @Test
     fun `the remote avatar is used when there is no local one`() {
-        // data.avatar 指向 chub CDN，不是本地 PNG。
+        // data.avatar 包含 chub 域名标记，测试使用保留的 .invalid 域名，不是本地 PNG。
         // 原来这个字段完全没被读，导入后头像是灰的——用户会以为卡没导全。
         val avatar = root()["data"]!!.jsonObject["avatar"]!!.jsonPrimitive.content
         assertTrue("是远程 URL", avatar.startsWith("http"))
-        assertTrue("指向 chub CDN", avatar.contains("charhub.io"))
+        assertTrue("包含 chub 域名标记，测试使用保留的 .invalid 域名", avatar.contains("charhub.io"))
 
         // 真代码里要有这条回退
         assertTrue("要有头像解析辅助", importer.contains("fun resolveCardAvatar"))

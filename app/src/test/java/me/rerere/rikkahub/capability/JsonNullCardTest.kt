@@ -27,18 +27,7 @@ import java.io.File
  */
 class JsonNullCardTest {
 
-    private val chubCard: File? by lazy {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".")
-        var found: File? = null
-        repeat(4) {
-            if (found == null && dir != null) {
-                val f = File(dir, "111.json")
-                if (f.exists()) found = f
-                dir = dir.parentFile
-            }
-        }
-        found
-    }
+    private val chubCard = javaClass.getResource("/synthetic-v2.json")
 
     private fun read(rel: String): String {
         val cwd = File(System.getProperty("user.dir") ?: ".")
@@ -115,7 +104,7 @@ class JsonNullCardTest {
 
     @Test
     fun `the chub card has an explicit null character_book`() {
-        // 用真实文件确认这个场景确实存在（不是假想）
+        // 固定离线合成样本，显式 null 必须与缺失字段可区分
         assertTrue("测试用卡应存在", chubCard != null)
         val obj = Json.parseToJsonElement(chubCard!!.readText()).jsonObject
         val data = obj["data"]!!.jsonObject
