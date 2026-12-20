@@ -95,6 +95,7 @@ class Db(path: String) : AutoCloseable {
         exec("UPDATE message_node SET messages=? WHERE conversation_id=? AND id=?", messages, chat, node)
     var reads = 0
     var fault = ""
+    val isOpen get() = !conn.isClosed
     fun inTransaction() = !conn.autoCommit
     fun historyPage(id: String, limit: Int, offset: Int): List<HistoryRow> {
         if (offset == 64 && fault == "throw") throw SQLiteBlobTooBigException()
@@ -402,11 +403,26 @@ private suspend fun checkProofs(db: Db, path: String, repo: Candidate, base: Con
     fun reset() { db.deleteByConversation(chat); db.insertAll(original) }
     val target = base.messageNodes.last()
     suspend fun save() = repo.saveBranchData(id, listOf(target), base.rescueEpoch)
-    save()
-    check(repo.lastScan!!.decoded == 67 && db.rows(chat) == original)
+    val cold = Candidate(db, base)
+    cold.saveBranchData(id, listOf(target), 0)
+    check(cold.lastScan!!.decoded == 67 && db.rows(chat) == original)
+    check(repo.lastScan!!.decoded == 67)
     save()
     check(repo.lastScan!!.hits == 67 && db.rows(chat) == original)
     val hot = repo.lastScan
+    val large = original.first().copy(messages = original.first().messages.replaceFirst("damaged", "z".repeat(32768)))
+    db.update(large)
+    db.update(original[1].copy(messages = "["))
+    val broken = db.rows(chat)
+    blocked { save() }
+    blocked { repo.getConversationById(id) }
+    check(db.rows(chat) == broken && repo.lastScan === hot)
+    db.update(original[1])
+    check(repo.getConversationById(id)!!.messageNodes.size == original.size)
+    save()
+    check(repo.lastScan!!.hits == original.size && db.rows(chat) == listOf(large) + original.drop(1))
+    reset()
+    save()
     val other = original[1].messages.replaceFirst("damaged", "altered")
     val changed = original[1].copy(messages = other)
     val bad = original[1].messages.dropLast(1) + "!"

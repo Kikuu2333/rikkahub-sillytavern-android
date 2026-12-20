@@ -1,5 +1,6 @@
 
-// Run alone on one JVM thread. Allocation counters exclude native SQLite buffers.
+// The pipelined validator can run on Default. Sum JVM allocation across threads, excluding
+// native SQLite buffers. Isolate this process from other tests and report caller costs separately.
 suspend fun benchmark(root: String) {
     val bean = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
     check(bean.isThreadAllocatedMemorySupported)
@@ -22,6 +23,7 @@ suspend fun benchmark(root: String) {
         old.updateConversation(chat)
         for (batch in listOf(1,10)) {
             val times = List(3) { mutableListOf<Long>() }
+            val callers = List(3) { mutableListOf<Long>() }
             val costs = List(3) { mutableListOf<Long>() }
             val counts = IntArray(3)
             repeat(7) { round ->
@@ -32,21 +34,23 @@ suspend fun benchmark(root: String) {
                         })
                     }
                     db.reads = 0
-                    val startBytes = bean.getThreadAllocatedBytes(tid)
+                    val startBytes = bean.totalThreadAllocatedBytes
+                    val callerBytes = bean.getThreadAllocatedBytes(tid)
                     val start = System.nanoTime()
                     if (k == 0) old.saveBranchData(chat.id, changed) else if (k == 1) baseline.saveBranchData(chat.id, changed, 0) else current.saveBranchData(chat.id, changed, chat.rescueEpoch)
                     val elapsed = System.nanoTime() - start
-                    val allocated = bean.getThreadAllocatedBytes(tid) - startBytes
+                    val allocated = bean.totalThreadAllocatedBytes - startBytes
                     check(Thread.currentThread().id == tid)
                     counts[k] = db.reads
                     if (round >= 2) {
                         times[k] += elapsed
                         costs[k] += allocated
+                        callers[k] += bean.getThreadAllocatedBytes(tid) - callerBytes
                     }
                 }
             }
             for (k in 0..2) println("$size $batch ${listOf("P2H","U22","U23")[k]} rows=${counts[k]} " +
-                "ms=${times[k].sorted()[2]/1e6} MiB=${costs[k].sorted()[2]/1048576.0}")
+                "ms=${times[k].sorted()[2]/1e6} MiB=${costs[k].sorted()[2]/1048576.0} caller=${callers[k].sorted()[2]/1048576.0}")
         }
     }
 }
