@@ -50,6 +50,9 @@ suites=(repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupM
 if [[ "${1:-}" == followup ]]; then
   suites=(repository.U3IntegrationTest sync.BackupManagerTest db.migrations.Migration_30_31_Test)
 fi
+if [[ "${1:-}" == u22 ]]; then
+  suites=(repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest repository.U3IntegrationTest)
+fi
 for suite in "${suites[@]}"; do
   echo "=== $suite ==="
   adb logcat -c

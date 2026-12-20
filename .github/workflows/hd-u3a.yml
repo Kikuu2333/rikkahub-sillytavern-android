@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor a26fa60dc54f4b0b9c7683c2a9a438ed73dbc7e8 HEAD
+          git merge-base --is-ancestor 38fe50bf0ed2f8818e9d66bd2ac0e07e438eeedd HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -50,11 +50,9 @@ jobs:
       # Full arm64 compile and testDebugUnitTest are recorded separately in run 50508907792.
       - name: Verify unchanged application and JVM suite
         run: |
-          git diff --exit-code d5b315281128a906a8ab54cfaf35da96c703da5c HEAD -- '*/src/main/**' '*/src/test/**' app/schemas
-          git show 13b315e61c533502fc975d476d227d34030471ef:app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt |
-            sed -n '/internal suspend fun saveBranchData/,/^    }/p' > "$RUNNER_TEMP/reference"
-          sed -n '/internal suspend fun saveBranchData/,/^    }/p' app/src/androidTest/java/me/rerere/rikkahub/data/repository/U3PerformanceTest.kt |
-            diff "$RUNNER_TEMP/reference" -
+          git diff --exit-code 38fe50bf0ed2f8818e9d66bd2ac0e07e438eeedd HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
+            'app/src/androidTest/**/U3IntegrationTest.kt' 'app/src/androidTest/**/BackupManagerTest.kt' \
+            'app/src/androidTest/**/HistoryIntegrityRoomTest.kt' 'app/src/androidTest/**/DatabaseBackupTest.kt'
       - name: Package ephemeral x86_64 debug and test APKs
         id: packages
         run: |
@@ -75,11 +73,7 @@ jobs:
         if: always() && steps.packages.outcome == 'success'
         timeout-minutes: 26
         run: |
-          if [[ "$(git rev-parse HEAD^)" == "9323ba595cf7039e15be6c7c7bbe0f080d8213f7" ]]; then
-            bash tools/hd-u3a/emulator.sh followup
-          else
-            bash tools/hd-u3a/emulator.sh
-          fi
+          bash tools/hd-u3a/emulator.sh u22
       - name: Source and schema check
         if: always()
         run: git diff --exit-code -- app/src/main app/schemas

@@ -1,6 +1,10 @@
 package me.rerere.rikkahub.data.repository
 
 import android.os.Build
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.sync.DatabaseBackup
 import android.util.Log
 import androidx.room.withTransaction
 import kotlinx.coroutines.delay
@@ -235,6 +239,163 @@ class U3IntegrationTest {
                 "A failed deletion may not be persisted by a subsequent independent swipe"
             }
             check(events.size == 2 && "message_swiped" in events.first() && "message_updated" in events.last())
+        } finally {
+            TavernEvents.host = host
+            service.removeConversationReference(id)
+        }
+    }
+
+    @Test fun foregroundFailureMatrixAndRetry() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val assistant = graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id
+        val host = TavernEvents.host
+        for (kind in listOf("unselected", "selected", "node", "swipe", "edit")) {
+            val input = u3History(2, assistant)
+            val id = input.id
+            val key = id.toString()
+            val inbox = TavernInbox(key) { if (kind == "edit") error("injected wake failure") }
+            val token = inbox.open()
+            fun events() = generateSequence { inbox.take(token).takeUnless { it == "null" } }
+                .map { it.substringAfter("\"name\":\"").substringBefore('"') }.toList()
+            repo.insertConversation(input)
+            service.addConversationReference(id)
+            try {
+                service.initializeConversation(id)
+                val live = service.getConversationFlow(id)
+                val initial = live.value
+                val first = initial.messageNodes.first()
+                val other = initial.messageNodes.last()
+                val rows = db.messageNodeDao().getNodesOfConversation(key)
+                val index = db.indexed(key)
+                TavernEvents.host = inbox
+                suspend fun attempt() {
+                    when (kind) {
+                        "unselected" -> service.deleteMessage(id, first.messages[1].id)
+                        "selected" -> service.deleteMessage(id, first.currentMessage.id)
+                        "node" -> service.deleteMessages(id, first.messages.map { it.id })
+                        "swipe" -> service.selectMessageBranch(id, first.id, first.messages[1].id)
+                        "edit" -> service.editMessage(id, first.currentMessage.id, listOf(UIMessagePart.Text("new text")))
+                    }
+                }
+                db.failIndex { attempt() }
+                check(initial == live.value && rows == db.messageNodeDao().getNodesOfConversation(key))
+                check(index == db.indexed(key) && events().isEmpty())
+                service.selectMessageBranch(id, other.id, other.messages.first().id)
+                check(live.value.messageNodes == listOf(first, other.copy(selectIndex = 0)))
+                check(db.messageNodeDao().getNodesOfConversation(key) == listOf(rows[0], rows[1].copy(selectIndex = 0)))
+                check(index == db.indexed(key) && events() == listOf("message_swiped", "message_updated"))
+                attempt()
+                val names = events()
+                check(names == when (kind) {
+                    "unselected" -> listOf("message_swipe_deleted", "message_updated")
+                    "selected" -> listOf("message_swipe_deleted", "message_swiped", "message_updated")
+                    "node" -> listOf("message_deleted")
+                    "swipe" -> listOf("message_swiped", "message_updated")
+                    else -> listOf("message_edited", "message_updated")
+                }) { "$kind receipts: $names" }
+                val nodes = live.value.messageNodes
+                val expectedFirst = when (kind) {
+                    "node" -> null
+                    "swipe" -> first.copy(selectIndex = 1)
+                    "edit" -> {
+                        val edit = nodes.first().currentMessage
+                        check(edit.id !in first.messages.map { it.id } && edit.parts == listOf(UIMessagePart.Text("new text")))
+                        first.copy(messages = first.messages + edit, selectIndex = 2)
+                    }
+                    else -> first.copy(messages = listOf(first.messages[if (kind == "selected") 1 else 0]), selectIndex = 0)
+                }
+                check(nodes == listOfNotNull(expectedFirst, other.copy(selectIndex = 0)))
+                val expectedRows = nodes.mapIndexed { i, n ->
+                    MessageNodeEntity(n.id.toString(), key, i, encodeBranches(n.messages), n.selectIndex)
+                }
+                val expectedIndex = nodes.flatMap { n -> n.messages.map {
+                    it.id.toString() to it.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { part -> part.text }
+                } }.sortedBy { it.first }
+                check(db.messageNodeDao().getNodesOfConversation(key) == expectedRows && db.indexed(key) == expectedIndex)
+                val dir = Files.createTempDirectory(context.cacheDir.toPath(), "committed").toFile()
+                try {
+                    val file = File(dir, "snapshot")
+                    DatabaseBackup.createSnapshot(db.openHelper.writableDatabase, file)
+                    val reopened = AppDatabaseFactory.create(context, file.absolutePath)
+                    try {
+                        check(reopened.messageNodeDao().getNodesOfConversation(key) == expectedRows)
+                        check(reopened.indexed(key) == expectedIndex)
+                    } finally {
+                        reopened.close()
+                    }
+                } finally {
+                    dir.deleteRecursively()
+                }
+                Log.i("HD-U3A", "$kind rollback + independent swipe + retry + reopen OK: $names")
+            } finally {
+                TavernEvents.host = host
+                service.removeConversationReference(id)
+            }
+        }
+    }
+
+    @Test fun cancelOrChangeVariablesWhileSaveIsBlocked() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val input = u3History(2, graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id)
+        val id = input.id
+        val key = id.toString()
+        val inbox = TavernInbox(key) {}
+        val token = inbox.open()
+        val host = TavernEvents.host
+        val scope = this
+        repo.insertConversation(input)
+        service.addConversationReference(id)
+        try {
+            service.initializeConversation(id)
+            val session = service.acquireSessionForBackground(id)
+            val before = session.state.value
+            val first = before.messageNodes.first()
+            val rows = db.messageNodeDao().getNodesOfConversation(key)
+            val index = db.indexed(key)
+            TavernEvents.host = inbox
+            for (cancel in listOf(true, false)) {
+                lateinit var writer: Job
+                db.withTransaction {
+                    // Do not inherit Room's transaction context. The real save must wait for this writer.
+                    writer = scope.launch(Dispatchers.IO) {
+                        service.selectMessageBranch(id, first.id, first.messages.last().id)
+                    }
+                    withTimeout(10_000) { while (!session.saveMutex.isLocked) delay(1) }
+                    if (cancel) writer.cancel() else {
+                        check(service.commitMessageData(id, valid = { true }, refreshVariables = true) { live ->
+                            val updated = first.currentMessage.copy(mvuRevision = 1L, mvuData = """{"v":1}""")
+                            val node = first.copy(messages = listOf(updated, first.messages.last()))
+                            MessageChange(live.copy(messageNodes = listOf(node, live.messageNodes.last())), setOf(node.id), false)
+                        })
+                    }
+                    check(inbox.take(token) == "null")
+                }
+                writer.join()
+                if (cancel) {
+                    check(writer.isCancelled && session.state.value == before && inbox.take(token) == "null")
+                    check(db.messageNodeDao().getNodesOfConversation(key) == rows && db.indexed(key) == index)
+                }
+            }
+            val node = session.state.value.messageNodes.first()
+            check(node.selectIndex == 1 && node.messages.first().mvuData == """{"v":1}""")
+            check(db.messageNodeDao().getNodesOfConversation(key) == listOf(
+                rows.first().copy(messages = encodeBranches(node.messages), selectIndex = 1), rows.last()))
+            check(db.indexed(key) == index)
+            for (name in listOf("message_updated", "message_swiped", "message_updated")) {
+                check(name in inbox.take(token))
+            }
+            withTimeout(10_000) { while (session.messageFlush.hasWork()) delay(1) }
+            check(inbox.take(token) == "null")
+            Log.i("HD-U3A", "cancel rollback, concurrent F03, receipt order and deduplication OK")
         } finally {
             TavernEvents.host = host
             service.removeConversationReference(id)

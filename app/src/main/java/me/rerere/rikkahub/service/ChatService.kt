@@ -15,6 +15,10 @@ import org.koin.java.KoinJavaComponent
 import androidx.core.app.NotificationCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
+import androidx.room.withTransaction
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.NonCancellable
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CancellationException
@@ -3131,11 +3135,12 @@ class ChatService(
         id: Uuid,
         allowShrink: Boolean = true,
         committed: ((Conversation, Conversation) -> Unit)? = null,
+        editNodes: Set<Uuid>? = null,
         change: (Conversation) -> Conversation,
     ) {
         sessionManager.withSession(id) { session ->
             session.saveMutex.withLock {
-                check(saveConversationLocked(id, session.state.value, allowShrink, change = change, committed = committed)) {
+                check(saveConversationLocked(id, session.state.value, allowShrink, change = change, committed = committed, editNodes = editNodes)) {
                     "Conversation change rejected"
                 }
             }
@@ -3149,6 +3154,7 @@ class ChatService(
         publish: Boolean = true,
         change: ((Conversation) -> Conversation)? = null,
         committed: ((Conversation, Conversation) -> Unit)? = null,
+        editNodes: Set<Uuid>? = null,
     ): Boolean {
         // 防线 0（最强）：session 内容不可信就一律不写。
         //
@@ -3221,9 +3227,14 @@ class ChatService(
             val prepared = value.bindConfig(settings).fillModelSnapshots(settings).normalizeBranches()
             return if (exists) prepared else prepared.copy(historyOwner = conversationId)
         }
+        val edit = editNodes?.let { ids ->
+            checkNotNull(session).prepareEdit(conversation, ids) { live ->
+                prepare(checkNotNull(change)(live))
+            }
+        }
         var before = conversation
         var receipts = emptyList<() -> Unit>()
-        val toSave = if (publish) {
+        val toSave = edit?.saved ?: if (publish) {
             if (session == null) return false
             // Keep normal preparation outside the bridge monitor. Re-apply the
             // UUID intent only if the live session changed while preparing.
@@ -3242,13 +3253,51 @@ class ChatService(
             }
         } else prepare(conversation)
 
-        if (!exists) {
-            conversationRepo.insertConversation(toSave)
-        } else if (allowShrink && existing != null && toSave.messageNodes.size < existing.messageNodes.size) {
-            conversationRepo.updateConversation(toSave, allowShrink = true)
-        } else {
-            conversationRepo.updateConversation(toSave)
+        suspend fun write() {
+            if (!exists) {
+                conversationRepo.insertConversation(toSave)
+            } else if (allowShrink && existing != null && toSave.messageNodes.size < existing.messageNodes.size) {
+                conversationRepo.updateConversation(toSave, allowShrink = true)
+            } else {
+                conversationRepo.updateConversation(toSave)
+            }
         }
+
+        if (edit != null) {
+            val owner = checkNotNull(session)
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
+            // Observe cancellation until the final transaction check. Once committed, finish the
+            // in-memory handoff even if the caller leaves while Room returns to this dispatcher.
+            return withContext(NonCancellable) {
+                database.withTransaction {
+                    caller.ensureActive()
+                    check(sessionManager.get(conversationId) === owner)
+                    // Another writer outside the session mutex may have appended in the meantime.
+                    val disk = conversationRepo.getConversationById(conversationId)
+                    check(disk?.messageNodes == existing?.messageNodes && disk?.updateAt == existing?.updateAt) {
+                        "History changed before native edit"
+                    }
+                    write()
+                    synchronized(owner) {
+                        check(sessionManager.get(conversationId) === owner && owner.contentTrusted &&
+                            edit.compatible(owner.state.value)) { "Concurrent edit, please retry" }
+                    }
+                    caller.ensureActive()
+                }
+                synchronized(owner) {
+                    if (sessionManager.get(conversationId) !== owner || !owner.publishEdit(edit)) {
+                        Log.w(TAG, "Native edit committed after session expired")
+                        return@withContext true
+                    }
+                    owner.eventReceipts.committed(edit.receipts)
+                }
+                committed?.invoke(edit.before, toSave)
+                dispatchNextQueuedMessage(conversationId)
+                true
+            }
+        }
+        write()
 
         // A native full save can overtake the F03 writer. Release earlier
         // script intents in publication order, once, for this exact snapshot.
@@ -3335,7 +3384,7 @@ class ChatService(
         change: (Conversation) -> Conversation,
     ) {
         val events = TavernEvents.operation(id)
-        saveCurrent(id, committed = { before, saved -> events.changes(before, saved, nodes, edit) }, change = change)
+        saveCurrent(id, editNodes = nodes, committed = { before, saved -> events.changes(before, saved, nodes, edit) }, change = change)
     }
 
     suspend fun editMessage(

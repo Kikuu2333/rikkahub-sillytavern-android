@@ -12,6 +12,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.Conversation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -189,5 +191,40 @@ class ConversationSessionTest {
             session.cleanup()
             scope.cancel()
         }
+    }
+    @Test fun stagedEditKeepsConcurrentVariablesAndAppendAndUsesOneEditIdentity() = runBlocking {
+        val msg = UIMessage.assistant("initial")
+        val node = MessageNode(messages = listOf(msg), selectIndex = 0)
+        val base = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(node))
+        val session = ConversationSession(base.id, base, this, {})
+        val edit = session.prepareEdit(base, setOf(node.id)) {
+            it.editBranch(node.id, msg, listOf(UIMessagePart.Text("revision")))
+        }
+        assertSame(base, session.state.value)
+        val modified = msg.copy(mvuRevision = 2L, mvuData = """{"v":2}""")
+        val appended = MessageNode(messages = listOf(UIMessage.assistant("next")), selectIndex = 0)
+        val live = base.copy(messageNodes = listOf(node.copy(messages = listOf(modified)), appended))
+        session.updateConversation(live)
+        assertTrue(edit.compatible(session.state.value))
+        assertTrue(session.publishEdit(edit))
+        val next = session.state.value
+        assertEquals(listOf(modified, edit.saved.messageNodes.single().currentMessage), next.messageNodes.first().messages)
+        assertEquals(1, next.messageNodes.first().selectIndex)
+        assertEquals(appended, next.messageNodes.last())
+        assertEquals(base.messageEpoch + 1, next.messageEpoch)
+    }
+
+    @Test fun failedStageNeverPublishesOrSurvivesInvalidation() = runBlocking {
+        val msg = UIMessage.assistant("retain")
+        val node = MessageNode(messages = listOf(msg), selectIndex = 0)
+        val base = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(node))
+        val session = ConversationSession(base.id, base, this, {})
+        val edit = session.prepareEdit(base, setOf(node.id)) { it.deleteBranches(mapOf(node.id to setOf(msg.id))) }
+        assertSame(base, session.state.value)
+        assertFalse(edit.compatible(base.copy(rescueEpoch = base.rescueEpoch + 1)))
+        assertFalse(edit.compatible(base.copy(messageNodes = listOf(node.copy(messages = listOf(msg.copy(mvuData = "{}")))))))
+        session.rejectIncompleteHistory()
+        assertFalse(session.publishEdit(edit))
+        assertSame(base, session.state.value)
     }
 }

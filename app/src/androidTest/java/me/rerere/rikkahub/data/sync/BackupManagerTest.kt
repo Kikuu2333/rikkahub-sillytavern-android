@@ -63,8 +63,7 @@ class BackupManagerTest {
                 else File(directory, "databases/$name").also { it.parentFile!!.mkdirs() }
         }
         liveDatabase = AppDatabaseFactory.create(context)
-        liveDatabase.openHelper.writableDatabase.execSQL("CREATE TABLE backup_probe (text TEXT)")
-        liveDatabase.openHelper.writableDatabase.execSQL("INSERT INTO backup_probe VALUES ('live')")
+        liveDatabase.openHelper.writableDatabase.execSQL(probeSql, arrayOf("live"))
         manager = BackupManager(context, liveDatabase, GlobalContext.get().get<SettingsStore>(), JsonInstant)
     }
 
@@ -78,10 +77,9 @@ class BackupManagerTest {
         val archive = File(directory, "legacy.zip")
         withRoom(source) { room ->
             val db = room.openHelper.writableDatabase
-            db.execSQL("CREATE TABLE backup_probe (text TEXT)")
             DatabaseBackup.checkpoint(db)
             db.query("PRAGMA wal_autocheckpoint=0").use { assertTrue(it.moveToFirst()) }
-            db.execSQL("INSERT INTO backup_probe VALUES ('archived')")
+            db.execSQL(probeSql, arrayOf("archived"))
             ZipOutputStream(archive.outputStream()).use { zip ->
                 addFile(zip, DatabaseBackup.ARCHIVE_DATABASE, source)
                 addFile(zip, DatabaseBackup.WAL, File(source.path + "-wal"))
@@ -233,6 +231,83 @@ class BackupManagerTest {
         }
     }
 
+    @Test fun currentSchemaDriftAndPendingIsolation() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val root = File(context.noBackupFilesDir, "backup-restore")
+        val pending = File(root, "pending")
+        val attachment = File(context.filesDir, "media_creation/a.txt").apply {
+            parentFile!!.mkdirs()
+            writeText("unchanged")
+        }
+        val store = GlobalContext.get().get<SettingsStore>()
+        val settings = store.awaitLoaded()
+        val mutations = listOf(
+            listOf("ALTER TABLE ConversationEntity ADD COLUMN future_payload TEXT",
+                "UPDATE ConversationEntity SET future_payload='keep me'"),
+            listOf("CREATE TABLE foreign_data(payload TEXT)", "INSERT INTO foreign_data VALUES('keep me')"),
+            listOf("UPDATE room_master_table SET identity_hash='unrecognized'"),
+        )
+        val archives = mutations.mapIndexed { i, statements ->
+            val source = File(directory, "drift$i")
+            withRoom(source) {
+                val db = it.openHelper.writableDatabase
+                db.execSQL(probeSql, arrayOf("foreign"))
+                statements.forEach { sql -> db.execSQL(sql) }
+                DatabaseBackup.checkpoint(db)
+            }
+            val zip = File(directory, "drift$i.zip")
+            ZipOutputStream(zip.outputStream()).use {
+                addFile(it, DatabaseBackup.ARCHIVE_DATABASE, source)
+                it.putNextEntry(ZipEntry("media_creation/a.txt"))
+                it.write("overwrite".toByteArray())
+                it.closeEntry()
+            }
+            val bytes = zip.readBytes()
+            val error = runCatching { manager.stageRestore(zip, true, true) }.exceptionOrNull()
+            check(error?.message?.contains("备份 v34") == true) { "wrong staging result: $error" }
+            check(!pending.exists() && root.listFiles().orEmpty().none { it.name.startsWith("preparing-") })
+            check(bytes.contentEquals(zip.readBytes()) && probe(liveDatabase) == "live")
+            check(attachment.readText() == "unchanged" && store.awaitLoaded() == settings)
+            zip
+        }
+        val good = manager.createBackup(true, true)
+        manager.stageRestore(good, true, true)
+        fun snapshot() = pending.walkTopDown().filter { it.isFile }
+            .associate { it.relativeTo(pending).path to it.readBytes() }
+        val before = snapshot()
+        check(before.isNotEmpty())
+        val failure = runCatching { manager.stageRestore(archives.first(), true, true) }.exceptionOrNull()
+        check(failure?.message?.contains("already pending") == true)
+        val after = snapshot()
+        check(before.keys == after.keys && before.all { (k, v) -> v.contentEquals(after.getValue(k)) })
+        check(probe(liveDatabase) == "live" && attachment.readText() == "unchanged" && settings == store.awaitLoaded())
+        Log.i("HD-U3A", "v34 column, table and identity rejected. ZIP, live, settings, file and prior pending intact")
+    }
+
+    @Test fun compatibleExport25ReturnsThroughMigration() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val scope = AppScope()
+        try {
+            val input = u3History(2)
+            liveDatabase.u3Repository(scope).insertConversation(input)
+            val rows = liveDatabase.messageNodeDao().getNodesOfConversation(input.id.toString())
+            val zip = manager.createBackup(true, false, upstreamCompatible = true)
+            manager.stageRestore(zip, true, false)
+            val staged = File(context.noBackupFilesDir, "backup-restore/pending/payload/database/rikka_hub")
+            val copy = staged.copyTo(File(directory, "upstream-check"))
+            val room = AppDatabaseFactory.create(context, copy.absolutePath)
+            try {
+                check(room.openHelper.writableDatabase.version == 34)
+                check(room.messageNodeDao().getNodesOfConversation(input.id.toString()) == rows)
+                check(probe(room) == "live")
+            } finally {
+                room.close()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
     @get:Rule
     val helper = MigrationTestHelper(
         InstrumentationRegistry.getInstrumentation(), AppDatabase::class.java, emptyList(),
@@ -358,8 +433,12 @@ class BackupManagerTest {
         }
     }
 
+    // Keep the WAL marker in a real Room row. An arbitrary probe table is itself an unknown format.
+    private val probeSql = "INSERT INTO ConversationEntity(id,assistant_id,title,nodes,create_at,update_at) " +
+        "VALUES('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',?,'[]',1,1)"
+
     private fun probe(database: AppDatabase): String = database.openHelper.readableDatabase
-        .query("SELECT text FROM backup_probe").use { check(it.moveToFirst()); it.getString(0) }
+        .query("SELECT title FROM ConversationEntity WHERE id='00000000-0000-0000-0000-000000000001'").use { check(it.moveToFirst()); it.getString(0) }
 
     private fun addFile(zip: ZipOutputStream, name: String, file: File) {
         zip.putNextEntry(ZipEntry(name))
