@@ -11,6 +11,13 @@ before = sp.check_output(["git", "show", f"50f4428c037510fad6dea9c01c518fe9553f5
 here = Path(__file__).parent
 src = (here / "Database.kt.in").read_text()
 src += (here / "Benchmark.kt.in").read_text()
+# Reuse the exact production projection, including BLOB affinity and storage type checks.
+dao = (j / "db/dao/MessageNodeDAO.kt").read_text()
+sql = dao[dao.index('"SELECT id, conversation_id AS owner'):dao.index('    suspend fun historyPage')]
+import re
+sql = "".join(re.findall(r'"([^"]*)"', sql))
+src = src.replace("HISTORY_PROJECTION", sql.replace(":chat", "'$id'").replace(":limit", "$limit").replace(":offset", "$offset"))
+
 
 
 def between(text, start, end):
@@ -25,12 +32,13 @@ def revision(ref, file):
 p2h = "13b315e61c533502fc975d476d227d34030471ef"
 u2 = "2da12e3bbf6702e0c7d4b4eae736966678da89b8"
 rescue = revision(p2h, j.parent / "ui/pages/rescue/RescueVM.kt")
-for name, body in [("Old", before), ("P2H", revision(p2h, path)), ("U2", revision(u2, path)),
+u22 = "a540b2b8729322b461e8970d68a93dd95b2b3fa9"
+for name, body in [("U22", revision(u22, path)), ("Old", before), ("P2H", revision(p2h, path)), ("U2", revision(u2, path)),
                    ("Candidate", path.read_text())]:
     # Use the exact filtering expression of conversationEntityToConversation.
     expr = between(body, "messageNodes = messageNodes", ",\n").split(" = ")[1]
     methods = between(body, "    suspend fun getConversationById", "    suspend fun existsConversationById")
-    start = "    private val rescueEpochs" if name == "Candidate" else "    internal suspend fun saveBranchData"
+    start = "    private val rescueEpochs" if name in ("U22", "Candidate") else "    internal suspend fun saveBranchData"
     methods += between(body, start, "    suspend fun deleteConversation(")
     methods += between(body, "    private suspend fun loadMessageNodes", "\n}\n")
     if name == "P2H":

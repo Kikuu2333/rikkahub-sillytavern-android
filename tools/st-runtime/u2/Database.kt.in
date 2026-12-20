@@ -95,6 +95,17 @@ class Db(path: String) : AutoCloseable {
         exec("UPDATE message_node SET messages=? WHERE conversation_id=? AND id=?", messages, chat, node)
     var reads = 0
     var fault = ""
+    fun inTransaction() = !conn.autoCommit
+    fun historyPage(id: String, limit: Int, offset: Int): List<HistoryRow> {
+        if (offset == 64 && fault == "throw") throw SQLiteBlobTooBigException()
+        val rows = mutableListOf<HistoryRow>()
+        query("HISTORY_PROJECTION").use {
+            while (it.moveToNext()) rows += HistoryRow(it.getString(0), it.getString(1),
+                it.rs.getLong(3), it.rs.getLong(4), it.rs.getBytes(5), it.getInt(5))
+        }
+        reads += rows.size
+        return if (offset == 64 && fault == "short") rows.dropLast(1) else rows
+    }
     fun getNodesOfConversationPaged(id: String, limit: Int, offset: Int): List<MessageNodeEntity> {
         if (offset == 64 && fault == "throw") throw SQLiteBlobTooBigException()
         val rows = mutableListOf<MessageNodeEntity>()
@@ -231,6 +242,7 @@ fun main(args: Array<String>) = runBlocking {
         check(db.rows(chat) == original)
         fun reset() { db.deleteByConversation(chat); db.insertAll(original) }
         fun damage(i: Int, data: String = "[") = db.exec("UPDATE message_node SET messages=? WHERE node_index=?", data, i)
+        checkProofs(db, path, repo, base, original)
         damage(1)
         val partial = old.getConversationById(id)!!
         check(partial.messageNodes.map { it.id } == draft.messageNodes.filterIndexed { i, _ -> i != 1 }.map { it.id })
@@ -382,4 +394,64 @@ fun main(args: Array<String>) = runBlocking {
         check(c.messageNodes.map { encodeBranches(it.messages) } == persisted.map { it.messages })
     }
     println("AFTER 8 serialized writers, terminal flush, VACUUM copy + corrupt staging, close/reopen 67 rows 134 swipes OK")
+}
+
+private suspend fun checkProofs(db: Db, path: String, repo: Candidate, base: Conversation, original: List<MessageNodeEntity>) {
+    val id = base.id
+    val chat = id.toString()
+    fun reset() { db.deleteByConversation(chat); db.insertAll(original) }
+    val target = base.messageNodes.last()
+    suspend fun save() = repo.saveBranchData(id, listOf(target), base.rescueEpoch)
+    save()
+    check(repo.lastScan!!.decoded == 67 && db.rows(chat) == original)
+    save()
+    check(repo.lastScan!!.hits == 67 && db.rows(chat) == original)
+    val hot = repo.lastScan
+    val other = original[1].messages.replaceFirst("damaged", "altered")
+    val changed = original[1].copy(messages = other)
+    val bad = original[1].messages.dropLast(1) + "!"
+    Db(path).use { external ->
+        external.update(changed)
+        save()
+        check(repo.lastScan!!.changed == 1 && repo.lastScan!!.hits == 66)
+        check(db.rows(chat) == original.toMutableList().also { it[1] = changed })
+        val witness = repo.editBaseline(id, base.rescueEpoch)
+        external.update(original[1])
+        check(runCatching { db.withTransaction { repo.updateNativeEdit(base, witness, true) } }.isFailure)
+        check(db.rows(chat) == original)
+        external.update(changed.copy(messages = bad))
+        val snapshot = db.rows(chat)
+        blocked { save() }
+        check(db.rows(chat) == snapshot && repo.lastScan === witness.proof.stats)
+        external.update(original[1])
+    }
+    val priorProof = repo.lastScan
+    check(runCatching {
+        db.withTransaction {
+            repo.saveBranchData(id, listOf(target.copy(messages = target.messages.map { it.copy(mvuData = "{}") })), 0)
+            error("abort outer transaction")
+        }
+    }.exceptionOrNull()?.message == "abort outer transaction")
+    check(priorProof === repo.lastScan && db.rows(chat) == original)
+    save()
+    check(db.rows(chat) == original && repo.lastScan !== hot)
+    db.exec("UPDATE message_node SET messages=CAST(x'80' AS TEXT) WHERE node_index=1")
+    blocked { save() }
+    db.query("SELECT hex(messages) FROM message_node WHERE node_index=1").use { check(it.moveToFirst() && it.getString(0) == "80") }
+    check(db.rows(chat).filterIndexed { i, _ -> i != 1 } == original.filterIndexed { i, _ -> i != 1 })
+    reset()
+    val baselineEdit = repo.editBaseline(id, 0)
+    val switched = baselineEdit.prepare(base.copy(messageNodes = base.messageNodes.dropLast(1) +
+        target.copy(selectIndex = 1)))
+    check(baselineEdit.changesFor(switched.messageNodes)!!.keys == setOf(66))
+    db.failFts = true
+    check(runCatching {
+        db.withTransaction { repo.updateNativeEdit(switched, baselineEdit, true) }
+    }.exceptionOrNull()?.message == "injected FTS failure")
+    db.failFts = false
+    check(db.rows(chat) == original)
+    db.withTransaction { repo.updateNativeEdit(switched, baselineEdit, true) }
+    check(db.rows(chat) == original.dropLast(1) + original.last().copy(selectIndex = 1))
+    reset()
+    println("U23 cold/hot, second connection, equal-length change and damage, stale edit, outer rollback and invalid UTF-8 OK")
 }

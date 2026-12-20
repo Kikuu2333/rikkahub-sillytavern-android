@@ -253,4 +253,33 @@ class ConversationSessionTest {
         session.releaseCommit(edit)
         assertEquals(listOf(checkpoint, kept, appended), session.state.value.messageNodes)
     }
+
+    @Test fun streamArrivingAfterFinalCheckUsesCommittedOrRolledBackSlotMap() = runBlocking {
+        for (commit in listOf(true, false)) {
+            val node = MessageNode(messages = listOf(UIMessage.assistant("delete")))
+            val keep = MessageNode(messages = listOf(UIMessage.assistant("keep")))
+            val base = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(node, keep))
+            val session = ConversationSession(base.id, base, this, {})
+            val targets = GenerationMessageTargets(base)
+            val chunk = listOf(UIMessage.assistant("new swipe"), keep.currentMessage, UIMessage.assistant("append"))
+            session.saveMutex.lock()
+            val edit = session.prepareEdit(base, setOf(node.id)) {
+                assertFalse(Thread.holdsLock(session))
+                it.deleteBranches(mapOf(node.id to setOf(node.currentMessage.id)))
+            }
+            assertTrue(session.reserveCommit(edit))
+            val incoming = launch(start = CoroutineStart.UNDISPATCHED) { session.publishChunk(targets, chunk) }
+            assertFalse(incoming.isCompleted)
+            assertSame(base, session.state.value)
+            if (commit) assertTrue(session.publishEdit(edit))
+            session.releaseCommit(edit)
+            session.saveMutex.unlock()
+            incoming.join()
+            val live = session.state.value
+            assertEquals(1, live.messageNodes.count { it.currentMessage.id == chunk.last().id })
+            assertEquals(keep, live.messageNodes[live.messageNodes.lastIndex - 1])
+            if (commit) assertFalse(live.messageNodes.any { it.id == node.id })
+            else assertEquals(node.messages + chunk.first(), live.messageNodes.first().messages)
+        }
+    }
 }

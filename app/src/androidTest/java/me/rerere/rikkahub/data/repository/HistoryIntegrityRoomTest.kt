@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
+import androidx.room.withTransaction
+import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -170,6 +172,112 @@ class HistoryIntegrityRoomTest {
         } finally {
             scope.cancel()
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun hotEvidenceCannotHideRawChangesOrSurviveRollback() = runBlocking<Unit>(Dispatchers.IO) {
+        val dir = Files.createTempDirectory(context.cacheDir.toPath(), "u23").toFile()
+        val file = File(dir, "primary")
+        val copy = File(dir, "snapshot")
+        val scope = AppScope()
+        val input = u3History(67)
+        val id = input.id
+        val key = id.toString()
+        val target = input.messageNodes.last()
+        try {
+            val expected = withDatabase(file) { db ->
+                val dao = db.messageNodeDao()
+                var fault = ""
+                val paging = object : MessageNodeDAO by dao {
+                    override suspend fun historyPage(chat: String, limit: Int, offset: Int): List<HistoryRow> {
+                        val page = dao.historyPage(chat, limit, offset)
+                        if (offset != 64) return page
+                        return when (fault) {
+                            "throw" -> error("second page")
+                            "short" -> page.dropLast(1)
+                            else -> page
+                        }
+                    }
+                }
+                val repo = db.u3Repository(scope, paging)
+                suspend fun save() = repo.saveBranchData(id, listOf(target), 0)
+                repo.insertConversation(input)
+                val rows = dao.getNodesOfConversation(key)
+                val initial = checkNotNull(repo.getConversationById(id))
+                save()
+                check(repo.lastScan!!.decoded == 67)
+                save()
+                check(repo.lastScan!!.hits == 67 && dao.getNodesOfConversation(key) == rows)
+                suspend fun reject() {
+                    val raw = dao.getNodesOfConversation(key)
+                    val prior = repo.lastScan
+                    refused { save() }
+                    check(repo.lastScan === prior && dao.getNodesOfConversation(key) == raw)
+                }
+                for (mode in listOf("throw", "short")) {
+                    fault = mode
+                    reject()
+                }
+                fault = ""
+                val row = rows[64]
+                for (bad in listOf(row.copy(messages = row.messages.dropLast(1) + "!"),
+                    row.copy(messages = rows[1].messages), row.copy(selectIndex = 2),
+                    row.copy(nodeIndex = 63), row.copy(nodeIndex = 80))) {
+                    dao.update(bad)
+                    reject()
+                    dao.update(row)
+                }
+                dao.deleteById(row.id)
+                reject()
+                dao.insertAll(listOf(row))
+                val altered = input.messageNodes[64].messages.map { it.copy(mvuData = it.mvuData!!.replace("64", "65")) }
+                val changed = row.copy(messages = encodeBranches(altered))
+                check(row.messages != changed.messages && row.messages.length == changed.messages.length)
+                val witness = repo.editBaseline(id, 0)
+                withDatabase(file) { second ->
+                    second.messageNodeDao().update(changed)
+                    check(checkNotNull(repo.getConversationById(id)).updateAt == initial.updateAt)
+                    val before = dao.getNodesOfConversation(key)
+                    check(before == rows.toMutableList().apply { set(64, changed) })
+                    check(runCatching {
+                        db.withTransaction { repo.updateNativeEdit(initial, witness, false) }
+                    }.isFailure)
+                    check(before == dao.getNodesOfConversation(key))
+                    save()
+                    check(repo.lastScan!!.changed == 1 && before == dao.getNodesOfConversation(key))
+                    second.messageNodeDao().update(row.copy(messages = row.messages.dropLast(1) + "!"))
+                    reject()
+                    second.messageNodeDao().update(row)
+                }
+                val stats = repo.lastScan
+                val abort = runCatching {
+                    db.withTransaction {
+                        repo.saveBranchData(id, listOf(target.copy(messages = target.messages.map { it.copy(mvuData = "{}") })), 0)
+                        error("rollback outer")
+                    }
+                }.exceptionOrNull()
+                check(abort?.message == "rollback outer")
+                check(stats === repo.lastScan && dao.getNodesOfConversation(key) == rows)
+                save()
+                check(repo.lastScan!!.changed == 1 && dao.getNodesOfConversation(key) == rows)
+                val other = u3History(2)
+                repo.insertConversation(other)
+                repo.saveBranchData(other.id, other.messageNodes, 0)
+                check(repo.lastScan!!.hits == 0)
+                save()
+                check(repo.lastScan!!.hits == 0 && dao.getNodesOfConversation(key) == rows)
+                DatabaseBackup.createSnapshot(db.openHelper.writableDatabase, copy)
+                rows
+            }
+            DatabaseBackup.upgradeToCurrent(context, copy)
+            for (path in listOf(file, copy)) withDatabase(path) { db ->
+                val repo = db.u3Repository(scope)
+                repo.saveBranchData(id, listOf(target), 0)
+                check(repo.lastScan!!.decoded == 67 && db.messageNodeDao().getNodesOfConversation(key) == expected)
+            }
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
         }
     }
 }
