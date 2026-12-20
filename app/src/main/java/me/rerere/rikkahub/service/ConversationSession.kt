@@ -133,6 +133,34 @@ class ConversationSession(
         publishSavedConversation(conversation, allowShrink = false)
     }
 
+    private fun materializeGreeting(conversation: Conversation): Conversation {
+        val first = conversation.messageNodes.firstOrNull()
+        return if (first != null && first.messages.size > 1 && first.messages.first().pendingGreetingNode != null) {
+            val branches = first.messages.map { it.copy(pendingGreetingNode = null) }
+            conversation.copy(messageNodes = listOf(first.copy(messages = branches)) + conversation.messageNodes.drop(1))
+        } else conversation
+    }
+
+    // Called with saveMutex held. No state or variable hint is published while Room can still fail.
+    @Synchronized
+    internal fun prepareEdit(expected: Conversation, nodes: Set<Uuid>, change: (Conversation) -> Conversation): NativeEdit {
+        val before = state.value
+        check(contentTrusted && !rescuing && expected.id == id && expected.rescueEpoch == before.rescueEpoch)
+        val saved = materializeGreeting(change(before))
+        check(saved.id == id && saved.rescueEpoch == before.rescueEpoch && saved.messageEpoch == before.messageEpoch)
+        return NativeEdit(before, saved, nodes, eventReceipts.snapshot())
+    }
+
+    @Synchronized
+    internal fun publishEdit(edit: NativeEdit): Boolean {
+        val live = state.value
+        if (!contentTrusted || rescuing || live.id != edit.before.id || live.rescueEpoch != edit.before.rescueEpoch) return false
+        val next = materializeGreeting(edit.merge(live))
+        _state.value = next.copy(messageEpoch = live.messageEpoch + 1)
+        initialized = true
+        return true
+    }
+
     // Native edits are based on the active snapshot. Fence late completions after
     // a deliberate deletion so a pre-deletion list cannot resurrect its targets.
     @Synchronized
@@ -149,11 +177,7 @@ class ConversationSession(
         if (rescuing || conversation.rescueEpoch < latest.rescueEpoch ||
             conversation.messageEpoch != latest.messageEpoch
         ) return false
-        val first = conversation.messageNodes.firstOrNull()
-        val current = if (first != null && first.messages.size > 1 && first.messages.first().pendingGreetingNode != null) {
-            val branches = first.messages.map { it.copy(pendingGreetingNode = null) }
-            conversation.copy(messageNodes = listOf(first.copy(messages = branches)) + conversation.messageNodes.drop(1))
-        } else conversation
+        val current = materializeGreeting(conversation)
         val merged = current.preserveMessageData(latest, variableNodes)
         _state.value = if (allowShrink && latest.messageNodes !== conversation.messageNodes) {
             merged.copy(messageEpoch = latest.messageEpoch + 1)
@@ -335,6 +359,63 @@ internal class GenerationMessageTargets(initial: Conversation) {
             }
         }
         return latest.copy(messageNodes = nodes)
+    }
+}
+
+/** One native delete, selection or edit. Editing creates a UUID exactly once, before I/O. */
+internal class NativeEdit(
+    val before: Conversation,
+    val saved: Conversation,
+    private val targets: Set<Uuid>,
+    val receipts: List<() -> Unit>,
+) {
+    private val old = before.messageNodes.filter { it.id in targets }.associateBy { it.id }
+    private val byId = saved.messageNodes.filter { it.id in targets }.associateBy { it.id }
+
+    // Conflicting structural edits or changes to a branch being removed abort the open transaction.
+    fun compatible(live: Conversation): Boolean {
+        if (live.id != before.id || live.rescueEpoch != before.rescueEpoch) return false
+        if (live === before) return true
+        return old.all { (id, prior) ->
+            val node = live.messageNodes.find { it.id == id } ?: return@all false
+            val kept = byId[id]?.messages.orEmpty().mapTo(hashSetOf()) { it.id }
+            prior.messages.map { it.id } == node.messages.map { it.id } &&
+                prior.selectIndex == node.selectIndex && prior.messages.zip(node.messages).all { (a, b) ->
+                    a == b || (a.id in kept && a.parts == b.parts)
+                }
+        }
+    }
+
+    // After COMMIT the renderer or F03 may already have published a newer revision.
+    // Apply only the committed UUID delta, retaining unrelated nodes, fields and live order.
+    fun merge(live: Conversation): Conversation {
+        if (live === before) return saved
+        val nodes = live.messageNodes.mapNotNull { node ->
+            val prior = old[node.id] ?: return@mapNotNull node
+            val next = byId[node.id]
+            val original = prior.messages.associateBy { it.id }
+            val committed = next?.messages.orEmpty().associateBy { it.id }
+            val messages = node.messages.mapNotNull branch@{ message ->
+                val was = original[message.id] ?: return@branch message
+                val now = committed[message.id] ?: return@branch null
+                when {
+                    message == was -> now
+                    now.parts != was.parts && message.parts == was.parts -> message.copy(parts = now.parts)
+                    else -> message
+                }
+            } + committed.values.filter { it.id !in original && node.messages.none { m -> m.id == it.id } }
+            if (messages.isEmpty()) return@mapNotNull null
+            val selected = if (node.currentMessage.id == prior.currentMessage.id) next?.currentMessage?.id
+                else node.currentMessage.id
+            node.copy(messages = messages, selectIndex = messages.indexOfFirst { it.id == selected }
+                .takeIf { it >= 0 } ?: node.selectIndex.coerceAtMost(messages.lastIndex))
+        }
+        return live.copy(
+            messageNodes = nodes,
+            config = live.config ?: saved.config,
+            historyOwner = saved.historyOwner,
+            speakerMap = live.speakerMap - (old.keys - nodes.map { it.id }.toSet()),
+        )
     }
 }
 

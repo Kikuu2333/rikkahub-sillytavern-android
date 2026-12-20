@@ -62,7 +62,13 @@ internal class TavernInbox(
                     pending.size == 1 && token != null
                 }
             }
-            if (signal) wake()
+            // The envelope is already queued. A renderer wakeup failure must not turn a
+            // committed mutation into a failed write, or skip the remaining receipts.
+            if (signal) try {
+                wake()
+            } catch (error: Exception) {
+                android.util.Log.w("TavernInbox", "Event queued but renderer wakeup failed", error)
+            }
         }
     }
 
