@@ -147,9 +147,9 @@ class BackupManager(
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // 显式升级 + 结构对齐：恢复不再依赖 Room 的迁移容器，
-                        // 任意旧版本备份（v1 起）都能升到当前结构
+                        // 先确认来源结构，升级后由 Room 独立校验，不接受校验失败的副本。
                         DatabaseBackup.upgradeToCurrent(context, stagedDatabase)
-                        val room = openStagedDatabase(context, stagedDatabase)
+                        val room = openRoomDatabase(context, stagedDatabase)
                         try {
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
                         } finally {
@@ -184,23 +184,6 @@ class BackupManager(
                 }
             }
         }
-
-    /**
-     * 打开暂存库并触发 Room 的 schema 校验。
-     *
-     * 正常情况下 Room 会拿当前 schema 校验对齐后的结构；上游合并遗留的结构漂移
-     * （上游某个版本有、本地中间版本又没有的列）会让校验失败，这时退回「写回当前
-     * identity hash」的宽松路径，让旧备份仍然能导入，问题只记在日志里。
-     */
-    private fun openStagedDatabase(context: Context, stagedDatabase: File): AppDatabase {
-        return try {
-            openRoomDatabase(context, stagedDatabase)
-        } catch (e: IllegalStateException) {
-            Log.w(TAG, "Staged database failed Room's schema validation, accepting the aligned schema", e)
-            DatabaseBackup.acceptAlignedSchema(context, stagedDatabase)
-            openRoomDatabase(context, stagedDatabase)
-        }
-    }
 
     /** Room 的迁移与 schema 校验都发生在第一次拿到数据库连接时。 */
     private fun openRoomDatabase(context: Context, stagedDatabase: File): AppDatabase {

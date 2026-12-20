@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.data.sync
 
 import android.content.Context
-import android.util.Log
 import androidx.sqlite.db.SupportSQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
@@ -19,7 +18,6 @@ import me.rerere.rikkahub.data.db.migrations.AppDatabaseMigrations
 import java.io.File
 
 internal object DatabaseBackup {
-    private const val TAG = "DatabaseBackup"
 
     const val ARCHIVE_DATABASE = "rikka_hub.db"
     const val WAL = "rikka_hub-wal"
@@ -57,6 +55,7 @@ internal object DatabaseBackup {
         val target = AppDatabaseSchema.VERSION
         open(context, databaseFile, SQLiteDatabase.OPEN_READWRITE) { database ->
             val from = database.version
+            RestoreSchema.verify(database, from, target)
             // Work only on staging. Legacy migration code can silently skip rows.
             val legacy = !tableExists(database, "message_node")
             val expected = if (legacy) {
@@ -65,21 +64,11 @@ internal object DatabaseBackup {
             } else {
                 nodeInventory(database, validate = from >= target)
             }
-            // 别的发行版（上游 rikkahub）的版本号可能比本地高。本地没有它的新结构，但迁移链是为了
-            // 「本地旧库」写的，从更高版本往回跑只会读到不存在的列，所以跳过迁移，由下面的一致性
-            // 对齐把结构收敛到当前 schema：本地缺的表/列补上，多出来的删掉。
-            if (from > target) {
-                Log.w(TAG, "Backup database is v$from, newer than v$target; aligning schema instead of migrating")
-            }
             if (from < target) {
-                Log.i(TAG, "Restoring backup database from v$from to v$target")
-                val path = AppDatabaseMigrations.path(from, target)
-                if (path != null) {
-                    path.forEach { it.migrate(database) }
-                } else {
-                    // 理论上不会发生（链覆盖 v1 起），真遇到就只对齐结构，数据留在交集列里
-                    Log.w(TAG, "No migration path from v$from to v$target, aligning schema only")
+                val path = requireNotNull(AppDatabaseMigrations.path(from, target)) {
+                    "缺少从 v$from 到 v$target 的迁移路径，已停止恢复。"
                 }
+                path.forEach { it.migrate(database) }
             }
             DatabaseSchemaReconciler.reconcile(database)
             val actual = nodeInventory(database, generatedNodeIds = legacy)
@@ -157,27 +146,6 @@ internal object DatabaseBackup {
     private fun tableExists(database: SupportSQLiteDatabase, name: String): Boolean =
         database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", arrayOf(name))
             .use { it.moveToFirst() }
-
-    /**
-     * 宽松兜底：写回当前版本的 identity hash，让 Room 直接接受对齐后的结构。
-     *
-     * 只在 Room 的 schema 校验没过时使用。历史遗留的结构漂移（上游某个版本有、本地中间版本又没有
-     * 的列）不该让整份旧备份导不进来——结构已经被 [DatabaseSchemaReconciler] 对齐过，
-     * 这里只是把 Room 的校验结论从「拒绝」改成「接受」，问题留给日志。
-     */
-    fun acceptAlignedSchema(context: Context, databaseFile: File) {
-        open(context, databaseFile, SQLiteDatabase.OPEN_READWRITE) { database ->
-            database.execSQL(
-                "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)"
-            )
-            database.execSQL(
-                "INSERT OR REPLACE INTO room_master_table (id, identity_hash) VALUES(42, ?)",
-                arrayOf(AppDatabaseSchema.IDENTITY_HASH),
-            )
-            checkpoint(database)
-        }
-        removeSidecars(databaseFile)
-    }
 
     private inline fun <T> open(
         context: Context,
