@@ -47,6 +47,8 @@ data class Conversation(
     @Transient internal val historyOwner: Uuid? = null,
     // Process-local rescue fence, never obtained from a backup or a web request.
     @Transient internal val rescueEpoch: Long = 0,
+    // Seed for a newly loaded session only. Copies and unsaved edits cannot advance its cursor.
+    @Transient internal val loadedHistoryStamp: String? = null,
 ) {
     val files: List<Uri>
         get() = messageNodes

@@ -280,13 +280,13 @@ class ConversationRepository(
             }
         }
 
-    suspend fun getConversationById(uuid: Uuid): Conversation? {
+    suspend fun getConversationById(uuid: Uuid, captureStamp: Boolean = false): Conversation? {
         val nested = database.isOpen && database.inTransaction()
         var verified: HistoryProof? = null
         val result = database.withTransaction {
             val entity = conversationDAO.getConversationById(uuid.toString()) ?: return@withTransaction null
             val generation = epoch(uuid)
-            val nodes = if (nested) {
+            val nodes = if (nested && !captureStamp) {
                 // Rescue and background transactions cannot publish a proof before their commit.
                 loadMessageNodes(entity.id)
             } else {
@@ -299,9 +299,11 @@ class ConversationRepository(
                 verified = verifyRows(uuid, generation, scan)
                 result
             }
-            conversationEntityToConversation(entity, nodes).copy(historyOwner = uuid, rescueEpoch = generation)
+            conversationEntityToConversation(entity, nodes).copy(
+                historyOwner = uuid, rescueEpoch = generation, loadedHistoryStamp = verified?.stamp(),
+            )
         }
-        verified?.let { if (epoch(uuid) == it.epoch) proof = it.bounded() }
+        if (!nested) verified?.let { if (epoch(uuid) == it.epoch) proof = it.bounded() }
         return result
     }
 
@@ -324,15 +326,19 @@ class ConversationRepository(
     }
 
     suspend fun insertConversation(conversation: Conversation) {
+        insertSession(conversation)
+    }
+
+    internal suspend fun insertSession(conversation: Conversation): String =
         database.withTransaction {
             checkEpoch(conversation.id, conversation.rescueEpoch)
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            val stamp = saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
             messageFtsManager.indexOnCurrentThread(conversation)
+            stamp
         }
-    }
 
     // Singleton repository. Only rescued chats need entries. Room serializes writes.
     private val rescueEpochs = java.util.concurrent.ConcurrentHashMap<Uuid, Long>()
@@ -372,11 +378,15 @@ class ConversationRepository(
     }
 
     // Caller holds the session save mutex. Never reinsert a deleted node by index.
-    internal suspend fun saveBranchData(chat: Uuid, nodes: List<MessageNode>, expectedEpoch: Long) {
+    internal suspend fun saveBranchData(
+        chat: Uuid, nodes: List<MessageNode>, expectedEpoch: Long, expectedStamp: String? = null,
+    ): String {
         val nested = database.isOpen && database.inTransaction()
-        val verified = database.withTransaction {
+        val (verified, committed) = database.withTransaction {
             val scan = HistoryScan(chat, expectedEpoch, proof)
             val snapshot = verifyRows(chat, expectedEpoch, scan)
+            if (expectedStamp != null) snapshot.requireSource(expectedStamp)
+            val replacements = mutableMapOf<Uuid, Pair<Int, String>>()
             val targets = nodes.mapTo(hashSetOf()) { it.id }
             val stored = snapshot.rows.filter { it.id in targets }.associateBy { it.id }
             val sequence = NodeSequence(chat.toString())
@@ -389,14 +399,17 @@ class ConversationRepository(
                 if (prior.branches != ids &&
                     !(pending && ids.first() == prior.branches.first() && node.messages.first().pendingGreetingNode == null)
                 ) throw IncompleteHistory(chat.toString(), -1, node.id.toString())
+                val encoded = encodeBranches(node.messages)
+                replacements[node.id] = prior.selected to encoded
                 check(messageNodeDAO.updateBranchData(
-                    chat.toString(), node.id.toString(), encodeBranches(node.messages),
+                    chat.toString(), node.id.toString(), encoded,
                 ) == 1) { "Missing message node ${node.id}" }
             }
-            snapshot
+            snapshot to snapshot.stamp(replacements)
         }
         // A changed target will miss on the next scan. Never attest a value inferred from a write.
         if (!nested && epoch(chat) == expectedEpoch) proof = verified.bounded()
+        return committed
     }
 
     internal suspend fun editBaseline(id: Uuid, expectedEpoch: Long): EditBaseline {
@@ -414,7 +427,7 @@ class ConversationRepository(
 
     // Called inside the native edit transaction. This scan is both the precondition and the
     // repository's strict check. Do not issue another full read between it and replacement.
-    internal suspend fun updateNativeEdit(value: Conversation, baseline: EditBaseline, allowShrink: Boolean) {
+    internal suspend fun updateNativeEdit(value: Conversation, baseline: EditBaseline, allowShrink: Boolean): String {
         check(database.inTransaction())
         val id = value.id
         val key = id.toString()
@@ -427,7 +440,7 @@ class ConversationRepository(
         check(disk.rows == baseline.proof.rows) { "History changed before native edit" }
         check(allowShrink || value.messageNodes.size >= disk.rows.size)
         val patches = baseline.changesFor(value.messageNodes)
-        if (patches == null) {
+        val stamp = if (patches == null) {
             replaceRows(value)
         } else {
             val sequence = NodeSequence(key)
@@ -437,8 +450,13 @@ class ConversationRepository(
                 val node = value.messageNodes[index]
                 check(messageNodeDAO.replaceRescueBranches(key, node.id.toString(), encoded, node.selectIndex) == 1)
             }
+            disk.stamp(patches.entries.associate { (index, encoded) ->
+                val node = value.messageNodes[index]
+                node.id to (node.selectIndex to encoded)
+            })
         }
         messageFtsManager.indexOnCurrentThread(value)
+        return stamp
     }
 
     internal suspend fun inspectRescue(chat: Uuid): RescuePreview = database.withTransaction {
@@ -501,7 +519,7 @@ class ConversationRepository(
                 if (index != row.index) check(messageNodeDAO.moveRescueNode(key, row.id, row.index, index) == 1)
             }
             favoriteDAO.removeOrphanNodeFavorites(key)
-            val saved = checkNotNull(getConversationById(chat))
+            val saved = checkNotNull(getConversationById(chat, captureStamp = true))
             check(saved.messageNodes.map { it.id.toString() } == kept.map { it.id })
             if (action is RescueAction.Delete) check(saved.getMessageNodeByMessageId(action.branch) == null)
             messageFtsManager.indexOnCurrentThread(saved)
@@ -512,22 +530,33 @@ class ConversationRepository(
             saved.copy(rescueEpoch = next)
         }
 
-    private suspend fun replaceRows(conversation: Conversation) {
+    private suspend fun replaceRows(conversation: Conversation): String {
         conversationDAO.update(conversationToConversationEntity(conversation))
         messageNodeDAO.deleteByConversation(conversation.id.toString())
-        saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+        return saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
     }
 
-    suspend fun updateConversation(conversation: Conversation, allowShrink: Boolean = false) {
-        database.withTransaction {
+    suspend fun updateConversation(
+        conversation: Conversation, allowShrink: Boolean = false, expectedStamp: String? = null,
+    ): String {
+        return database.withTransaction {
             checkEpoch(conversation.id, conversation.rescueEpoch)
             if (conversation.historyOwner != conversation.id) {
                 throw IncompleteHistory(conversation.id.toString(), -1, null)
             }
-            val original = loadMessageNodes(conversation.id.toString())
-            check(allowShrink || conversation.messageNodes.size >= original.size)
-            replaceRows(conversation)
+            val size = if (expectedStamp == null) {
+                loadMessageNodes(conversation.id.toString()).size
+            } else {
+                val id = conversation.id
+                val epoch = conversation.rescueEpoch
+                val actual = verifyRows(id, epoch, HistoryScan(id, epoch, proof))
+                actual.requireSource(expectedStamp)
+                actual.rows.size
+            }
+            check(allowShrink || conversation.messageNodes.size >= size)
+            val stamp = replaceRows(conversation)
             messageFtsManager.indexOnCurrentThread(conversation)
+            stamp
         }
     }
 
@@ -547,10 +576,10 @@ class ConversationRepository(
             ) {
                 return@withTransaction null
             }
-            latest.copy(messageNodes = nodes, updateAt = Instant.now()).normalizeBranches().also {
-                replaceRows(it)
-                messageFtsManager.indexOnCurrentThread(it)
-            }
+            val saved = latest.copy(messageNodes = nodes, updateAt = Instant.now()).normalizeBranches()
+            val stamp = replaceRows(saved)
+            messageFtsManager.indexOnCurrentThread(saved)
+            saved.copy(loadedHistoryStamp = stamp)
         }
     }
 
@@ -788,7 +817,8 @@ class ConversationRepository(
         }
     }
 
-    private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
+    private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>): String {
+        val stamp = HistoryStamp()
         val sequence = NodeSequence(conversationId)
         val entities = nodes.mapIndexed { index, node ->
             sequence.accept(node)
@@ -798,9 +828,10 @@ class ConversationRepository(
                 nodeIndex = index,
                 messages = encodeBranches(node.messages),
                 selectIndex = node.selectIndex
-            )
+            ).also { stamp.add(it.id, it.selectIndex, it.messages) }
         }
         messageNodeDAO.insertAll(entities)
+        return stamp.finish()
     }
 }
 

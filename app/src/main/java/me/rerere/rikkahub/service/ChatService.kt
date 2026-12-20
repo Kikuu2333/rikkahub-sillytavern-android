@@ -170,6 +170,7 @@ import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.normalizeBranches
 import me.rerere.rikkahub.data.repository.IncompleteHistory
+import me.rerere.rikkahub.data.repository.StaleHistory
 import me.rerere.rikkahub.data.repository.RescueAction
 import me.rerere.rikkahub.data.repository.RescuePreview
 import me.rerere.rikkahub.data.repository.CoupleRepository
@@ -541,19 +542,7 @@ class ChatService(
     fun publishConversationUpdate(conversation: Conversation) {
         val session = sessionManager.get(conversation.id) ?: return
         if (session.isGenerating) return
-        synchronized(session) {
-            // Background append has already passed the Room baseline check. Only
-            // accept it if its prefix still coincides with the current session.
-            val current = session.state.value
-            if (session.rescuing || conversation.rescueEpoch != current.rescueEpoch ||
-                conversation.messageNodes.size < current.messageNodes.size ||
-                conversation.messageNodes.subList(0, current.messageNodes.size) != current.messageNodes
-            ) return
-            session.updateConversation(current.copy(
-                messageNodes = conversation.messageNodes,
-                updateAt = conversation.updateAt,
-            ))
-        }
+        session.acceptAppend(conversation)
     }
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> {
@@ -3046,7 +3035,7 @@ class ChatService(
         appScope.launch(Dispatchers.IO) {
             try {
                 session.messageFlush.drain({
-                    if (it is IncompleteHistory) {
+                    if (it is IncompleteHistory || it is StaleHistory) {
                         session.rejectIncompleteHistory()
                         addError(it, id)
                     } else Log.e(TAG, "Retrying message save for $id", it)
@@ -3054,6 +3043,7 @@ class ChatService(
                     session.saveMutex.withLock {
                         if (sessionManager.get(id) !== session) return@withLock
                         if (!session.contentTrusted) throw IncompleteHistory(id.toString(), -1, null)
+                        val source = session.committedStamp
                         val (current, targets, receipts) = synchronized(session) {
                             val snapshot = session.state.value
                             val targets = ids.mapNotNull { nodeId ->
@@ -3068,11 +3058,14 @@ class ChatService(
                         val deleted = synchronized(session) { session.pendingDeletes.intersect(ids) }
                         if (!conversationRepo.existsConversationById(id)) {
                             check(current.newConversation)
-                            conversationRepo.insertConversation(current.bindConfig(settingsStore.awaitLoaded()))
+                            if (source != null) throw StaleHistory()
+                            val stamp = conversationRepo.insertSession(current.bindConfig(settingsStore.awaitLoaded()))
+                            session.recordCommit(source, stamp)
                         } else if (content) {
                             check(saveConversationLocked(id, current, deleted.isNotEmpty(), publish = false))
                         } else {
-                            conversationRepo.saveBranchData(id, targets, current.rescueEpoch)
+                            val stamp = conversationRepo.saveBranchData(id, targets, current.rescueEpoch, source ?: throw StaleHistory())
+                            session.recordCommit(source, stamp)
                         }
                         synchronized(session) {
                             session.pendingDeletes.removeAll(deleted)
@@ -3135,7 +3128,7 @@ class ChatService(
 
     private suspend fun saveCurrent(
         id: Uuid,
-        allowShrink: Boolean = true,
+        allowShrink: Boolean = false,
         committed: ((Conversation, Conversation) -> Unit)? = null,
         editNodes: Set<Uuid>? = null,
         change: (Conversation) -> Conversation,
@@ -3183,6 +3176,8 @@ class ChatService(
             return false
         }
 
+        val source = session?.committedStamp
+        if (session != null && conversation.messageEpoch != session.state.value.messageEpoch) throw StaleHistory()
         conversationRepo.checkEpoch(conversationId, conversation.rescueEpoch)
         val exists = conversationRepo.existsConversationById(conversation.id)
         if (exists && conversation.historyOwner != conversationId) {
@@ -3197,7 +3192,12 @@ class ChatService(
         val baseline = if (exists && (editNodes != null || shrinkFrom != null)) {
             conversationRepo.editBaseline(conversationId, conversation.rescueEpoch)
         } else null
+        // Compare disk against the last load/commit, not against the possibly dirty UI.
+        // The second scan in updateNativeEdit still protects the SQL transaction itself.
+        if (exists != (source != null)) throw StaleHistory()
+        if (baseline != null) baseline.proof.requireSource(checkNotNull(source))
         val existing = baseline?.metadata ?: if (exists) conversationRepo.getConversationById(conversation.id) else null
+        if (baseline == null && exists && existing?.loadedHistoryStamp != source) throw StaleHistory()
         if (existing != null) {
             if (existing.assistantId != conversation.assistantId) {
                 Log.e(
@@ -3273,14 +3273,10 @@ class ChatService(
             }
         } else prepare(conversation)
 
-        suspend fun write() {
-            if (!exists) {
-                conversationRepo.insertConversation(toSave)
-            } else if (allowShrink && existing != null && toSave.messageNodes.size < existing.messageNodes.size) {
-                conversationRepo.updateConversation(toSave, allowShrink = true)
-            } else {
-                conversationRepo.updateConversation(toSave)
-            }
+        suspend fun write(): String = if (!exists) {
+            conversationRepo.insertSession(toSave)
+        } else {
+            conversationRepo.updateConversation(toSave, allowShrink, expectedStamp = checkNotNull(source))
         }
 
         if (edit != null) {
@@ -3291,10 +3287,10 @@ class ChatService(
             // in-memory handoff even if the caller leaves while Room returns to this dispatcher.
             return withContext(NonCancellable) {
                 try {
-                    database.withTransaction {
+                    val stored = database.withTransaction {
                         caller.ensureActive()
                         check(sessionManager.get(conversationId) === owner)
-                        if (baseline != null) {
+                        val stamp = if (baseline != null) {
                             conversationRepo.updateNativeEdit(toSave, baseline, allowShrink)
                         } else {
                             check(!conversationRepo.existsConversationById(conversationId))
@@ -3305,12 +3301,14 @@ class ChatService(
                                 owner.reserveCommit(edit)) { "Concurrent edit, please retry" }
                         }
                         caller.ensureActive()
+                        stamp
                     }
                     synchronized(owner) {
                         if (sessionManager.get(conversationId) !== owner || !owner.publishEdit(edit)) {
                             Log.w(TAG, "Native edit committed after session expired")
                             return@withContext true
                         }
+                        owner.recordCommit(source, stored)
                         owner.eventReceipts.committed(edit.receipts)
                     }
                 } finally {
@@ -3321,7 +3319,8 @@ class ChatService(
                 true
             }
         }
-        write()
+        val stored = write()
+        session?.recordCommit(source, stored)
 
         // A native full save can overtake the F03 writer. Release earlier
         // script intents in publication order, once, for this exact snapshot.
@@ -3405,10 +3404,11 @@ class ChatService(
         id: Uuid,
         nodes: Set<Uuid>,
         edit: Boolean = false,
+        allowShrink: Boolean = false,
         change: (Conversation) -> Conversation,
     ) {
         val events = TavernEvents.operation(id)
-        saveCurrent(id, editNodes = nodes, committed = { before, saved -> events.changes(before, saved, nodes, edit) }, change = change)
+        saveCurrent(id, allowShrink = allowShrink, editNodes = nodes, committed = { before, saved -> events.changes(before, saved, nodes, edit) }, change = change)
     }
 
     suspend fun editMessage(
@@ -3531,7 +3531,7 @@ class ChatService(
             if (failIfMissing) throw NotFoundException("Message not found")
             return
         }
-        changeMessages(conversationId, setOf(node.id)) { it.deleteBranches(mapOf(node.id to setOf(messageId))) }
+        changeMessages(conversationId, setOf(node.id), allowShrink = true) { it.deleteBranches(mapOf(node.id to setOf(messageId))) }
     }
 
     suspend fun deleteMessage(
@@ -3553,7 +3553,7 @@ class ChatService(
             if (branches.isEmpty()) null else node.id to branches
         }.toMap()
         if (targets.values.sumOf { it.size } != ids.size) throw NotFoundException("Message not found")
-        changeMessages(conversationId, targets.keys) { it.deleteBranches(targets) }
+        changeMessages(conversationId, targets.keys, allowShrink = true) { it.deleteBranches(targets) }
     }
 
     private fun UIMessagePart.copyWithForkedFileUrl(): UIMessagePart {
