@@ -428,6 +428,18 @@ private suspend fun checkProofs(db: Db, path: String, repo: Candidate, base: Con
     val bad = original[1].messages.dropLast(1) + "!"
     Db(path).use { external ->
         external.update(changed)
+        val committedRows = db.rows(chat)
+        val prior = checkNotNull(base.loadedHistoryStamp)
+        check(runCatching { repo.saveBranchData(id, listOf(target), 0, prior) }.exceptionOrNull() is StaleHistory)
+        check(committedRows == db.rows(chat))
+        check(runCatching { repo.updateConversation(base, true, prior) }.exceptionOrNull() is StaleHistory)
+        check(committedRows == db.rows(chat))
+        check(runCatching { repo.editBaseline(id, 0).proof.requireSource(prior) }.exceptionOrNull() is StaleHistory)
+        check(committedRows == db.rows(chat))
+        println("U31 stale branch, full and native writes refused against same-size external change")
+        external.update(original[1])
+        save()
+        external.update(changed)
         save()
         check(repo.lastScan!!.changed == 1 && repo.lastScan!!.hits == 66)
         check(db.rows(chat) == original.toMutableList().also { it[1] = changed })

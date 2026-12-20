@@ -502,7 +502,7 @@ class U3IntegrationTest {
                 val silent = inbox.take(token) == "null"
                 Log.i("HD-U3A", "window=$kind rejected=${failure != null} rows=${rows.size}->${saved.size} " +
                     "raw=${saved == rows} fts=$indexed silent=$silent live=${initial == live.value}")
-                if (failure == null || saved != rows || !indexed || !silent || initial != live.value) {
+                if (failure !is StaleHistory || saved != rows || !indexed || !silent || initial != live.value) {
                     unsafe.add(kind)
                     continue
                 }
@@ -523,5 +523,41 @@ class U3IntegrationTest {
             }
         }
         check(unsafe.isEmpty()) { "Stale writes: $unsafe" }
+    }
+
+    @Test fun localGenerationCanLeadDiskWithoutGrantingStaleWrites() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val input = u3History(2, graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id)
+        val id = input.id
+        val key = id.toString()
+        repo.insertConversation(input)
+        service.addConversationReference(id)
+        try {
+            service.initializeConversation(id)
+            val live = service.getConversationFlow(id)
+            val rows = db.messageNodeDao().getNodesOfConversation(key)
+            val first = live.value.messageNodes.first()
+            val extra = UIMessage.assistant("new streamed response").copy(mvuData = """{"local":1}""")
+            val pending = MessageNode(messages = listOf(extra), selectIndex = 0)
+            service.updateConversationState(id) { it.copy(messageNodes = it.messageNodes + pending) }
+            check(db.messageNodeDao().getNodesOfConversation(key) == rows)
+            service.selectMessageBranch(id, first.id, first.messages[1].id)
+            val saved = db.messageNodeDao().getNodesOfConversation(key)
+            check(saved.size == 3 && saved.take(2) == listOf(rows.first().copy(selectIndex = 1), rows.last()))
+            check(saved.last().id == pending.id.toString() && saved.last().messages == encodeBranches(pending.messages))
+            check(db.indexed(key).any { it.first == extra.id.toString() })
+            service.saveConversation(id, live.value)
+            check(saved == db.messageNodeDao().getNodesOfConversation(key))
+            service.deleteMessage(id, extra.id)
+            check(db.messageNodeDao().getNodesOfConversation(key) == saved.take(2))
+            check(db.indexed(key).none { it.first == extra.id.toString() })
+            check(live.value.messageNodes == checkNotNull(repo.getConversationById(id)).messageNodes)
+        } finally {
+            service.removeConversationReference(id)
+        }
     }
 }
