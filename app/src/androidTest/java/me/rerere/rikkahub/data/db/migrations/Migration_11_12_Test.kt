@@ -4,7 +4,7 @@ import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
 import androidx.room.testing.MigrationTestHelper
-import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import me.rerere.ai.core.MessageRole
@@ -32,7 +32,7 @@ class Migration_11_12_Test {
         InstrumentationRegistry.getInstrumentation(),
         AppDatabase::class.java,
         emptyList(),
-        FrameworkSQLiteOpenHelperFactory()
+        SQLiteConfiguration.openHelperFactory(InstrumentationRegistry.getInstrumentation().targetContext)
     )
 
     @Test
