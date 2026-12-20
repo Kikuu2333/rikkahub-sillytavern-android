@@ -1,0 +1,83 @@
+package fixture
+
+import kotlinx.serialization.json.*
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.model.Lorebook
+import me.rerere.rikkahub.data.model.PromptInjection.RegexInjection
+import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore as Store
+
+val enabled = setOf("no","scan","send","both","far","yes","race","slash")
+fun setup(chat:String){
+    val host=Host(chat)
+    for(pair in Json.parseToJsonElement(java.io.File(System.getenv("F06_CALLS")).readText()).jsonArray){
+        val (op,value)=pair.jsonArray.map { it.jsonPrimitive.content }
+        check(when(op){
+            "race" -> Store.snapshot(chat).isEmpty() && Store.rawSnapshot(chat).single().content=="KEY06race"
+            "settled" -> Store.snapshot(chat).map{it.id}.toSet()==enabled-setOf("race","slash")
+            "injectPrompts" -> host.injectPrompts(value)
+            "uninjectPrompts" -> host.uninjectPrompts(value)
+            "updateInjectFilterResults" -> host.updateInjectFilterResults(value)
+            else -> error(op)
+        })
+    }
+    host.execute("/inject id=slash position=chat role=system depth=0 scan=true ephemeral=true KEY06slash")
+    val other=Host("other")
+    other.execute("/inject id=slash ELSE")
+    check(other.execute("/listinjects").contains("ELSE"))
+    other.execute("/flushinject slash")
+    check(Store.snapshot("other").isEmpty())
+    other.execute("/inject id=send COLLISION")
+    check(other.execute("/listinjects").contains("COLLISION"))
+    other.execute("/flushinjects")
+    check(Store.rawSnapshot("other").isEmpty())
+    verifyStore(chat)
+    System.err.println(host.execute("/listinjects"))
+}
+fun verifyStore(chat:String){
+    val rows=Store.snapshot(chat)
+    check(rows.size==enabled.size && rows.map{it.id}.toSet()==enabled)
+    check(Store.rawSnapshot(chat).size==10)
+    check(rows.single{it.id=="send"}.content=="KEY06new")
+    check(rows.single{it.id=="send"}.let{it.depth==1 && it.role=="user" && it.position=="in_chat"})
+    check(rows.single{it.id=="both"}.let{it.depth==2 && it.role=="assistant"})
+    check(rows.single{it.id=="slash"}.let{it.position=="chat" && it.depth==0 && it.role=="system"})
+    check(Store.rawSnapshot(chat).filter{!it.filterPassed}.map{it.id}.toSet()==setOf("deny","async"))
+    check(rows.filter{it.shouldScan}.map{it.id}.toSet()==setOf("scan","both","slash"))
+    check(rows.filter{it.once}.size==7)
+}
+val scan=object:InputMessageTransformer{
+    override suspend fun transform(ctx:TransformerContext,messages:List<UIMessage>):List<UIMessage>{
+        if(messages.none{it.toText()=="U06"}) return messages
+        val entries=(enabled+"new").map { RegexInjection(keywords=listOf("KEY06$it"),content="WI06hit$it") }+
+            RegexInjection(keywords=listOf("U06"),content="WI06control",role=me.rerere.ai.core.MessageRole.SYSTEM)
+        val book=Lorebook(entries=entries)
+        scanInputs.clear()
+        val budgetBook=Lorebook(entries=listOf(
+            RegexInjection(keywords=listOf("U06"),content="HIGH06"+"x".repeat(80),priority=100),
+            RegexInjection(keywords=listOf("U06"),content="LOW06",priority=1),
+            RegexInjection(keywords=listOf("LOW06"),content="CHAIN06",priority=5)))
+        val cap=transformMessages(messages,Assistant(setOf(budgetBook.id)),emptyList(),listOf(budgetBook),
+            worldInfoDepth=10,worldInfoBudgetCap=6,worldInfoRecursive=true).joinToString { it.toText() }
+        check(listOf("HIGH06","LOW06","CHAIN06").all{it in cap})
+        System.err.println("cap6 high+low+recursive retained")
+        scanInputs.clear()
+        val result=transformMessages(messages,Assistant(setOf(book.id)),emptyList(),listOf(book),worldInfoDepth=10)
+        check(scanInputs.isNotEmpty() && scanInputs.all{"U06" in it && "KEY06" !in it})
+        check(result.count{"WI06control" in it.toText()}==1 && result.none{"WI06hit" in it.toText()})
+        System.err.println("scan="+scanInputs.size+" control=1 dynamic=0")
+        return result
+    }
+}
+fun inspectWire(body:JsonObject){
+    val rows=body.getValue("messages").jsonArray
+    val layout=rows.map { it.jsonObject.getValue("role").jsonPrimitive.content to it.toString() }
+    val anchors=listOf("past","U06","A06","hooked")
+    val idx=anchors.map { key -> layout.indices.single{ key in layout[it].second } }
+    check(idx==idx.sorted() && idx.map{layout[it].first}==listOf("assistant","user","assistant","user"))
+    check(idx==listOf(2,3,4,5))
+    check(layout.map{it.first}==listOf("user","assistant","assistant","user","assistant","user"))
+    check(layout.count{"WI06control" in it.second}==1)
+    check(layout.none{"KEY06" in it.second || "WI06hit" in it.second})
+    System.err.println("wire roles="+layout.map{it.first}+" anchors=$idx dynamic=0 control=1")
+}
