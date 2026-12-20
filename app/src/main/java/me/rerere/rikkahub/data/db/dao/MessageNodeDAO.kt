@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkahub.data.repository.HistoryRow
 
 @Dao
 interface MessageNodeDAO {
@@ -25,6 +26,15 @@ interface MessageNodeDAO {
         limit: Int,
         offset: Int
     ): List<MessageNodeEntity>
+
+    @Query(
+        "SELECT id, conversation_id AS owner, node_index AS position, select_index AS selected, " +
+            "CAST(messages AS BLOB) AS payload, " +
+            "(typeof(messages)='text' AND typeof(node_index)='integer' AND typeof(select_index)='integer' " +
+            "AND typeof(id)='text' AND typeof(conversation_id)='text') AS validTypes " +
+            "FROM message_node WHERE conversation_id=:chat ORDER BY node_index LIMIT :limit OFFSET :offset"
+    )
+    suspend fun historyPage(chat: String, limit: Int, offset: Int): List<HistoryRow>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAll(nodes: List<MessageNodeEntity>)

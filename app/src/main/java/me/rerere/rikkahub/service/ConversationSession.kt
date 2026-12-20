@@ -142,18 +142,40 @@ class ConversationSession(
     }
 
     // Called with saveMutex held. No state or variable hint is published while Room can still fail.
-    @Synchronized
     internal fun prepareEdit(
         expected: Conversation,
         nodes: Set<Uuid>,
         checkpoints: List<MessageNode> = emptyList(),
         change: (Conversation) -> Conversation,
     ): NativeEdit {
-        val before = state.value
-        check(contentTrusted && !rescuing && expected.id == id && expected.rescueEpoch == before.rescueEpoch)
+        // Capture the receipt boundary with the immutable snapshot. Do not serialize HTML
+        // or invoke the edit twice under the monitor. reserveCommit rechecks after Room I/O.
+        val (before, receipts) = synchronized(this) {
+            val live = state.value
+            check(contentTrusted && !rescuing && expected.id == id && expected.rescueEpoch == live.rescueEpoch)
+            live to eventReceipts.snapshot()
+        }
         val saved = materializeGreeting(change(before))
         check(saved.id == id && saved.rescueEpoch == before.rescueEpoch && saved.messageEpoch == before.messageEpoch)
-        return NativeEdit(before, saved, nodes, eventReceipts.snapshot(), checkpoints)
+        val edit = NativeEdit(before, saved, nodes, receipts, checkpoints)
+        synchronized(this) {
+            check(contentTrusted && !rescuing && edit.compatible(state.value)) { "Concurrent edit during preparation" }
+        }
+        return edit
+    }
+
+    // GenerationMessageTargets mutates its slot map. Consume each chunk exactly once, against
+    // the winning snapshot. Only the narrow commit → publication interval waits for saveMutex.
+    internal suspend fun publishChunk(targets: GenerationMessageTargets, messages: List<UIMessage>) {
+        synchronized(this) {
+            if (committing == null) {
+                updateConversation(targets.merge(state.value, messages))
+                return
+            }
+        }
+        saveMutex.withLock {
+            synchronized(this) { updateConversation(targets.merge(state.value, messages)) }
+        }
     }
 
     // Guard the interval between the final validation inside Room and publication. A bridge

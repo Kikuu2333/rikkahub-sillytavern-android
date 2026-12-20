@@ -320,29 +320,96 @@ class ConversationRepository(
         if (expected != epoch(id)) throw IncompleteHistory(id.toString(), -1, null)
     }
 
+    // One bounded pre-write snapshot per repository. Never used as authority for what is on disk.
+    @Volatile private var proof: HistoryProof? = null
+    internal val lastScan get() = proof?.stats
+
+    private suspend fun verifyRows(chat: Uuid, expectedEpoch: Long, scan: HistoryScan): HistoryProof {
+        checkEpoch(chat, expectedEpoch)
+        val key = chat.toString()
+        val count = checkedHistory(key, 0, null) { messageNodeDAO.countNodesOfConversation(key) }
+        var limit = 64
+        while (scan.position < count) {
+            val start = scan.position
+            val size = minOf(limit, count - start)
+            val page = checkedHistory(key, start, null) {
+                messageNodeDAO.historyPage(key, size, start).also { require(it.size == size) }
+            }
+            for (row in page) scan.read(row)
+            // Keep subsequent large pages near a single CursorWindow.
+            if (page.first().payload.size > 24 * 1024) limit = 8
+        }
+        return scan.finish(count)
+    }
+
     // Caller holds the session save mutex. Never reinsert a deleted node by index.
     internal suspend fun saveBranchData(chat: Uuid, nodes: List<MessageNode>, expectedEpoch: Long) {
-        database.withTransaction {
-            checkEpoch(chat, expectedEpoch)
-            val original = loadMessageNodes(chat.toString())
-            val stored = original.associateBy { it.id }
-            val existingIds = original.flatMap { it.messages }.mapTo(hashSetOf()) { it.id }
+        val nested = database.inTransaction()
+        val verified = database.withTransaction {
+            val scan = HistoryScan(chat, expectedEpoch, proof)
+            val snapshot = verifyRows(chat, expectedEpoch, scan)
+            val targets = nodes.mapTo(hashSetOf()) { it.id }
+            val stored = snapshot.rows.filter { it.id in targets }.associateBy { it.id }
             val sequence = NodeSequence(chat.toString())
             for (node in nodes) {
                 sequence.accept(node)
                 val prior = stored[node.id] ?: throw IncompleteHistory(chat.toString(), -1, node.id.toString())
                 val ids = node.messages.map { it.id }
-                val pending = original.first().id == prior.id &&
-                    prior.messages.singleOrNull()?.pendingGreetingNode == prior.id &&
-                    ids.drop(1).none { it in existingIds }
-                if (prior.messages.map { it.id } != ids &&
-                    !(pending && ids.first() == prior.messages.first().id && node.messages.first().pendingGreetingNode == null)
+                val pending = prior === snapshot.rows.first() && prior.greeting &&
+                    ids.drop(1).none { scan.containsMessage(it) }
+                if (prior.branches != ids &&
+                    !(pending && ids.first() == prior.branches.first() && node.messages.first().pendingGreetingNode == null)
                 ) throw IncompleteHistory(chat.toString(), -1, node.id.toString())
                 check(messageNodeDAO.updateBranchData(
                     chat.toString(), node.id.toString(), encodeBranches(node.messages),
                 ) == 1) { "Missing message node ${node.id}" }
             }
+            snapshot
         }
+        // A changed target will miss on the next scan. Never attest a value inferred from a write.
+        if (!nested && epoch(chat) == expectedEpoch) proof = verified.bounded()
+    }
+
+    internal suspend fun editBaseline(id: Uuid, expectedEpoch: Long): EditBaseline {
+        val nested = database.inTransaction()
+        val baseline = database.withTransaction {
+            val key = id.toString()
+            val entity = checkNotNull(conversationDAO.getConversationById(key))
+            EditBaseline(conversationEntityToConversation(entity, emptyList()),
+                favoriteDAO.getFavoriteNodeIdsOfConversation(key).toSet(),
+                verifyRows(id, expectedEpoch, HistoryScan(id, expectedEpoch, proof)))
+        }
+        if (!nested && epoch(id) == expectedEpoch) proof = baseline.proof.bounded()
+        return baseline
+    }
+
+    // Called inside the native edit transaction. This scan is both the precondition and the
+    // repository's strict check. Do not issue another full read between it and replacement.
+    internal suspend fun updateNativeEdit(value: Conversation, baseline: EditBaseline, allowShrink: Boolean) {
+        check(database.inTransaction())
+        val id = value.id
+        val key = id.toString()
+        check(value.historyOwner == id && baseline.proof.chat == id && baseline.proof.epoch == value.rescueEpoch)
+        val entity = checkNotNull(conversationDAO.getConversationById(key))
+        check(conversationEntityToConversation(entity, emptyList()) == baseline.metadata &&
+            favoriteDAO.getFavoriteNodeIdsOfConversation(key).toSet() == baseline.favorites)
+        val disk = verifyRows(id, value.rescueEpoch, HistoryScan(id, value.rescueEpoch, baseline.proof))
+        // RowProof uses reference equality. A single missed digest or structural change refuses the write.
+        check(disk.rows == baseline.proof.rows) { "History changed before native edit" }
+        check(allowShrink || value.messageNodes.size >= disk.rows.size)
+        val patches = baseline.changesFor(value.messageNodes)
+        if (patches == null) {
+            replaceRows(value)
+        } else {
+            val sequence = NodeSequence(key)
+            value.messageNodes.forEach(sequence::accept)
+            conversationDAO.update(conversationToConversationEntity(value))
+            for ((index, encoded) in patches) {
+                val node = value.messageNodes[index]
+                check(messageNodeDAO.replaceRescueBranches(key, node.id.toString(), encoded, node.selectIndex) == 1)
+            }
+        }
+        messageFtsManager.indexOnCurrentThread(value)
     }
 
     internal suspend fun inspectRescue(chat: Uuid): RescuePreview = database.withTransaction {
@@ -411,6 +478,7 @@ class ConversationRepository(
             messageFtsManager.indexOnCurrentThread(saved)
             // Invalidate detached snapshots before releasing the transaction, even on a late commit error.
             val next = fresh.epoch + 1
+            proof = null
             rescueEpochs[chat] = next
             saved.copy(rescueEpoch = next)
         }
