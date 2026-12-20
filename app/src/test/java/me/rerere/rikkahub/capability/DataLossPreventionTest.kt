@@ -90,9 +90,12 @@ class DataLossPreventionTest {
         ordered(save, "!session.contentTrusted", "return false", "checkEpoch(", "exists && conversation.historyOwner != conversationId",
             "throw IncompleteHistory", "conversationRepo.getConversationById", "existing.assistantId != conversation.assistantId",
             "return false", "conversation.messageNodes.size < existingNodes.size", "return false",
-            "conversationRepo.updateConversation(toSave)", "committed?.invoke")
+            "conversationRepo.updateConversation(toSave, allowShrink, expectedStamp = checkNotNull(source))", "committed?.invoke")
         ordered(member(repo, "updateConversation"), "database.withTransaction", "checkEpoch(", "historyOwner != conversation.id",
-            "throw IncompleteHistory", "loadMessageNodes(", "check(allowShrink ||", "replaceRows(")
+            "throw IncompleteHistory", "loadMessageNodes(", "verifyRows(", "actual.requireSource(expectedStamp)",
+            "check(allowShrink ||", "replaceRows(")
+        ordered(save, "session?.committedStamp", "baseline.proof.requireSource", "prepareEdit(",
+            "database.withTransaction", "updateNativeEdit(", "reserveCommit(", "publishEdit(", "recordCommit(", "eventReceipts.committed")
     }
 
     @Test fun proactiveWritesAreConditionalAndFailureDiscardsUncommittedEvents() = runBlocking {

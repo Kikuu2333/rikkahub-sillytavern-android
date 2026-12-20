@@ -9,7 +9,7 @@ jobs:
   android:
     if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android'
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -20,59 +20,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor 3943832da4f19c0cf61bc951adc7acc05ddcab0a HEAD
-          git rev-parse HEAD
-          df -h .
-          free -h
-          ls -l /dev/kvm || true
-          file app/src/main/jniLibs/x86_64/libsimple.so
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python -m pip install --upgrade pip setuptools wheel
-      - uses: ./.github/actions/setup-android-native
-      - name: Android SDK
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'platforms;android-36.1' 'build-tools;36.0.0'
-          test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
-          java -version
-      - uses: actions/cache/restore@v4
-        id: gradle
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: u3a-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
-      - name: Confirm unchanged production before fault injection
-        run: git diff --exit-code d5af014fec41bd8f2311f1912770c5d866c5f3a2 HEAD -- '*/src/main/**' app/schemas
-      - name: Compile diagnostic test
-        run: bash tools/hd-u3a/gradle.sh :app:assembleDebug :app:assembleDebugAndroidTest -PhdU3aEmulator=true
-      - name: Probe stale edits before notification
-        run: bash tools/hd-u3a/emulator.sh window
-  jvm:
-    strategy:
-      fail-fast: false
-      matrix:
-        revision: [0833c318216e4c52def96d7cdd1acb7376bd6684, 13b315e61c533502fc975d476d227d34030471ef, d5af014fec41bd8f2311f1912770c5d866c5f3a2]
-    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android'
-    runs-on: ubuntu-latest
-    timeout-minutes: 55
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Source and capacity
-        run: |
-          cp tools/hd-u3a/{gradle.sh,jvm.py} "$RUNNER_TEMP/"
-          git switch --detach "${{ matrix.revision }}"
+          git merge-base --is-ancestor 9427f347c253e43354898dd9abffd5b21d2bedc6 HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -100,8 +48,145 @@ jobs:
             ~/.gradle/wrapper
           key: u3a-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
 
-      - name: Full Android JVM suite on fixed revision
-        run: bash "$RUNNER_TEMP/gradle.sh" testDebugUnitTest --continue
+      - name: Verify identical business sources and reference methods
+        run: |
+          git diff --exit-code 9427f347c253e43354898dd9abffd5b21d2bedc6 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
+            'app/src/androidTest/**/U3IntegrationTest.kt' 'app/src/androidTest/**/BackupManagerTest.kt' \
+            'app/src/androidTest/**/HistoryIntegrityRoomTest.kt' 'app/src/androidTest/**/DatabaseBackupTest.kt'
+          file=app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt
+          for sha in 13b315e61c533502fc975d476d227d34030471ef a540b2b8729322b461e8970d68a93dd95b2b3fa9; do
+            git show "$sha:$file" | sed -n '/internal suspend fun saveBranchData/,/^    }/p'
+          done > "$RUNNER_TEMP/reference"
+          sed -n '/internal suspend fun saveBranchData/,/^    }/p' app/src/androidTest/java/me/rerere/rikkahub/data/repository/U3PerformanceTest.kt |
+            diff "$RUNNER_TEMP/reference" -
+      - name: Package ephemeral x86_64 debug and test APKs
+        id: packages
+        run: |
+          bash tools/hd-u3a/gradle.sh :app:assembleDebug :app:assembleDebugAndroidTest -PhdU3aEmulator=true
+          unzip -Z1 app/build/outputs/apk/debug/app-debug.apk | grep '^lib/x86_64/' | tee "$RUNNER_TEMP/native.txt"
+          for name in libsqlite3x.so libsimple.so libhdguard.so; do
+            grep -Fx "lib/x86_64/$name" "$RUNNER_TEMP/native.txt"
+          done
+      - uses: actions/cache/save@v4
+        if: steps.gradle.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+      - name: Native Room and backup integration on a disposable emulator
+        if: always() && steps.packages.outcome == 'success'
+        timeout-minutes: 34
+        run: |
+          bash tools/hd-u3a/emulator.sh u31
+      - name: Source and schema check
+        if: always()
+        run: git diff --exit-code -- app/src/main app/schemas
+  arm64:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Source and capacity
+        run: |
+          git merge-base --is-ancestor 9427f347c253e43354898dd9abffd5b21d2bedc6 HEAD
+          git rev-parse HEAD
+          df -h .
+          free -h
+          ls -l /dev/kvm || true
+          file app/src/main/jniLibs/x86_64/libsimple.so
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - uses: ./.github/actions/setup-android-native
+      - name: Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'platforms;android-36.1' 'build-tools;36.0.0'
+          test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          java -version
+      - uses: actions/cache/restore@v4
+        id: gradle
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: u3a-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+
+
+      - name: Compile arm64 Debug, Room KSP, all application and test sources
+        run: |
+          git diff --exit-code 9427f347c253e43354898dd9abffd5b21d2bedc6 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas
+          bash tools/hd-u3a/gradle.sh :app:compileDebugKotlin :app:compileDebugAndroidTestKotlin :app:compileDebugUnitTestKotlin
+      - name: Full JVM regression
+        run: bash tools/hd-u3a/gradle.sh testDebugUnitTest --continue
+      - name: Unit summary
+        if: always()
+        run: python tools/hd-u3a/jvm.py
+  p2h-sources:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Source and capacity
+        run: |
+          git merge-base --is-ancestor 9427f347c253e43354898dd9abffd5b21d2bedc6 HEAD
+          git rev-parse HEAD
+          df -h .
+          free -h
+          ls -l /dev/kvm || true
+          file app/src/main/jniLibs/x86_64/libsimple.so
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - uses: ./.github/actions/setup-android-native
+      - name: Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'platforms;android-36.1' 'build-tools;36.0.0'
+          test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          java -version
+      - uses: actions/cache/restore@v4
+        id: gradle
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: u3a-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+
+
+
+      - name: P2H source control in unmodified 3.4.0 build environment
+        run: |
+          cp tools/hd-u3a/{gradle.sh,jvm.py} "$RUNNER_TEMP/"
+          git switch --detach 0833c318216e4c52def96d7cdd1acb7376bd6684
+          git restore --staged --worktree --source=13b315e61c533502fc975d476d227d34030471ef -- '*/src/**'
+          git diff --cached --exit-code 13b315e61c533502fc975d476d227d34030471ef -- '*/src/**'
+          git diff --exit-code HEAD -- '*.gradle.kts'
+          bash "$RUNNER_TEMP/gradle.sh" testDebugUnitTest --continue
       - name: Unit summary
         if: always()
         run: python "$RUNNER_TEMP/jvm.py"

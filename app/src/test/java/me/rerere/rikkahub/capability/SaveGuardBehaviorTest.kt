@@ -139,19 +139,19 @@ class SaveGuardBehaviorTest {
 
     @Test
     fun `real deletion paths actually pass allowShrink`() {
-        // 光有参数不算数——必须有调用点真的传它。
-        // 这条断言的存在理由就是上一次「零调用点」的事故。
         val chat = findSource("src/main/java/me/rerere/rikkahub/service/ChatService.kt")
-        val passes = Regex("allowShrink\\s*=\\s*true").findAll(chat).count()
-        assertTrue(
-            "应有 >= 3 处真实调用传 allowShrink=true（删消息/切分支/选节点），实际 $passes",
-            passes >= 3,
-        )
-        // 且这些调用必须紧邻删除语义的函数
-        listOf("deleteMessage", "buildConversationAfterMessageDelete", "selectMessageNode")
-            .forEach { fn ->
-                assertTrue("源码里应有 $fn", chat.contains(fn))
-            }
+        assertTrue(chat.contains("fun deleteMessage(") && chat.contains("fun deleteMessages("))
+        assertTrue(chat.contains("changeMessages(conversationId, setOf(node.id), allowShrink = true) { it.deleteBranches("))
+        assertTrue(chat.contains("changeMessages(conversationId, targets.keys, allowShrink = true) { it.deleteBranches("))
+        assertTrue(chat.contains("saveCurrent(id, allowShrink = allowShrink, editNodes = nodes"))
+        assertTrue(chat.contains("saveConversationLocked(id, session.state.value, allowShrink"))
+        assertTrue(chat.contains("updateNativeEdit(toSave, baseline, allowShrink)"))
+        assertTrue(chat.contains("fun selectMessageNode("))
+        assertTrue(chat.contains("changeMessages(conversationId, setOf(nodeId)) { it.selectBranch("))
+        assertTrue(chat.contains("changeMessages(conversationId, setOf(node.id), edit = true)"))
+        val start = chat.indexOf("private suspend fun changeMessages(")
+        val end = chat.indexOf("val events =", start)
+        assertTrue(start >= 0 && end > start && chat.substring(start, end).contains("allowShrink: Boolean = false"))
     }
 
     @Test
@@ -179,11 +179,13 @@ class SaveGuardBehaviorTest {
 
     @Test
     fun `every deliberate shrink path passes allowShrink`() {
-        // 计数守门：已知的合法缩减路径有四处（重新生成截断、选分支、
-        // 删消息、fork）。少一处就是一个「操作点了没反应」的 bug。
         val chat = findSource("src/main/java/me/rerere/rikkahub/service/ChatService.kt")
-        val passes = Regex("allowShrink\\s*=\\s*true").findAll(chat).count()
-        assertTrue("至少应有 4 处合法放行，实际 $passes", passes >= 4)
+        // Only two explicit deletes, two regeneration paths and compression may shorten history.
+        val sites = chat.lineSequence().map { it.substringBefore("//") }.filter { it.contains("allowShrink = true") }.toList()
+        assertEquals(5, sites.size)
+        assertEquals(2, sites.count { "deleteBranches(" in it })
+        assertEquals(2, sites.count { "shrinkFrom = conversation" in it })
+        assertEquals(1, sites.count { "shrinkFrom = base" in it })
     }
 
     private fun findSource(rel: String): String {

@@ -25,23 +25,41 @@ class Migration_30_31_Test {
     )
 
     @Test
+    fun migratesMemoryAndMediaBeforeUsageExists() {
+        seed()
+        helper.runMigrationsAndValidate(testDb, 31, true, Migration_30_31).use { db ->
+            fun scalar(sql: String) = db.query(sql).use { check(it.moveToFirst()); it.getString(0) }
+            assertEquals("", scalar("SELECT config FROM ConversationEntity WHERE id='conv'"))
+            assertEquals("", scalar("SELECT rolling_context_summary FROM ConversationEntity WHERE id='conv'"))
+            assertEquals("1000", scalar("SELECT consolidated_at FROM memory_consolidation WHERE conversation_id='conv'"))
+            assertEquals("0", scalar("SELECT count(*) FROM sqlite_master WHERE name IN ('usage_record','MemoryEntity')"))
+            assertEquals("3", scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'media_creation_%'"))
+            assertEquals("3", scalar("SELECT count(*) FROM message_node WHERE conversation_id='conv'"))
+            assertEquals("not json", scalar("SELECT messages FROM message_node WHERE node_index=2"))
+            check(scalar("SELECT content FROM memory_file WHERE assistant_id='assistant'").endsWith("- [stated] one\n- [stated] two\n"))
+        }
+    }
+
+    @Test
     fun backfillsUsageOfAssistantMessagesInAllBranches() = checkUsage(atCurrentSchema = false)
 
     @Test
     fun backfillsUsageAcrossProductionChainTo34() = checkUsage(atCurrentSchema = true)
 
-    private fun checkUsage(atCurrentSchema: Boolean) {
+    private fun seed() {
         helper.createDatabase(testDb, 30).apply {
             execSQL(
                 "INSERT INTO ConversationEntity (id, assistant_id, title, nodes, create_at, update_at) " +
                     "VALUES ('conv', 'assistant', 'Test', '[]', 1000, 1000)"
             )
+            execSQL("INSERT INTO MemoryEntity(assistant_id, content) VALUES ('assistant','one'),('assistant','two')")
             insertNode(
                 "node-1",
                 0,
                 """[{"role":"user","createdAt":"2026-08-12T09:00:00"}]""",
             )
             // 一个节点两个分支，都要算进去；没有 usage 和 usage 全为 0 的跳过
+            execSQL("INSERT INTO MemoryEntity(assistant_id, content) VALUES ('assistant','one'),('assistant','two')")
             insertNode(
                 "node-2",
                 1,
@@ -60,12 +78,27 @@ class Migration_30_31_Test {
             close()
         }
 
+    }
+
+    private fun checkUsage(atCurrentSchema: Boolean) {
+        seed()
         val db = if (atCurrentSchema) {
             helper.runMigrationsAndValidate(
                 testDb, 34, true, Migration_30_31, Migration_31_32, Migration_32_33, Migration_33_34,
             )
         } else {
-            helper.runMigrationsAndValidate(testDb, 31, true, Migration_30_31)
+            // Inspect immediately after the real backfill. Its reconciler uses the current
+            // schema, so validate the final schema separately via the complete Room chain.
+            helper.runMigrationsAndValidate(testDb, 31, true, Migration_30_31).also {
+                it.beginTransaction()
+                try {
+                    Migration_31_32.migrate(it)
+                    Migration_32_33.migrate(it)
+                    it.setTransactionSuccessful()
+                } finally {
+                    it.endTransaction()
+                }
+            }
         }
 
         val rows = db.query(

@@ -106,12 +106,45 @@ internal data class ScanStats(val rows: Int, val bytes: Long, val hits: Int, val
     val decoded get() = rows - hits
 }
 
+internal class StaleHistory : IllegalStateException("会话已被其他操作更新，已阻止覆盖。请重新打开会话后重试。")
+
+// Optimistic comparison token, never an authorization to skip validation. The sequence is
+// ordered and each tuple is unambiguous (ASCII UUID, separator, selection, separator, 32 bytes).
+internal class HistoryStamp {
+    private val hash = java.security.MessageDigest.getInstance("SHA-256")
+    private val payload = java.security.MessageDigest.getInstance("SHA-256")
+
+    fun add(id: String, selection: Int, digest: ByteArray) {
+        hash.update("$id:$selection:".toByteArray(Charsets.UTF_8))
+        hash.update(digest)
+    }
+
+    fun add(id: String, selection: Int, encoded: String) =
+        add(id, selection, payload.digest(encoded.toByteArray(Charsets.UTF_8)))
+
+    fun finish() = hash.digest().toHexString()
+}
+
 internal class HistoryProof(
     val chat: Uuid,
     val epoch: Long,
     val rows: List<RowProof>,
     val stats: ScanStats,
 ) {
+    fun stamp(replacements: Map<Uuid, Pair<Int, String>> = emptyMap()): String {
+        val stamp = HistoryStamp()
+        for (row in rows) {
+            val replacement = replacements[row.id]
+            if (replacement == null) stamp.add(row.rawId, row.selected, row.digest)
+            else stamp.add(row.rawId, replacement.first, replacement.second)
+        }
+        return stamp.finish()
+    }
+
+    fun requireSource(expected: String) {
+        if (stamp() != expected) throw StaleHistory()
+    }
+
     fun bounded() = takeIf { rows.size <= 4096 && rows.sumOf { it.branches.size.toLong() } <= 16384L }
 }
 

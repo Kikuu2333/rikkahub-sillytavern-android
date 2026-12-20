@@ -23,6 +23,8 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
@@ -221,23 +223,61 @@ class U3PerformanceTest {
         }
     }
 
-    private suspend fun bench(count: Int, large: Boolean, impl: String, input: Conversation, value: String) = coroutineScope {
+    @Test fun mixedAndConstrained() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        for (restricted in listOf(false, true)) {
+            // Bound available managed heap without changing device configuration or production code.
+            val held = mutableListOf<ByteArray>()
+            if (restricted) {
+                val limit = Runtime.getRuntime().maxMemory() / 1024
+                while (limit - heap() > 144 * 1024) held.add(ByteArray(1024 * 1024))
+            }
+            Log.i("HD-U3A", "restricted=$restricted heldMiB=${held.size} availableKiB=${Runtime.getRuntime().maxMemory()/1024 - heap()}")
+            for (count in if (restricted) listOf(1000) else listOf(100, 500, 1000)) {
+                val input = Conversation(assistantId = Uuid.random(), messageNodes = List(count) { i ->
+                    val repeats = when {
+                        i == 0 -> 8000
+                        i % 10 == 0 -> 640
+                        else -> 0
+                    }
+                    val text = if (repeats == 0) "合成的普通正文。".repeat(32)
+                        else "<section>" + "<article><em>status</em><span>text</span></article>".repeat(repeats) + "</section>"
+                    val size = when {
+                        i % 20 == 0 -> 32768
+                        i % 5 == 0 -> 4096
+                        else -> 512
+                    }
+                    val branches = if (i % 20 == 19) 3 else 1
+                    MessageNode(messages = List(branches) { UIMessage.assistant(text).copy(
+                        mvuData = """{"value":"${"x".repeat(size)}"}""")
+                    }, selectIndex = branches - 1)
+                })
+                for (impl in listOf("P2H", "U23")) bench(count, false, impl, input, "x".repeat(512),
+                    if (restricted) "limited" else "mixed")
+            }
+            check(held.all { it.size == 1024 * 1024 })
+            java.lang.ref.Reference.reachabilityFence(held)
+        }
+    }
+
+    private suspend fun bench(count: Int, large: Boolean, impl: String, input: Conversation, value: String, profile: String = "original") = coroutineScope {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val scope = AppScope()
         val dir = Files.createTempDirectory(context.cacheDir.toPath(), "u3-perf").toFile()
         val db = AppDatabaseFactory.create(context, File(dir, "bench").absolutePath)
         val oldHost = TavernEvents.host
-        val tag = "n=$count large=$large impl=$impl"
+        val tag = "profile=$profile n=$count large=$large impl=$impl"
         try {
             val id = input.id
             val repo = db.u3Repository(scope)
             val old = Reference(db, db.messageNodeDao(), repo)
             val baseline = U22(db, db.messageNodeDao(), repo)
+            var source: String? = null
             suspend fun save(changed: List<MessageNode>) {
                 when (impl) {
                     "P2H" -> old.saveBranchData(id, changed)
                     "U22" -> baseline.saveBranchData(id, changed, 0)
-                    else -> repo.saveBranchData(id, changed, 0)
+                    else -> source = repo.saveBranchData(id, changed, 0, source)
                 }
             }
             fun bytes() = db.openHelper.writableDatabase.query(
@@ -255,6 +295,7 @@ class U3PerformanceTest {
             }
             check(db.messageNodeDao().countNodesOfConversation(id.toString()) == count)
 
+            log("$tag branches=${input.messageNodes.sumOf { it.messages.size }} sizeBytes=${bytes()}")
             val session = ConversationSession(id, input.copy(historyOwner = id), scope, {})
             fun mutate(node: MessageNode, rev: Int) = node.copy(messages = node.messages.mapIndexed { i, msg ->
                 if (i == node.selectIndex) msg.copy(mvuData = """{"value":"$value","rev":$rev}""",
@@ -357,6 +398,82 @@ class U3PerformanceTest {
                 }
                 check(commits == 1)
             }
+            if (profile != "original") {
+                val inbox = TavernInbox(id.toString()) {}
+                val token = inbox.open()
+                TavernEvents.host = inbox
+                val node = input.messageNodes.last()
+                val ids = setOf(node.id)
+                val starts = LongArray(60)
+                val delays = mutableListOf<Long>()
+                var peakQueue = 0
+                var transactions = 0
+                val queued = mutableListOf<Int>()
+                var lastArrival = 0L
+                val started = System.nanoTime()
+                val initialGc = gc()
+                val high = java.util.concurrent.atomic.AtomicLong(heap())
+                val sample = thread {
+                    try {
+                        while (true) {
+                            high.set(maxOf(high.get(), heap()))
+                            Thread.sleep(2)
+                        }
+                    } catch (_: InterruptedException) { }
+                }
+                try {
+                    coroutineScope {
+                        for (i in starts.indices) {
+                            val launchWriter = synchronized(session) {
+                                starts[i] = System.nanoTime()
+                                val before = session.state.value
+                                val after = before.copy(messageNodes = before.messageNodes.dropLast(1) + mutate(node, 300 + i))
+                                val change = MessageChange(after, ids, false)
+                                session.publishMessageChange(change)
+                                session.eventReceipts.stage(before, change, refreshVariables = true)
+                                peakQueue = maxOf(peakQueue, i + 1 - delays.size)
+                                if (i % 10 == 9) queued.add(i + 1 - delays.size)
+                                session.messageFlush.enqueue(ids, false)
+                            }
+                            if (launchWriter) launch {
+                                session.messageFlush.drain({ throw it }) { targets, content ->
+                                    session.saveMutex.withLock {
+                                        check(targets == ids && !content)
+                                        val (target, receipts) = synchronized(session) {
+                                            session.state.value.messageNodes.last() to session.eventReceipts.snapshot(ids)
+                                        }
+                                        save(listOf(target))
+                                        synchronized(session) {
+                                            check(inbox.take(token) == "null")
+                                            session.eventReceipts.committed(receipts)
+                                            repeat(receipts.size) {
+                                                check("message_updated" in inbox.take(token))
+                                                delays.add(micros(starts[delays.size]))
+                                            }
+                                            check(inbox.take(token) == "null")
+                                        }
+                                        transactions++
+                                    }
+                                }
+                            }
+                            if (i < starts.lastIndex) delay(50)
+                        }
+                        lastArrival = System.nanoTime()
+                    }
+                } finally {
+                    sample.interrupt()
+                    sample.join()
+                }
+                val drain = micros(lastArrival)
+                val elapsed = micros(started)
+                val sorted = delays.sorted()
+                check(delays.size == 60 && !session.messageFlush.hasWork())
+                check(db.messageNodeDao().getNodesOfConversationPaged(id.toString(), 1, count - 1)
+                    .single().messages == encodeBranches(mutate(node, 359).messages))
+                log("$tag sustained=60 commits=$transactions outstanding=$peakQueue samples=${queued.joinToString(",")} " +
+                    "medianUs=${(sorted[29]+sorted[30])/2} p95Us=${sorted[56]} maxUs=${sorted.last()} tailUs=$drain " +
+                    "elapsedUs=$elapsed peakKiB=${high.get()} gc=${gc()-initialGc}")
+            }
             // Restore the ten modified rows without warming the proof with an extra scan.
             db.withTransaction {
                 for (n in input.messageNodes.takeLast(10)) {
@@ -366,23 +483,25 @@ class U3PerformanceTest {
             // Separate from the cold write. A new repository on this database has no prior proof.
             val fresh = db.u3Repository(scope)
             val openStart = System.nanoTime()
-            val readLast = when (impl) {
+            val loaded = when (impl) {
                 "P2H" -> old.getConversationById(id)
                 // Nested reads keep U2.2's original strict full reader without proof publication.
                 "U22" -> db.withTransaction { fresh.getConversationById(id) }
                 else -> fresh.getConversationById(id)
-            }!!.messageNodes.last()
+            }!!
+            val readLast = loaded.messageNodes.last()
             val openUs = micros(openStart)
             check(readLast == input.messageNodes.last())
             val changed = listOf(mutate(readLast, 501))
             val afterRead = System.nanoTime()
-            if (impl == "U23") fresh.saveBranchData(id, changed, 0) else save(changed)
+            if (impl == "U23") fresh.saveBranchData(id, changed, 0, checkNotNull(loaded.loadedHistoryStamp)) else save(changed)
             val postReadUs = micros(afterRead)
             if (impl == "U23") check(fresh.lastScan!!.hits == count && fresh.lastScan!!.decoded == 0)
             log("$tag openUs=$openUs postReadUs=$postReadUs postReadHits=${fresh.lastScan?.hits ?: 0}")
             check(db.messageNodeDao().getNodesOfConversationPaged(id.toString(), 1, count - 1)
                 .single().messages == encodeBranches(changed.single().messages))
             check(db.messageNodeDao().updateBranchData(id.toString(), readLast.id.toString(), encodeBranches(readLast.messages)) == 1)
+            source = loaded.loadedHistoryStamp
             val settings = GlobalContext.get().get<SettingsStore>().awaitLoaded()
             val owner = ConversationSession(id, input.copy(historyOwner = id), scope, {})
             val fts = MessageFtsManager(db)
@@ -425,6 +544,7 @@ class U3PerformanceTest {
                             owner.saveMutex.withLock { micros(started) }
                         }
                         val witness = if (impl == "U23") repo.editBaseline(id, 0) else null
+                        witness?.proof?.requireSource(checkNotNull(source))
                         if (impl == "P2H") check(old.getConversationById(id)!!.messageNodes == before.messageNodes)
                         if (impl == "U22") db.withTransaction { check(repo.getConversationById(id)!!.messageNodes == before.messageNodes) }
                         val read = micros(started)
@@ -463,7 +583,7 @@ class U3PerformanceTest {
                                         repo.updateConversation(edit.saved)
                                     } else {
                                         patches = witness.changesFor(edit.saved.messageNodes)?.size ?: -1
-                                        repo.updateNativeEdit(edit.saved, witness, true)
+                                        source = repo.updateNativeEdit(edit.saved, witness, false)
                                     }
                                     check(owner.reserveCommit(edit))
                                 }

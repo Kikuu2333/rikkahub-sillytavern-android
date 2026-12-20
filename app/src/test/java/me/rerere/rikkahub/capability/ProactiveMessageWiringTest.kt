@@ -63,8 +63,8 @@ class ProactiveMessageWiringTest {
         // 间隔、助手、阈值三处都得走这个入口
         assertTrue("min 间隔改动要重排", page.contains("minIntervalMinutes = it"))
         assertTrue("max 间隔改动要重排", page.contains("maxIntervalMinutes = it"))
-        assertTrue("助手改动要重排", page.contains("assistantId = it"))
-        assertTrue("对话改动要重排", page.contains("conversationId = picked"))
+        assertTrue("助手改动要重排", page.contains("applySetting(proactive.copy(assistantId = assistant.id.toString()))"))
+        assertTrue("对话改动要重排", Regex("""applySetting\(\s*proactive.copy\(\s*conversationId = id,""").containsMatchIn(page))
     }
 
     @Test
@@ -90,7 +90,7 @@ class ProactiveMessageWiringTest {
         // 对话被删后要退回最近的，而不是直接失败
         assertTrue("应回退到最近对话",
             service.contains("falling back to most recent") || service.contains("getRecentConversations"))
-        assertTrue("UI 应有对话选择器", page.contains("ConversationPicker"))
+        assertTrue("UI 应有对话选择器", page.contains("if (conversationPickerExpanded)") && page.contains("conversationId = id"))
     }
 
     @Test
@@ -193,34 +193,21 @@ class ProactiveMessageWiringTest {
         // 用户报「能选助手、选不了对话」：选择器当时被包在
         // if (proactive.enabled) 里，而开关默认是关的，于是它根本不
         // 进 composition。这是配置项，不该依赖运行状态。
-        val idx = page.indexOf("ConversationPicker(")
-        assertTrue("页面应有对话选择器", idx > 0)
-        // 从每个 if (proactive.enabled) 起，用括号配对找出它真正的作用域，
-        // 看 ConversationPicker 是否落在其中。只数括号而不配对会在嵌套
-        // 结构里算错，所以这里逐字符扫到配平为止。
-        // 用缩进判断作用域：该文件里 LazyColumn 的直接子项统一缩进 12 空格，
-        // if (proactive.enabled) { 也是 12 空格。若 ConversationPicker 的
-        // 12 空格缩进行出现在某个 if 块闭合之前，说明它被包住了。
-        //
-        // 不用括号配对：这一段的字符串里含有 '{' 和 '}'（注释与文案），
-        // 盲数括号会算错作用域，反而给出假的通过/失败。
-        val lines = page.lines()
-        val pickerLine = lines.indexOfFirst { it.trimStart().startsWith("ConversationPicker(") }
-        assertTrue("页面应有对话选择器", pickerLine > 0)
-
-        var depth = 0
-        for (i in 0 until pickerLine) {
-            val t = lines[i].trim()
-            if (t.startsWith("if (proactive.enabled)")) depth++
-            // item { ... } 与会话块结束都算一层收束
-            if (depth > 0 && t == "}" && lines[i].length - lines[i].trimStart().length <= 12) depth--
+        val click = page.indexOf("onClick = { conversationPickerExpanded = true }")
+        assertTrue("选择器必须能从配置页打开", click > 0)
+        val dialog = page.indexOf("if (conversationPickerExpanded)")
+        assertTrue(dialog > click && page.indexOf("conversationId = id", dialog) > dialog)
+        for (guard in Regex("""if \(proactive.enabled\) \{""").findAll(page.take(click))) {
+            // Track the actual block, excluding braces in comments and strings.
+            var depth = 0
+            val code = page.substring(guard.range.last, click)
+                .replace(Regex("//.*"), "").replace(Regex("\"[^\"]*\""), "")
+            for (c in code) {
+                if (c == '{') depth++
+                if (c == '}' && --depth == 0) break
+            }
+            assertTrue("开关关闭时配置项也应可见", depth == 0)
         }
-        assertTrue(
-            "ConversationPicker 位于第 $pickerLine 行，前面还有 $depth 个未闭合的 " +
-                "if (proactive.enabled)——开关默认关闭时它就不可见，" +
-                "这正是用户报的「能选助手、选不了对话」",
-            depth == 0,
-        )
     }
 
     @Test
@@ -228,10 +215,11 @@ class ProactiveMessageWiringTest {
         assertTrue("应使用轻量查询",
             page.contains("getRecentConversationTitles"))
         assertFalse("不应为了拿标题而全量加载消息节点",
-            page.contains("getRecentConversations(assistantIdForList"))
+            page.contains("getRecentConversations("))
         // 加载失败必须可见，不能吞成空列表——否则「坏掉」和「真的没有」长得一样
-        assertTrue("应记录加载失败", page.contains("loadFailed"))
+        assertTrue("应记录加载失败", page.contains("conversationLoadFailed = true") && page.contains("if (conversationLoadFailed)") &&
+            page.contains("R.string.proactive_conversation_load_failed"))
         assertTrue("应给 LazyColumn 高度约束", page.contains("heightIn(max = 320.dp)"))
-        assertTrue("remember 应带 key 避免切助手时残留", page.contains("remember(assistantIdForList)"))
+        assertTrue("remember 应带 key 避免切助手时残留", page.contains("remember(assistantIdForEffective)"))
     }
 }

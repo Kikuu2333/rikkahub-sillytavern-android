@@ -28,7 +28,9 @@ class StatusTableTest {
 🛡️当前防具: 【无】
 💰持有金钱: 0铜币"""
 
-        val out = convertStatusBlocksToTables(raw)
+        val english = localized(java.util.Locale.US) { convertStatusBlocksToTables(raw) }
+        assertTrue(english.contains("| Field | Value |"))
+        val out = localized(java.util.Locale.CHINA) { convertStatusBlocksToTables(raw) }
 
         assertTrue("要有表格头", out.contains("| 字段 | 值 |"))
         assertTrue("身份要在字段列", out.contains("| 🎭身份 | 转移事件幸存者（流落魔大陆的外来者） |"))
@@ -44,7 +46,7 @@ class StatusTableTest {
 ┣ 魔术: 初级 exp:0/100
 ┗ 特殊能力: 【无】"""
 
-        val out = convertStatusBlocksToTables(raw)
+        val out = localized(java.util.Locale.CHINA) { convertStatusBlocksToTables(raw) }
 
         // "🌀玩家能力:" 冒号后为空 → 字段合法但值空；后续 box 行都匹配
         assertTrue("树形行要进表格", out.contains("| ┣ 剑术 | 初级 exp:0/100 |") || out.contains("| 剑术 | 初级 exp:0/100 |"))
@@ -80,7 +82,7 @@ class StatusTableTest {
 💪🏼身体状况: 55%
 
 结尾段。"""
-        val out = convertStatusBlocksToTables(raw)
+        val out = localized(java.util.Locale.CHINA) { convertStatusBlocksToTables(raw) }
         assertTrue("前面的段落要保留", out.contains("介绍段落。"))
         assertTrue("结尾段要保留", out.contains("结尾段。"))
         assertTrue("中间要成表", out.contains("| 字段 | 值 |"))

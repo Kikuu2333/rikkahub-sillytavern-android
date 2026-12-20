@@ -53,6 +53,33 @@ class ConversationSession(
 
     // 会话保存互斥锁：后台触发源与用户操作并发"读-改-存"同一会话时序列化保存动作。
     val saveMutex = Mutex()
+    // Only initialized loads, accepted background notifications, and successful local commits
+    // advance this fence. Streaming and bridge changes may legitimately lead the durable state.
+    @Volatile
+    internal var committedStamp: String? = initial.loadedHistoryStamp
+        private set
+
+    @Synchronized
+    internal fun recordCommit(expected: String?, stamp: String) {
+        // A notification for a newer commit may already have advanced the session.
+        if (committedStamp == expected) committedStamp = stamp
+    }
+
+    @Synchronized
+    internal fun acceptAppend(saved: Conversation) {
+        val current = state.value
+        if (rescuing || !contentTrusted || current.historyOwner != id || saved.id != id || saved.historyOwner != id ||
+            saved.loadedHistoryStamp == null || saved.rescueEpoch != current.rescueEpoch ||
+            saved.messageNodes.size <= current.messageNodes.size ||
+            saved.messageNodes.subList(0, current.messageNodes.size) != current.messageNodes
+        ) return
+        _state.value = current.copy(
+            messageNodes = saved.messageNodes, updateAt = saved.updateAt,
+            messageEpoch = current.messageEpoch + 1,
+        )
+        committedStamp = saved.loadedHistoryStamp
+    }
+
     internal val messageFlush = MessageFlush()
     internal val eventReceipts = TavernReceipts()
     // Index hints are never authoritative. Validate both node and message UUIDs on use.
@@ -80,7 +107,10 @@ class ConversationSession(
             val conversation = load()
             synchronized(this) {
                 // 加载挂起期间可能已经通过保存或编辑写入了更新的状态。
-                if (!initialized) updateConversation(conversation)
+                if (!initialized) {
+                    updateConversation(conversation)
+                    committedStamp = conversation.loadedHistoryStamp
+                }
             }
         }
     }
@@ -126,6 +156,7 @@ class ConversationSession(
     fun rehydrate(conversation: Conversation) {
         if (contentTrusted || conversation.id != id || conversation.historyOwner != id) return
         _state.value = conversation.copy(messageEpoch = state.value.messageEpoch + 1)
+        committedStamp = conversation.loadedHistoryStamp
         contentTrusted = true
     }
 
