@@ -143,19 +143,43 @@ class ConversationSession(
 
     // Called with saveMutex held. No state or variable hint is published while Room can still fail.
     @Synchronized
-    internal fun prepareEdit(expected: Conversation, nodes: Set<Uuid>, change: (Conversation) -> Conversation): NativeEdit {
+    internal fun prepareEdit(
+        expected: Conversation,
+        nodes: Set<Uuid>,
+        checkpoints: List<MessageNode> = emptyList(),
+        change: (Conversation) -> Conversation,
+    ): NativeEdit {
         val before = state.value
         check(contentTrusted && !rescuing && expected.id == id && expected.rescueEpoch == before.rescueEpoch)
         val saved = materializeGreeting(change(before))
         check(saved.id == id && saved.rescueEpoch == before.rescueEpoch && saved.messageEpoch == before.messageEpoch)
-        return NativeEdit(before, saved, nodes, eventReceipts.snapshot())
+        return NativeEdit(before, saved, nodes, eventReceipts.snapshot(), checkpoints)
+    }
+
+    // Guard the interval between the final validation inside Room and publication. A bridge
+    // write to a disappearing UUID must not be accepted and subsequently acknowledged as saved.
+    private var committing: NativeEdit? = null
+
+    @Synchronized
+    internal fun reserveCommit(edit: NativeEdit): Boolean {
+        if (rescuing || committing != null || !edit.compatible(state.value)) return false
+        committing = edit
+        return true
+    }
+
+    @Synchronized
+    internal fun acceptsDuringCommit(next: Conversation) = committing?.compatible(next) != false
+
+    @Synchronized
+    internal fun releaseCommit(edit: NativeEdit) {
+        if (committing === edit) committing = null
     }
 
     @Synchronized
     internal fun publishEdit(edit: NativeEdit): Boolean {
         val live = state.value
         if (!contentTrusted || rescuing || live.id != edit.before.id || live.rescueEpoch != edit.before.rescueEpoch) return false
-        val next = materializeGreeting(edit.merge(live))
+        val next = materializeGreeting(edit.merge(live)).preserveMessageData(live, variableNodes)
         _state.value = next.copy(messageEpoch = live.messageEpoch + 1)
         initialized = true
         return true
@@ -366,8 +390,9 @@ internal class GenerationMessageTargets(initial: Conversation) {
 internal class NativeEdit(
     val before: Conversation,
     val saved: Conversation,
-    private val targets: Set<Uuid>,
+    targets: Set<Uuid>,
     val receipts: List<() -> Unit>,
+    private val checkpoints: List<MessageNode>,
 ) {
     private val old = before.messageNodes.filter { it.id in targets }.associateBy { it.id }
     private val byId = saved.messageNodes.filter { it.id in targets }.associateBy { it.id }
@@ -376,8 +401,9 @@ internal class NativeEdit(
     fun compatible(live: Conversation): Boolean {
         if (live.id != before.id || live.rescueEpoch != before.rescueEpoch) return false
         if (live === before) return true
+        val current = live.messageNodes.filter { it.id in old }.associateBy { it.id }
         return old.all { (id, prior) ->
-            val node = live.messageNodes.find { it.id == id } ?: return@all false
+            val node = current[id] ?: return@all false
             val kept = byId[id]?.messages.orEmpty().mapTo(hashSetOf()) { it.id }
             prior.messages.map { it.id } == node.messages.map { it.id } &&
                 prior.selectIndex == node.selectIndex && prior.messages.zip(node.messages).all { (a, b) ->
@@ -411,7 +437,8 @@ internal class NativeEdit(
                 .takeIf { it >= 0 } ?: node.selectIndex.coerceAtMost(messages.lastIndex))
         }
         return live.copy(
-            messageNodes = nodes,
+            messageNodes = checkpoints + nodes,
+            chatSuggestions = if (live.chatSuggestions == before.chatSuggestions) saved.chatSuggestions else live.chatSuggestions,
             config = live.config ?: saved.config,
             historyOwner = saved.historyOwner,
             speakerMap = live.speakerMap - (old.keys - nodes.map { it.id }.toSet()),
