@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor 38fe50bf0ed2f8818e9d66bd2ac0e07e438eeedd HEAD
+          git merge-base --is-ancestor a4109cea972897cfb139efb3e6fa99fbe02d4c58 HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -50,7 +50,7 @@ jobs:
       # Full arm64 compile and testDebugUnitTest are recorded separately in run 50508907792.
       - name: Verify unchanged application and JVM suite
         run: |
-          git diff --exit-code 38fe50bf0ed2f8818e9d66bd2ac0e07e438eeedd HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
+          git diff --exit-code a4109cea972897cfb139efb3e6fa99fbe02d4c58 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
             'app/src/androidTest/**/U3IntegrationTest.kt' 'app/src/androidTest/**/BackupManagerTest.kt' \
             'app/src/androidTest/**/HistoryIntegrityRoomTest.kt' 'app/src/androidTest/**/DatabaseBackupTest.kt'
       - name: Package ephemeral x86_64 debug and test APKs

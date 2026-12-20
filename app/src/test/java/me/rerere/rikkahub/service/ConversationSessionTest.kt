@@ -227,4 +227,30 @@ class ConversationSessionTest {
         assertFalse(session.publishEdit(edit))
         assertSame(base, session.state.value)
     }
+
+    @Test fun removedUuidCannotReceiveAnAcknowledgedWriteAcrossCommit() = runBlocking {
+        val original = UIMessage.assistant("old")
+        val old = MessageNode(messages = listOf(original))
+        val kept = MessageNode(messages = listOf(UIMessage.assistant("kept")))
+        val checkpoint = MessageNode(messages = listOf(UIMessage.user("summary").copy(isContextCheckpoint = true)))
+        val base = Conversation.ofId(Uuid.random()).copy(messageNodes = listOf(old, kept))
+        val session = ConversationSession(base.id, base, this, {})
+        val edit = session.prepareEdit(base, setOf(old.id), listOf(checkpoint)) {
+            it.copy(messageNodes = listOf(checkpoint, kept))
+        }
+        val conflict = base.copy(messageNodes = listOf(old.copy(messages = listOf(original.copy(mvuRevision = 5L))), kept))
+        assertTrue(session.reserveCommit(edit))
+        assertFalse(session.acceptsDuringCommit(conflict))
+        session.releaseCommit(edit)
+        assertTrue(session.acceptsDuringCommit(conflict))
+        assertSame(base, session.state.value)
+        assertTrue(session.reserveCommit(edit))
+        val appended = MessageNode(messages = listOf(UIMessage.assistant("new")))
+        val next = base.copy(messageNodes = base.messageNodes + appended)
+        assertTrue(session.acceptsDuringCommit(next))
+        session.updateConversation(next)
+        assertTrue(session.publishEdit(edit))
+        session.releaseCommit(edit)
+        assertEquals(listOf(checkpoint, kept, appended), session.state.value.messageNodes)
+    }
 }

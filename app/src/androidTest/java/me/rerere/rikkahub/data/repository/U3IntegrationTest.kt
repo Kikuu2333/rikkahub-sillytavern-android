@@ -31,6 +31,7 @@ import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.replacePrefixWithSummaries
 import me.rerere.rikkahub.data.st.runtime.TavernEvents
 import me.rerere.rikkahub.data.st.runtime.TavernInbox
 import me.rerere.rikkahub.service.ChatService
@@ -398,6 +399,44 @@ class U3IntegrationTest {
             Log.i("HD-U3A", "cancel rollback, concurrent F03, receipt order and deduplication OK")
         } finally {
             TavernEvents.host = host
+            service.removeConversationReference(id)
+        }
+    }
+
+    @Test fun shrinkFailuresDoNotPublishTruncationOrCompression() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val input = u3History(3, graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id)
+        val id = input.id
+        val key = id.toString()
+        repo.insertConversation(input)
+        service.addConversationReference(id)
+        try {
+            service.initializeConversation(id)
+            val live = service.getConversationFlow(id)
+            val original = live.value
+            val rows = db.messageNodeDao().getNodesOfConversation(key)
+            val index = db.indexed(key)
+            val shortened = original.copy(messageNodes = original.messageNodes.take(2))
+            val summary = checkNotNull(original.replacePrefixWithSummaries(original.messageNodes[1].id, listOf("checkpoint")))
+            for (change in listOf(shortened, summary)) {
+                db.failIndex { service.saveConversation(id, change, allowShrink = true, shrinkFrom = original) }
+                check(live.value == original && db.messageNodeDao().getNodesOfConversation(key) == rows)
+                check(db.indexed(key) == index)
+            }
+            service.saveConversation(id, summary, allowShrink = true, shrinkFrom = original)
+            check(live.value.messageNodes == summary.messageNodes)
+            val committed = db.messageNodeDao().getNodesOfConversation(key)
+            check(committed.map { it.messages } == summary.messageNodes.map { encodeBranches(it.messages) })
+            val failed = runCatching {
+                service.saveConversation(id, shortened, allowShrink = true, shrinkFrom = original)
+            }
+            check(failed.isFailure && live.value.messageNodes == summary.messageNodes)
+            check(committed == db.messageNodeDao().getNodesOfConversation(key))
+        } finally {
             service.removeConversationReference(id)
         }
     }

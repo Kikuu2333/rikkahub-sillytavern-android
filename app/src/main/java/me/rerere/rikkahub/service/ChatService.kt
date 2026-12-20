@@ -1198,7 +1198,7 @@ class ChatService(
                         val newConversation = conversation.copy(
                             messageNodes = conversation.messageNodes.subList(0, indexAt + 2)
                         )
-                        persistConversation(conversationId, newConversation, allowShrink = true) { saved ->
+                        persistConversation(conversationId, newConversation, allowShrink = true, shrinkFrom = conversation) { saved ->
                             if (saved.messageNodes.size < conversation.messageNodes.size) events.truncated(saved)
                         }
                         handleMessageComplete(
@@ -1211,7 +1211,7 @@ class ChatService(
                         val newConversation = conversation.copy(
                             messageNodes = conversation.messageNodes.subList(0, indexAt + 1)
                         )
-                        persistConversation(conversationId, newConversation, allowShrink = true) { saved ->
+                        persistConversation(conversationId, newConversation, allowShrink = true, shrinkFrom = conversation) { saved ->
                             if (saved.messageNodes.size < conversation.messageNodes.size) events.truncated(saved)
                         }
                         handleMessageComplete(conversationId, generationType = GenerationType.REGENERATE, events = events)
@@ -2636,18 +2636,18 @@ class ChatService(
 
         // 早期版本的行为：摘要直接替换掉被压缩的历史，压缩后第一条消息就是摘要。
         // 摘要生成期间对话可能已变化，因此按节点定位改写最新状态，而不是用调用时的快照整体覆盖。
-        val newConversation = synchronized(session) {
+        val (base, newConversation) = synchronized(session) {
             check(!session.isGenerating) { context.getString(R.string.chat_page_compress_blocked_generating) }
             val latest = session.state.value
             val updated = latest.replacePrefixWithSummaries(
                 throughNodeId = nodes[cutIndex - 1].id,
                 summaries = compressedSummaries,
             ) ?: throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
-            updated.copy(chatSuggestions = emptyList()).also { updateConversation(conversationId, it) }
+            latest to updated.copy(chatSuggestions = emptyList())
         }
 
         // 压缩本来就会让节点变少，必须放行，否则保存被防线静默拒绝
-        saveConversation(conversationId, newConversation, allowShrink = true)
+        saveConversation(conversationId, newConversation, allowShrink = true, shrinkFrom = base)
     }
 
     // 通知已迁移至 ChatNotificationManager（通过 AppEventBus 通信）
@@ -3039,6 +3039,7 @@ class ChatService(
             val change = raw.copy(conversation = raw.conversation.normalizeBranches(raw.nodes))
             if (sessionManager.get(id) !== session || !valid()) return false
             if (change.nodes.isEmpty()) return true
+            if (!session.acceptsDuringCommit(change.conversation)) return false
             session.publishMessageChange(change)
             if (notify) session.eventReceipts.stage(before, change, refreshVariables)
             if (!session.messageFlush.enqueue(change.nodes, change.content)) return true
@@ -3099,18 +3100,21 @@ class ChatService(
          * （messageNodes 为空）而导致的静默截断。
          */
         allowShrink: Boolean = false,
-    ) = persistConversation(conversationId, conversation, allowShrink) {}
+        shrinkFrom: Conversation? = null,
+    ) = persistConversation(conversationId, conversation, allowShrink, shrinkFrom) {}
 
     private suspend fun persistConversation(
         conversationId: Uuid,
         conversation: Conversation,
         allowShrink: Boolean = false,
+        shrinkFrom: Conversation? = null,
         committed: (Conversation) -> Unit,
     ) {
         require(conversation.id == conversationId)
         sessionManager.withSession(conversationId) { session ->
             session.saveMutex.withLock {
-                check(saveConversationLocked(conversationId, conversation, allowShrink, committed = { _, saved ->
+                check(allowShrink == (shrinkFrom != null))
+                check(saveConversationLocked(conversationId, conversation, allowShrink, shrinkFrom = shrinkFrom, committed = { _, saved ->
                     committed(saved)
                 })) {
                     "Conversation save rejected or snapshot expired"
@@ -3155,6 +3159,7 @@ class ChatService(
         change: ((Conversation) -> Conversation)? = null,
         committed: ((Conversation, Conversation) -> Unit)? = null,
         editNodes: Set<Uuid>? = null,
+        shrinkFrom: Conversation? = null,
     ): Boolean {
         // 防线 0（最强）：session 内容不可信就一律不写。
         //
@@ -3227,7 +3232,20 @@ class ChatService(
             val prepared = value.bindConfig(settings).fillModelSnapshots(settings).normalizeBranches()
             return if (exists) prepared else prepared.copy(historyOwner = conversationId)
         }
-        val edit = editNodes?.let { ids ->
+        val edit = if (shrinkFrom != null) {
+            // Regeneration cuts a suffix. Compression replaces a prefix with fresh checkpoints.
+            // Both are detached decisions: never apply one to a different live history.
+            val original = shrinkFrom.messageNodes.mapTo(hashSetOf()) { it.id }
+            val added = conversation.messageNodes.takeWhile { it.id !in original }
+            val retained = conversation.messageNodes.drop(added.size)
+            val removed = original - retained.map { it.id }.toSet()
+            check(added.all { it.currentMessage.isContextCheckpoint } &&
+                retained == shrinkFrom.messageNodes.filterNot { it.id in removed })
+            checkNotNull(session).prepareEdit(shrinkFrom, removed, added) { live ->
+                check(live === shrinkFrom) { "History changed before truncation" }
+                prepare(conversation)
+            }
+        } else editNodes?.let { ids ->
             checkNotNull(session).prepareEdit(conversation, ids) { live ->
                 prepare(checkNotNull(change)(live))
             }
@@ -3270,27 +3288,31 @@ class ChatService(
             // Observe cancellation until the final transaction check. Once committed, finish the
             // in-memory handoff even if the caller leaves while Room returns to this dispatcher.
             return withContext(NonCancellable) {
-                database.withTransaction {
-                    caller.ensureActive()
-                    check(sessionManager.get(conversationId) === owner)
-                    // Another writer outside the session mutex may have appended in the meantime.
-                    val disk = conversationRepo.getConversationById(conversationId)
-                    check(disk?.messageNodes == existing?.messageNodes && disk?.updateAt == existing?.updateAt) {
-                        "History changed before native edit"
+                try {
+                    database.withTransaction {
+                        caller.ensureActive()
+                        check(sessionManager.get(conversationId) === owner)
+                        // Another writer outside the session mutex may have appended in the meantime.
+                        val disk = conversationRepo.getConversationById(conversationId)
+                        check(disk?.messageNodes == existing?.messageNodes && disk?.updateAt == existing?.updateAt) {
+                            "History changed before native edit"
+                        }
+                        write()
+                        synchronized(owner) {
+                            check(sessionManager.get(conversationId) === owner && owner.contentTrusted &&
+                                owner.reserveCommit(edit)) { "Concurrent edit, please retry" }
+                        }
+                        caller.ensureActive()
                     }
-                    write()
                     synchronized(owner) {
-                        check(sessionManager.get(conversationId) === owner && owner.contentTrusted &&
-                            edit.compatible(owner.state.value)) { "Concurrent edit, please retry" }
+                        if (sessionManager.get(conversationId) !== owner || !owner.publishEdit(edit)) {
+                            Log.w(TAG, "Native edit committed after session expired")
+                            return@withContext true
+                        }
+                        owner.eventReceipts.committed(edit.receipts)
                     }
-                    caller.ensureActive()
-                }
-                synchronized(owner) {
-                    if (sessionManager.get(conversationId) !== owner || !owner.publishEdit(edit)) {
-                        Log.w(TAG, "Native edit committed after session expired")
-                        return@withContext true
-                    }
-                    owner.eventReceipts.committed(edit.receipts)
+                } finally {
+                    owner.releaseCommit(edit)
                 }
                 committed?.invoke(edit.before, toSave)
                 dispatchNextQueuedMessage(conversationId)
