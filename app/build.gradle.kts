@@ -56,6 +56,16 @@ if (enableFirebase) {
     apply(plugin = "com.google.gms.google-services")
     apply(plugin = "com.google.firebase.crashlytics")
 }
+// Dedicated unsigned CI output. The pinned test signer runs after Gradle exits.
+val hdU3b = providers.gradleProperty("hdU3bRelease").orNull == "true"
+if (hdU3b) {
+    check(System.getenv("GITHUB_REF") == "refs/heads/test/hd-u3b-release" &&
+        System.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch" &&
+        gradle.startParameter.taskNames == listOf(":app:assembleRelease")) {
+        "HD-U3B is restricted to the dedicated manual Release job"
+    }
+}
+
 // Python 引擎配置 — Chaquopy 新 DSL
 chaquopy {
     defaultConfig {
@@ -301,7 +311,12 @@ android {
     }
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            if (hdU3b) {
+                applicationIdSuffix = ".debug"
+                signingConfig = null
+            } else {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 // 前端卡宿主桥走 WebView 反射，R8 看不见调用方，
@@ -337,6 +352,9 @@ android {
         }
     }
     sourceSets {
+        if (hdU3b) {
+            getByName("release").res.srcDir("build/hd-p1/res")
+        }
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
     androidResources {
