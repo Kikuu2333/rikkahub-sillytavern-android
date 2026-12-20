@@ -363,6 +363,26 @@ class U3PerformanceTest {
                     check(db.messageNodeDao().updateBranchData(id.toString(), n.id.toString(), encodeBranches(n.messages)) == 1)
                 }
             }
+            // Separate from the cold write. A new repository on this database has no prior proof.
+            val fresh = db.u3Repository(scope)
+            val openStart = System.nanoTime()
+            val readLast = when (impl) {
+                "P2H" -> old.getConversationById(id)
+                // Nested reads keep U2.2's original strict full reader without proof publication.
+                "U22" -> db.withTransaction { fresh.getConversationById(id) }
+                else -> fresh.getConversationById(id)
+            }!!.messageNodes.last()
+            val openUs = micros(openStart)
+            check(readLast == input.messageNodes.last())
+            val changed = listOf(mutate(readLast, 501))
+            val afterRead = System.nanoTime()
+            if (impl == "U23") fresh.saveBranchData(id, changed, 0) else save(changed)
+            val postReadUs = micros(afterRead)
+            if (impl == "U23") check(fresh.lastScan!!.hits == count && fresh.lastScan!!.decoded == 0)
+            log("$tag openUs=$openUs postReadUs=$postReadUs postReadHits=${fresh.lastScan?.hits ?: 0}")
+            check(db.messageNodeDao().getNodesOfConversationPaged(id.toString(), 1, count - 1)
+                .single().messages == encodeBranches(changed.single().messages))
+            check(db.messageNodeDao().updateBranchData(id.toString(), readLast.id.toString(), encodeBranches(readLast.messages)) == 1)
             val settings = GlobalContext.get().get<SettingsStore>().awaitLoaded()
             val owner = ConversationSession(id, input.copy(historyOwner = id), scope, {})
             val fts = MessageFtsManager(db)
@@ -406,7 +426,7 @@ class U3PerformanceTest {
                         }
                         val witness = if (impl == "U23") repo.editBaseline(id, 0) else null
                         if (impl == "P2H") check(old.getConversationById(id)!!.messageNodes == before.messageNodes)
-                        if (impl == "U22") check(repo.getConversationById(id)!!.messageNodes == before.messageNodes)
+                        if (impl == "U22") db.withTransaction { check(repo.getConversationById(id)!!.messageNodes == before.messageNodes) }
                         val read = micros(started)
                         var prepUs = 0L
                         fun change(live: Conversation): Conversation {

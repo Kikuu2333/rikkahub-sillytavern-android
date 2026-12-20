@@ -6,6 +6,10 @@ import androidx.paging.PagingData
 import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -276,12 +280,29 @@ class ConversationRepository(
             }
         }
 
-    suspend fun getConversationById(uuid: Uuid): Conversation? = database.withTransaction {
-        val entity = conversationDAO.getConversationById(uuid.toString())
-        if (entity != null) {
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes).copy(historyOwner = uuid, rescueEpoch = epoch(uuid))
-        } else null
+    suspend fun getConversationById(uuid: Uuid): Conversation? {
+        val nested = database.isOpen && database.inTransaction()
+        var verified: HistoryProof? = null
+        val result = database.withTransaction {
+            val entity = conversationDAO.getConversationById(uuid.toString()) ?: return@withTransaction null
+            val generation = epoch(uuid)
+            val nodes = if (nested) {
+                // Rescue and background transactions cannot publish a proof before their commit.
+                loadMessageNodes(entity.id)
+            } else {
+                val favorites = favoriteDAO.getFavoriteNodeIdsOfConversation(entity.id)
+                    .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }.toSet()
+                val result = mutableListOf<MessageNode>()
+                val scan = HistoryScan(uuid, generation, null) { node ->
+                    result.add(node.copy(isFavorite = node.id in favorites))
+                }
+                verified = verifyRows(uuid, generation, scan)
+                result
+            }
+            conversationEntityToConversation(entity, nodes).copy(historyOwner = uuid, rescueEpoch = generation)
+        }
+        verified?.let { if (epoch(uuid) == it.epoch) proof = it.bounded() }
+        return result
     }
 
     suspend fun existsConversationById(uuid: Uuid): Boolean {
@@ -324,27 +345,35 @@ class ConversationRepository(
     @Volatile private var proof: HistoryProof? = null
     internal val lastScan get() = proof?.stats
 
-    private suspend fun verifyRows(chat: Uuid, expectedEpoch: Long, scan: HistoryScan): HistoryProof {
+    private suspend fun verifyRows(chat: Uuid, expectedEpoch: Long, scan: HistoryScan): HistoryProof = coroutineScope {
         checkEpoch(chat, expectedEpoch)
         val key = chat.toString()
         val count = checkedHistory(key, 0, null) { messageNodeDAO.countNodesOfConversation(key) }
         var limit = 64
-        while (scan.position < count) {
-            val start = scan.position
+        var start = 0
+        var worker: Deferred<Unit>? = null
+        while (start < count) {
             val size = minOf(limit, count - start)
             val page = checkedHistory(key, start, null) {
                 messageNodeDAO.historyPage(key, size, start).also { require(it.size == size) }
             }
-            for (row in page) scan.read(row)
-            // Keep subsequent large pages near a single CursorWindow.
+            // At most one CPU task and one incoming page. Only this coroutine may touch Room.
+            // Always join the previous validator before touching the digest or UUID sets again.
+            worker?.await()
+            start += size
             if (page.first().payload.size > 24 * 1024) limit = 8
+            if (limit == 8 && start < count) {
+                worker = async(Dispatchers.Default) { for (row in page) scan.read(row) }
+            } else {
+                for (row in page) scan.read(row)
+            }
         }
-        return scan.finish(count)
+        scan.finish(count)
     }
 
     // Caller holds the session save mutex. Never reinsert a deleted node by index.
     internal suspend fun saveBranchData(chat: Uuid, nodes: List<MessageNode>, expectedEpoch: Long) {
-        val nested = database.inTransaction()
+        val nested = database.isOpen && database.inTransaction()
         val verified = database.withTransaction {
             val scan = HistoryScan(chat, expectedEpoch, proof)
             val snapshot = verifyRows(chat, expectedEpoch, scan)
@@ -371,7 +400,7 @@ class ConversationRepository(
     }
 
     internal suspend fun editBaseline(id: Uuid, expectedEpoch: Long): EditBaseline {
-        val nested = database.inTransaction()
+        val nested = database.isOpen && database.inTransaction()
         val baseline = database.withTransaction {
             val key = id.toString()
             val entity = checkNotNull(conversationDAO.getConversationById(key))

@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor f70fc356d7c7ed6d2abd6f83e0f616df4eb932fb HEAD
+          git merge-base --is-ancestor 3943832da4f19c0cf61bc951adc7acc05ddcab0a HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -50,7 +50,7 @@ jobs:
       # Full arm64 compile and testDebugUnitTest are recorded separately in run 50508907792.
       - name: Verify unchanged application and JVM suite
         run: |
-          git diff --exit-code f70fc356d7c7ed6d2abd6f83e0f616df4eb932fb HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
+          git diff --exit-code 3943832da4f19c0cf61bc951adc7acc05ddcab0a HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
             'app/src/androidTest/**/U3IntegrationTest.kt' 'app/src/androidTest/**/BackupManagerTest.kt' \
             'app/src/androidTest/**/HistoryIntegrityRoomTest.kt' 'app/src/androidTest/**/DatabaseBackupTest.kt'
           file=app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt

@@ -117,7 +117,17 @@ internal class HistoryProof(
 
 // No database flags or inferred dirty sets. Check every row, every time, in the caller's transaction.
 // References to old proofs are retained only on exact structural and byte-digest matches.
-internal class HistoryScan(val chat: Uuid, val epoch: Long, previous: HistoryProof?) {
+internal class HistoryScan(
+    val chat: Uuid,
+    val epoch: Long,
+    previous: HistoryProof?,
+    private val collect: ((MessageNode) -> Unit)? = null,
+) {
+    init {
+        // A full reader always decodes every row. A proof cannot supply message content.
+        require(collect == null || previous == null)
+    }
+
     private val prior = previous?.takeIf { it.chat == chat && it.epoch == epoch }
     private val sequence = NodeSequence(chat.toString())
     private val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -143,6 +153,7 @@ internal class HistoryScan(val chat: Uuid, val epoch: Long, previous: HistoryPro
             if (old != null) changed++
             val node = sequence.read(row.id, position, row.payload.decodeToString(throwOnInvalidSequence = true),
                 row.selected.toInt())
+            collect?.invoke(node)
             rows.add(RowProof(row.id, node.id, node.selectIndex, hash, node.messages.map { it.id },
                 node.messages.singleOrNull()?.pendingGreetingNode == node.id))
         }
@@ -175,8 +186,10 @@ internal class EditBaseline(
             val prior = proof.rows[index]
             val node = value.messageNodes[index]
             if (prior.rawId != node.id.toString()) eligible = false
+            // normalizeBranches has already replaced unpaired surrogates. Use the platform's
+            // UTF-8 encoder for this canonical output only. Input digests always use raw BLOBs.
             if (eligible && (prior.selected != node.selectIndex ||
-                    !prior.digest.contentEquals(digest.digest(encoded.encodeToByteArray(throwOnInvalidSequence = true))))) {
+                    !prior.digest.contentEquals(digest.digest(encoded.toByteArray(Charsets.UTF_8))))) {
                 characters += encoded.length
                 if (characters > 2_000_000L) eligible = false else patches[index] = encoded
             }

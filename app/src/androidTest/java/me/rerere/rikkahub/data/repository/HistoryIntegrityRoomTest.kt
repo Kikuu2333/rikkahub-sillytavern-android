@@ -203,8 +203,9 @@ class HistoryIntegrityRoomTest {
                 suspend fun save() = repo.saveBranchData(id, listOf(target), 0)
                 repo.insertConversation(input)
                 val rows = dao.getNodesOfConversation(key)
-                val initial = checkNotNull(repo.getConversationById(id))
                 save()
+                check(repo.lastScan!!.decoded == 67 && dao.getNodesOfConversation(key) == rows)
+                val initial = checkNotNull(repo.getConversationById(id))
                 check(repo.lastScan!!.decoded == 67)
                 save()
                 check(repo.lastScan!!.hits == 67 && dao.getNodesOfConversation(key) == rows)
@@ -219,6 +220,14 @@ class HistoryIntegrityRoomTest {
                     reject()
                 }
                 fault = ""
+                val huge = rows.first().copy(messages = rows.first().messages.replaceFirst("indexed", "z".repeat(32768)))
+                dao.update(huge)
+                dao.update(rows[1].copy(messages = "["))
+                reject()
+                dao.update(rows[1])
+                save()
+                check(dao.getNodesOfConversation(key) == listOf(huge) + rows.drop(1))
+                dao.update(rows.first())
                 val row = rows[64]
                 for (bad in listOf(row.copy(messages = row.messages.dropLast(1) + "!"),
                     row.copy(messages = rows[1].messages), row.copy(selectIndex = 2),
@@ -236,7 +245,7 @@ class HistoryIntegrityRoomTest {
                 val witness = repo.editBaseline(id, 0)
                 withDatabase(file) { second ->
                     second.messageNodeDao().update(changed)
-                    check(checkNotNull(repo.getConversationById(id)).updateAt == initial.updateAt)
+                    check(checkNotNull(second.u3Repository(scope).getConversationById(id)).updateAt == initial.updateAt)
                     val before = dao.getNodesOfConversation(key)
                     check(before == rows.toMutableList().apply { set(64, changed) })
                     check(runCatching {
