@@ -56,6 +56,7 @@ fi
 if [[ "${1:-}" == u23 ]]; then
   suites=(repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest repository.U3IntegrationTest repository.U3PerformanceTest)
 fi
+if [[ "${1:-}" == window ]]; then suites=(repository.U3IntegrationTest); fi
 for suite in "${suites[@]}"; do
   echo "=== $suite ==="
   adb logcat -c

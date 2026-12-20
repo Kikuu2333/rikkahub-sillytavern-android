@@ -440,4 +440,88 @@ class U3IntegrationTest {
             service.removeConversationReference(id)
         }
     }
+
+    @Test fun committedBeforeNotificationCannotBeOverwritten() = runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val graph = GlobalContext.get()
+        val service = graph.get<ChatService>()
+        val repo = graph.get<ConversationRepository>()
+        val db = graph.get<AppDatabase>()
+        val assistant = graph.get<SettingsStore>().awaitLoaded().getCurrentAssistant().id
+        val host = TavernEvents.host
+        val unsafe = mutableListOf<String>()
+        for (kind in listOf("appendSwipe", "appendEdit", "appendDelete", "variable", "branch", "selection")) {
+            val input = u3History(2, assistant)
+            val id = input.id
+            val key = id.toString()
+            val inbox = TavernInbox(key) {}
+            val token = inbox.open()
+            repo.insertConversation(input)
+            service.addConversationReference(id)
+            try {
+                service.initializeConversation(id)
+                val live = service.getConversationFlow(id)
+                val initial = live.value
+                val first = initial.messageNodes.first()
+                val base = checkNotNull(repo.getConversationById(id))
+                val other = base.messageNodes.last()
+                val extra = UIMessage.assistant("external indexed").copy(mvuData = """{"revision":99}""")
+                val appended = when (kind) {
+                    "variable" -> {
+                        repo.saveBranchData(id, listOf(other.copy(messages = other.messages.map {
+                            it.copy(mvuData = extra.mvuData)
+                        })), base.rescueEpoch)
+                        null
+                    }
+                    "branch", "selection" -> {
+                        val changed = if (kind == "branch") other.copy(messages = other.messages + extra)
+                            else other.copy(selectIndex = 0)
+                        repo.updateConversation(base.copy(messageNodes = base.messageNodes.dropLast(1) + changed))
+                        null
+                    }
+                    else -> checkNotNull(repo.updateIfUnchanged(base, base.messageNodes +
+                        MessageNode(messages = listOf(extra), selectIndex = 0)))
+                }
+                // Hold the notification. Only the committed database is current at this point.
+                val rows = db.messageNodeDao().getNodesOfConversation(key)
+                val index = db.indexed(key)
+                check(initial == live.value && rows.last().messages != encodeBranches(other.messages) ||
+                    initial == live.value && kind == "selection" && rows.last().selectIndex == 0)
+                if (appended != null) check(rows.size == 3 && index.any { it.first == extra.id.toString() })
+                TavernEvents.host = inbox
+                suspend fun act() {
+                    when (kind) {
+                        "appendEdit" -> service.editMessage(id, first.currentMessage.id, listOf(UIMessagePart.Text("edited")))
+                        "appendDelete" -> service.deleteMessages(id, first.messages.map { it.id })
+                        else -> service.selectMessageBranch(id, first.id, first.messages[1].id)
+                    }
+                }
+                val failure = runCatching { act() }.exceptionOrNull()
+                val saved = db.messageNodeDao().getNodesOfConversation(key)
+                val indexed = db.indexed(key) == index
+                val silent = inbox.take(token) == "null"
+                Log.i("HD-U3A", "window=$kind rejected=${failure != null} rows=${rows.size}->${saved.size} " +
+                    "raw=${saved == rows} fts=$indexed silent=$silent live=${initial == live.value}")
+                if (failure == null || saved != rows || !indexed || !silent || initial != live.value) {
+                    unsafe.add(kind)
+                    continue
+                }
+                if (appended != null) {
+                    service.publishConversationUpdate(appended)
+                    check(live.value.messageNodes == appended.messageNodes)
+                    act()
+                    val retried = db.messageNodeDao().getNodesOfConversation(key)
+                    val offset = if (kind == "appendDelete") 1 else 0
+                    check(retried.size == rows.size - offset)
+                    check(retried.takeLast(2) == rows.takeLast(2).map { it.copy(nodeIndex = it.nodeIndex - offset) })
+                    check(db.indexed(key).any { it.first == extra.id.toString() })
+                    check(inbox.take(token) != "null")
+                }
+            } finally {
+                TavernEvents.host = host
+                service.removeConversationReference(id)
+            }
+        }
+        check(unsafe.isEmpty()) { "Stale writes: $unsafe" }
+    }
 }
