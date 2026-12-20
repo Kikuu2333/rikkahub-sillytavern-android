@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor a4109cea972897cfb139efb3e6fa99fbe02d4c58 HEAD
+          git merge-base --is-ancestor f70fc356d7c7ed6d2abd6f83e0f616df4eb932fb HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -50,9 +50,15 @@ jobs:
       # Full arm64 compile and testDebugUnitTest are recorded separately in run 50508907792.
       - name: Verify unchanged application and JVM suite
         run: |
-          git diff --exit-code a4109cea972897cfb139efb3e6fa99fbe02d4c58 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
+          git diff --exit-code f70fc356d7c7ed6d2abd6f83e0f616df4eb932fb HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
             'app/src/androidTest/**/U3IntegrationTest.kt' 'app/src/androidTest/**/BackupManagerTest.kt' \
             'app/src/androidTest/**/HistoryIntegrityRoomTest.kt' 'app/src/androidTest/**/DatabaseBackupTest.kt'
+          file=app/src/main/java/me/rerere/rikkahub/data/repository/ConversationRepository.kt
+          for sha in 13b315e61c533502fc975d476d227d34030471ef a540b2b8729322b461e8970d68a93dd95b2b3fa9; do
+            git show "$sha:$file" | sed -n '/internal suspend fun saveBranchData/,/^    }/p'
+          done > "$RUNNER_TEMP/reference"
+          sed -n '/internal suspend fun saveBranchData/,/^    }/p' app/src/androidTest/java/me/rerere/rikkahub/data/repository/U3PerformanceTest.kt |
+            diff "$RUNNER_TEMP/reference" -
       - name: Package ephemeral x86_64 debug and test APKs
         id: packages
         run: |
@@ -73,7 +79,7 @@ jobs:
         if: always() && steps.packages.outcome == 'success'
         timeout-minutes: 26
         run: |
-          bash tools/hd-u3a/emulator.sh u22
+          bash tools/hd-u3a/emulator.sh u23
       - name: Source and schema check
         if: always()
         run: git diff --exit-code -- app/src/main app/schemas

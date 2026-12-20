@@ -17,14 +17,15 @@ suspend fun benchmark(root: String) {
             }, selectIndex = i % 3)
         })
         val old = P2H(db, chat)
+        val baseline = U22(db, chat)
         val current = Candidate(db, chat)
         old.updateConversation(chat)
         for (batch in listOf(1,10)) {
-            val times = List(2) { mutableListOf<Long>() }
-            val costs = List(2) { mutableListOf<Long>() }
-            val counts = IntArray(2)
+            val times = List(3) { mutableListOf<Long>() }
+            val costs = List(3) { mutableListOf<Long>() }
+            val counts = IntArray(3)
             repeat(7) { round ->
-                for (k in listOf(round % 2, 1 - round % 2)) {
+                for (k in (0..2).map { (round + it) % 3 }) {
                     val changed = chat.messageNodes.takeLast(batch).map { node ->
                         node.copy(messages = node.messages.mapIndexed { i, msg ->
                             if (i == node.selectIndex) msg.copy(mvuData = """{"value":"$variable","r":$round,"k":$k}""") else msg
@@ -33,7 +34,7 @@ suspend fun benchmark(root: String) {
                     db.reads = 0
                     val startBytes = bean.getThreadAllocatedBytes(tid)
                     val start = System.nanoTime()
-                    if (k == 0) old.saveBranchData(chat.id, changed) else current.saveBranchData(chat.id, changed, chat.rescueEpoch)
+                    if (k == 0) old.saveBranchData(chat.id, changed) else if (k == 1) baseline.saveBranchData(chat.id, changed, 0) else current.saveBranchData(chat.id, changed, chat.rescueEpoch)
                     val elapsed = System.nanoTime() - start
                     val allocated = bean.getThreadAllocatedBytes(tid) - startBytes
                     check(Thread.currentThread().id == tid)
@@ -44,7 +45,7 @@ suspend fun benchmark(root: String) {
                     }
                 }
             }
-            for (k in 0..1) println("$size $batch ${listOf("P2H","U21")[k]} rows=${counts[k]} " +
+            for (k in 0..2) println("$size $batch ${listOf("P2H","U22","U23")[k]} rows=${counts[k]} " +
                 "ms=${times[k].sorted()[2]/1e6} MiB=${costs[k].sorted()[2]/1048576.0}")
         }
     }

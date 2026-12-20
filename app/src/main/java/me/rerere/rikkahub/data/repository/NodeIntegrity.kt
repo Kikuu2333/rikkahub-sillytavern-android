@@ -61,6 +61,15 @@ internal class NodeSequence(private val chat: String) {
         position++
     }
 
+    fun containsMessage(id: Uuid) = id in messages
+
+    // Reused evidence must still participate in this transaction's global uniqueness checks.
+    fun acceptProof(row: RowProof) {
+        require(nodes.add(row.id) && row.selected in row.branches.indices)
+        row.branches.forEach { require(messages.add(it)) }
+        position++
+    }
+
     fun read(id: String, index: Int, data: String, selected: Int): MessageNode =
         checkedHistory(chat, position, id) {
             require(index == position)
@@ -74,8 +83,116 @@ internal class NodeSequence(private val chat: String) {
     }
 }
 
+// CAST AS BLOB preserves the SQLite bytes before Cursor.getString can replace malformed UTF-8.
+class HistoryRow(
+    val id: String,
+    val owner: String,
+    val position: Long,
+    val selected: Long,
+    val payload: ByteArray,
+    val validTypes: Int,
+)
+
+internal class RowProof(
+    val rawId: String,
+    val id: Uuid,
+    val selected: Int,
+    val digest: ByteArray,
+    val branches: List<Uuid>,
+    val greeting: Boolean,
+)
+
+internal data class ScanStats(val rows: Int, val bytes: Long, val hits: Int, val changed: Int) {
+    val decoded get() = rows - hits
+}
+
+internal class HistoryProof(
+    val chat: Uuid,
+    val epoch: Long,
+    val rows: List<RowProof>,
+    val stats: ScanStats,
+) {
+    fun bounded() = takeIf { rows.size <= 4096 && rows.sumOf { it.branches.size.toLong() } <= 16384L }
+}
+
+// No database flags or inferred dirty sets. Check every row, every time, in the caller's transaction.
+// References to old proofs are retained only on exact structural and byte-digest matches.
+internal class HistoryScan(val chat: Uuid, val epoch: Long, previous: HistoryProof?) {
+    private val prior = previous?.takeIf { it.chat == chat && it.epoch == epoch }
+    private val sequence = NodeSequence(chat.toString())
+    private val digest = java.security.MessageDigest.getInstance("SHA-256")
+    private val rows = mutableListOf<RowProof>()
+    private var bytes = 0L
+    private var hits = 0
+    private var changed = 0
+    val position get() = sequence.position
+    fun containsMessage(id: Uuid) = sequence.containsMessage(id)
+
+    fun read(row: HistoryRow) = checkedHistory(chat.toString(), position, row.id) {
+        require(row.validTypes == 1 && row.owner == chat.toString() && row.position == position.toLong())
+        require(row.selected in 0L..Int.MAX_VALUE.toLong())
+        val hash = digest.digest(row.payload)
+        bytes += row.payload.size
+        val old = prior?.rows?.getOrNull(position)
+        if (old != null && old.rawId == row.id && old.selected.toLong() == row.selected &&
+            old.digest.contentEquals(hash)) {
+            sequence.acceptProof(old)
+            rows.add(old)
+            hits++
+        } else {
+            if (old != null) changed++
+            val node = sequence.read(row.id, position, row.payload.decodeToString(throwOnInvalidSequence = true),
+                row.selected.toInt())
+            rows.add(RowProof(row.id, node.id, node.selectIndex, hash, node.messages.map { it.id },
+                node.messages.singleOrNull()?.pendingGreetingNode == node.id))
+        }
+    }
+
+    fun finish(count: Int): HistoryProof {
+        sequence.finish(count)
+        return HistoryProof(chat, epoch, rows, ScanStats(position, bytes, hits, changed))
+    }
+}
+
+internal class EditBaseline(
+    val metadata: Conversation,
+    val favorites: Set<String>,
+    val proof: HistoryProof,
+) {
+    // Single edit, not part of the reusable proof. Produce the write set while normalization
+    // already has the serialized value. Reordering, materialized greetings and large rewrites
+    // fall back to the existing full replacement.
+    private var prepared: List<MessageNode>? = null
+    private val patches = mutableMapOf<Int, String>()
+
+    fun prepare(value: Conversation): Conversation {
+        check(prepared == null)
+        if (value.messageNodes.size != proof.rows.size) return value.normalizeBranches()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var eligible = true
+        var characters = 0L
+        val normalized = value.normalizeBranches { index, encoded ->
+            val prior = proof.rows[index]
+            val node = value.messageNodes[index]
+            if (prior.rawId != node.id.toString()) eligible = false
+            if (eligible && (prior.selected != node.selectIndex ||
+                    !prior.digest.contentEquals(digest.digest(encoded.encodeToByteArray(throwOnInvalidSequence = true))))) {
+                characters += encoded.length
+                if (characters > 2_000_000L) eligible = false else patches[index] = encoded
+            }
+        }
+        if (eligible) prepared = normalized.messageNodes else patches.clear()
+        return normalized
+    }
+
+    fun changesFor(nodes: List<MessageNode>): Map<Int, String>? = patches.takeIf { nodes === prepared }
+}
+
 // Normalize only at a save boundary, never on every streaming chunk.
-internal fun Conversation.normalizeBranches(changed: Set<Uuid>? = null): Conversation {
+internal fun Conversation.normalizeBranches(
+    changed: Set<Uuid>? = null,
+    encoded: ((Int, String) -> Unit)? = null,
+): Conversation {
     var result: MutableList<MessageNode>? = null
     messageNodes.forEachIndexed { index, node ->
         if (changed != null && node.id !in changed) return@forEachIndexed
@@ -87,7 +204,8 @@ internal fun Conversation.normalizeBranches(changed: Set<Uuid>? = null): Convers
             }
             val list = result ?: messageNodes.toMutableList().also { result = it }
             list[index] = node.copy(messages = normalized)
-        }
+            encoded?.invoke(index, encodeBranches(normalized))
+        } else encoded?.invoke(index, safe)
     }
     return result?.let { copy(messageNodes = it) } ?: this
 }

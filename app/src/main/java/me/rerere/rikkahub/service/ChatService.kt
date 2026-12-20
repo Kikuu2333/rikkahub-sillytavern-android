@@ -1761,9 +1761,7 @@ class ChatService(
             }.collect { chunk ->
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        synchronized(session) {
-                            session.updateConversation(targets.merge(session.state.value, chunk.messages))
-                        }
+                        session.publishChunk(targets, chunk.messages)
 
                         // 前台时停止前台 Service（用户切回来了）
                         if (isForeground.value) {
@@ -3196,7 +3194,10 @@ class ChatService(
 
         // 防「把对话改属主」：已有会话的 assistantId 绝不该被一次保存改掉
         // （后台触发时的空会话曾导致全部对话被改属主、消息被清空）。
-        val existing = if (exists) conversationRepo.getConversationById(conversation.id) else null
+        val baseline = if (exists && (editNodes != null || shrinkFrom != null)) {
+            conversationRepo.editBaseline(conversationId, conversation.rescueEpoch)
+        } else null
+        val existing = baseline?.metadata ?: if (exists) conversationRepo.getConversationById(conversation.id) else null
         if (existing != null) {
             if (existing.assistantId != conversation.assistantId) {
                 Log.e(
@@ -3229,7 +3230,8 @@ class ChatService(
         // 会话落库即视为开始，此时把助手的配置固定到会话上
         val settings = settingsStore.awaitLoaded()
         fun prepare(value: Conversation): Conversation {
-            val prepared = value.bindConfig(settings).fillModelSnapshots(settings).normalizeBranches()
+            val bound = value.bindConfig(settings).fillModelSnapshots(settings)
+            val prepared = baseline?.prepare(bound) ?: bound.normalizeBranches()
             return if (exists) prepared else prepared.copy(historyOwner = conversationId)
         }
         val edit = if (shrinkFrom != null) {
@@ -3292,12 +3294,12 @@ class ChatService(
                     database.withTransaction {
                         caller.ensureActive()
                         check(sessionManager.get(conversationId) === owner)
-                        // Another writer outside the session mutex may have appended in the meantime.
-                        val disk = conversationRepo.getConversationById(conversationId)
-                        check(disk?.messageNodes == existing?.messageNodes && disk?.updateAt == existing?.updateAt) {
-                            "History changed before native edit"
+                        if (baseline != null) {
+                            conversationRepo.updateNativeEdit(toSave, baseline, allowShrink)
+                        } else {
+                            check(!conversationRepo.existsConversationById(conversationId))
+                            write()
                         }
-                        write()
                         synchronized(owner) {
                             check(sessionManager.get(conversationId) === owner && owner.contentTrusted &&
                                 owner.reserveCommit(edit)) { "Concurrent edit, please retry" }

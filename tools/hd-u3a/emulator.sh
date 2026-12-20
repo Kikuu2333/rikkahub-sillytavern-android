@@ -53,14 +53,21 @@ fi
 if [[ "${1:-}" == u22 ]]; then
   suites=(repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest repository.U3IntegrationTest)
 fi
+if [[ "${1:-}" == u23 ]]; then
+  suites=(repository.HistoryIntegrityRoomTest sync.DatabaseBackupTest sync.BackupManagerTest repository.U3IntegrationTest repository.U3PerformanceTest)
+fi
 for suite in "${suites[@]}"; do
   echo "=== $suite ==="
   adb logcat -c
   log="$RUNNER_TEMP/$suite.log"
-  if ! timeout 600 adb shell am instrument -w -r -e u3a fresh-avd -e class "me.rerere.rikkahub.data.$suite" "$runner" | tee "$log"; then
+  adb logcat -v brief -s HD-U3A:I AndroidRuntime:E libc:F > "$log.events" &
+  recorder=$!
+  if ! timeout 1150 adb shell am instrument -w -r -e u3a fresh-avd -e class "me.rerere.rikkahub.data.$suite" "$runner" | tee "$log"; then
     failed=1
   fi
-  adb logcat -d -v brief -s HD-U3A:I AndroidRuntime:E libc:F | tail -130
+  kill "$recorder" || true
+  wait "$recorder" || true
+  cat "$log.events"
   if ! grep -Eq 'OK \([1-9][0-9]* tests?\)' "$log" || grep -Eq 'INSTRUMENTATION_FAILED|FAILURES!!!|Process crashed|INSTRUMENTATION_STATUS_CODE: -' "$log"; then
     failed=1
   fi
