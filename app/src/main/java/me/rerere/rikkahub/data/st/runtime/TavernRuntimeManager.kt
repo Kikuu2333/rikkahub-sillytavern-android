@@ -3155,6 +3155,13 @@ object TavernRuntimeManager {
                     }
                 }
             }
+            endpoint.injections.settled = { id, committed ->
+                mainHandler.post {
+                    if (hooks(key) === endpoint) {
+                        runCatching { view.evaluateJavascript("window.__rikkaInjectionSettled?.('$id',$committed)", null) }
+                    }
+                }
+            }
             endpoint.injections.release = { tokens ->
                 mainHandler.post {
                     if (hooks(key) === endpoint) {

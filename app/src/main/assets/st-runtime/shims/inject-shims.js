@@ -8,6 +8,22 @@ export function uninjectPrompts(...args) { return (main?.uninjectPrompts ?? unav
 export function installInjections(bus, bridge, getRun, current) {
     const event = 'GENERATION_AFTER_COMMANDS';
     const callbacks = new Map();
+    // Mirror writes stay private until the host applies the entire batch.
+    // A later immediate edit takes precedence over an in-flight reply.
+    const pending = new Map();
+    function mirror(key, write) {
+        const lane = getRun()?.injectionWindow;
+        if (lane) lane.mirrors.set(key, write);
+        else {
+            for (const changes of pending.values()) changes.delete(key);
+            write();
+        }
+    }
+    function settle(id, committed) {
+        const changes = pending.get(id);
+        pending.delete(id);
+        if (changes && committed) for (const write of changes.values()) write();
+    }
     // One JS realm, even when activeRun changes. An outstanding listener may
     // still resolve a bare global through the new window. Fail closed until it settles.
     let windowOwner = null;
@@ -128,7 +144,7 @@ export function installInjections(bus, bridge, getRun, current) {
             bridge('completeInjection', key, id, '[]');
             return true;
         }
-        const lane = { edits: [], active: () => !request.filters && !!read() };
+        const lane = { edits: [], mirrors: new Map(), active: () => !request.filters && !!read() };
         windowOwner = run;
         run.injectionWindow = lane;
         void (async () => {
@@ -160,11 +176,16 @@ export function installInjections(bus, bridge, getRun, current) {
                 windowOwner = null;
                 run.injectionWindow = null;
                 const open = read();
+                if (open && reply && lane.mirrors.size) {
+                    if (pending.size >= 16) pending.delete(pending.keys().next().value);
+                    pending.set(id, lane.mirrors);
+                }
                 const accepted = open && bridge('completeInjection', key, id, reply);
+                if (!accepted) pending.delete(id);
                 if (!accepted || !reply) release(lane.edits.filter(row => row.hasFilter).map(row => row.token));
             }
         })();
         return true;
     }
-    return { publish, bind, start, release };
+    return { publish, bind, start, release, mirror, settle, reset: () => pending.clear() };
 }

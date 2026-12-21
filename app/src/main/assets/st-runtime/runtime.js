@@ -1917,7 +1917,13 @@ const stCtx = {
                 }]);
             }
             // A denied late filter must not mutate the compatibility mirror either.
-            stCtx.extensionPrompts[k] = { value: val, position: position, depth: depth, scan: !!scan, role: role };
+            injections.mirror(k, () => {
+                Object.defineProperty(stCtx.extensionPrompts, k, {
+                    configurable: true, enumerable: true, writable: true,
+                    value: { value: val, position, depth, scan: !!scan, role, filter },
+                });
+                mirroredKeys.add(k);
+            });
         } catch (_e) { /* noop */ }
     },
     updateChatMetadata: (patch) => {
@@ -2788,11 +2794,20 @@ const generationHooks = installGenerationHooks(eventSource, event_types, callBri
 window.__rikkaRunGenerationHooks = generationHooks.start;
 const injections = shimInject.installInjections(eventSource, callBridge, () => activeRun, isCurrent);
 window.__rikkaRunInjection = injections.start;
+window.__rikkaInjectionSettled = injections.settle;
 window.__rikkaReleaseInjections = injections.release;
 
+const mirroredKeys = new Set();
+function clearInjectionMirror() {
+    injections.reset();
+    for (const id of mirroredKeys) delete stCtx.extensionPrompts[id];
+    mirroredKeys.clear();
+}
 window.__rikkaOpenEvents = run => {
     const key = callBridge('openTavernEvents', run.generation);
     if (!key) return;
+    clearInjectionMirror();
+    run.controller.signal.addEventListener('abort', clearInjectionMirror, { once: true });
     run.hookKey = key;
     const bound = injections.bind(run, window, () => true);
     for (const [name, fn] of Object.entries(bound)) {
