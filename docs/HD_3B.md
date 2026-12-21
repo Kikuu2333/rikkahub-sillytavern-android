@@ -116,3 +116,86 @@ positive.py 临时抽取当前斜杠分支、聊天宿主方法、世界书实�
 2. 输入框命令后正常发送，在 AFTER_COMMANDS 异步新增和撤销。复测失败、超时、取消、迟到、同 id 覆盖和无监听直通。对照世界书匹配、F05、HTTP/SSE 和 Provider 角色设置。
 3. 实际预设、示例、历史裁剪、续写预填、重生成、多工具审批及暂停时切换会话、停止或杀进程。确认同轮没有重复推进计数，未恢复旧文档的 once。
 4. 使用相同原始历史的有无动态项对照，比较落库节点、分支 UUID、Swipe、变量、FTS 及 F04 回执顺序，只允许正常生成自身的变化。重启后确认无动态行残留。复核慢脚本与大型扫描成本，另行处置世界书预算。
+
+## HD-3B.2 独立审查修订
+
+在 `review/hd-3b` 的 `8c845a30f5fcf446aa05b0fb32d2016755f8015b` 上追加。上文保留 HD-3B.1 当时的行为与证据。以下内容更新窗口归属、发送行插入时点和快照对文档的依赖。正式分支、调查分支和三个固定参考版本沿用页首记录。候选等待独立审查。
+
+### P01 迟到 filter
+
+`tools/st-runtime/f06/late.test.mjs` 使用真实 shim、受控计时器和 Promise gate。先让 A 的 filter 挂起，放行并行的有效项，触发 1 秒期限后切换 run、重绑全局函数，再释放旧函数。测试分别尝试新增 leak、按 id 删除 protected 和调用旧句柄。目标代次另有 protected=keep。将实际发出的编辑附在这条独立种子后，用 `owner-probe.kt.in` 把帧别名映射为原生分配的 UUID，逐条经生产 InjectionDocument.edit 及 InjectedPromptStore.claim 核对。
+
+|顺序|3B.1 实测|3B.2 实测|
+|---|---|---|
+|A→B、A→B→A 新代次|两个目标都收到新增和删除，Store 只剩 leak=late|两次迟到写序列均为空，Store 只剩 protected=keep|
+|同会话下一轮窗口已结束|旧函数仍能登记 late|拒绝，仍只有原登记|
+|同会话与新 filter 交错|新求值窗口本身已能挡住编辑|旧结果不回填，新 filter 正常返回，保留 protected|
+|纯命令或全部 filter=false，审批暂停后关闭文档|两者恢复校验都失败|两者均可恢复，分别只有命令文本和空扫描视图|
+
+- `shims/inject-shims.js` 把当前批次收集期与 JS 函数寿命分离。达到期限后停止收集，保留此前已完成的严格 true。原生单次交换仍限 1.5 秒。未结束 token 留在该文档的集合中，只有函数真正返回或抛错才移除。重复批次不再启动同 token，其他有效 filter 仍能完成。
+- 裸全局调用无法可靠归属。集合非空时同一 JS 环境的动态登记、显式删除及活句柄删除统一拒绝。旧帧句柄也不能触及替换项。若此时收到下一轮 AFTER_COMMANDS，直接回空批并对该阻塞期警告一次。**代价是无辜脚本也暂时不能编辑**。永久不结束时要销毁并新建 JS 文档才能恢复该环境的写能力。仅切换聊天、重绑、abort 或 pagehide 不解除保护。未把超时当成 JS 取消，也没有长期持有宿主锁。只覆盖返回的 Promise 生命周期，无法追踪函数已结束后独立安排的任意定时任务。
+- `InjectionDocument.kt` 与 `TavernRuntimeManager.kt` 返回实际接收结果。窗口失败、桥拒收时 JS 清理临时 token。桥已接收后协程取消、过期或整批因失效帧拒绝时由原生退回 token。清理不删除已替换的 Store 版本。
+- `DynamicPrompts.kt` 仅在有效 JS 项参与扫描或发送时跟踪其文档。未参与的候选仍保留本次 once 认领和终态比较。审批仍核对消息 UUID、工具 id、名称和输入，以及会话、助手和实际来源。ChatService 的 park、take、finally 和停止清理路径未改，ConversationSession 清理仍会关闭暂停对象。有效 JS 来源失效仍取消请求。
+- Chromium 实测新 iframe 首装时曾缺少 `_bind._injectPrompts`，另见旧 filter 经 setExtensionPrompt 被桥拒绝后仍改写本地镜像。`runtime.js` 先准备子帧别名表，镜像赋值移至动态 API 接受操作后。复测裸函数、TavernHelper、两个 _bind 别名一致，帧拆卸后拒写。真实计时器超时后旧操作既不发编辑也不留镜像，结束后新登记和删除均可用。镜像不承担原生事务回执。独立 Panel 的 openTavernEvents 及 hooks(key) 仍因非主 WebView 或 panel 标记拒绝，缺凭据时不借用活动会话。此项为源码核对，待 Android 验证。
+
+### P02 动态发送行与真实历史
+
+使用同一组主提示、助手 REPLY、用户 PLAYER，加深度 1 作者注释。宏列顺序为 lastUserMessage、lastCharMessage、lastMessage、input、allchatrange。注释位置从 0 计。首轮按主提示 UUID 找回实际展开结果，并核对真实用户 UUID 是否为冻结键。各组独立聊天，避免冻结缓存掩盖故障。
+
+|深度 0 注入|3B.1 宏输出|旧注释位置|旧冻结键正确|
+|---|---|---:|---|
+|无|PLAYER / REPLY / PLAYER / PLAYER / 0-3|2|是|
+|USER|D-user / REPLY / D-user / D-user / 0-4|3|否|
+|ASSISTANT|PLAYER / D-assistant / D-assistant / PLAYER / 0-4|3|是|
+|SYSTEM|PLAYER / REPLY / D-system / PLAYER / 0-4|3|是|
+|三角色|D-user / D-assistant / D-system / D-user / 0-6|5|否|
+
+修订后五组均为 **PLAYER / REPLY / PLAYER / PLAYER / 0-3**，注释位置 2，冻结键为真实用户 UUID。发送行仍保留各自角色、顺序及 synthetic 标记。未伪造可见前缀，未修改静态 isInjectedBlock 规则。
+
+1. PromptInjectionTransformer 在关键词扫描前调用 PlaceholderTransformer.prepareDynamic。用 GenerationLoop 给出的裁剪后聊天 UUID 选取上下文，按实际 MacroEngine 展开有花括号的有效文本。DynamicPrompts.renderOnce 保存该操作的文本，扫描和插入共用，后续步骤不重算。普通无动态路径不构造该上下文。
+2. 静态世界书、作者注释、宏冻结和消息展开先完成。发送专用动态行推迟到 PlaceholderTransformer.transform 末尾插入，仍早于后续转换及 F05。原本的真实历史选择、深度锚点和楼层计算不再被动态行直接改写。由动态扫描实际激活的静态书项仍按原规则处理。动态文本自己的 allchatrange 以扫描前裁剪的两条聊天行为 0-1，静态上下文含主提示和注释的 0-3 保持原义。
+3. 旧版扫描收到字面量，发送端 lastUserMessage 会读回含自身宏的动态 USER。修订后 `SEND-{{user}}-{{char}}-{{lastUserMessage}}` 两边均为 `SEND-Bob-Alice-PLAYER`。实际外置书匹配 BOTH_HIT 和 SCAN_HIT，仅扫描的 SCAN-PLAYER 没有发送，仅发送的 ONLY-Bob 没触发 BAD_HIT。
+4. 对同一操作重复组装、改变昵称、追加工具行，三条有效宏文本累计只展开三次，既不扫描也不发送的第四条不执行。原消息、工具、UUID 及 mvuData、mvuRevision 保持相等。旧组合样本中简写 ++ 把 x 从 7 改成 8，并提交一次设置。修订后 `{{incvar::x}}/{{setvar::x::99}}/{{.x++}}/{{getvar::x}}` 的读值为 `7//7/7`，可变后端写入和设置提交均为 0。
+5. 动态宏采用只读策略。沿用现有变量读取，命名写宏受 allowVarMutations 限制，简写运算另受只读 MacroVars 限制。未实现写宏顺序、嵌套副作用、跨扩展变量域一致性等完整语义。F07/F09 后续须分别验证 scan-only、双用途和 send-only 的变量依赖、读后写和失败重试，再决定写入契约。未改变普通历史宏、静态注释、无关脚本或正则。仍只覆盖上文列出的前台入口，不扩展后台、Panel、quiet、genraw 或斜杠闭包。
+
+### 变更与复核入口
+
+|提交|变更|
+|---|---|
+|`9ba82efb945dcba5b6ee6367a93792460702362b`|P01，inject-shims.js、InjectionDocument.kt、TavernRuntimeManager.kt、DynamicPrompts.kt、DynamicPromptsTest.kt、late.test.mjs、owner-probe.kt.in|
+|`e212daa6ee6f1baf82b8bbbb168ea37fa55b1ccf`|P02，PromptInjectionTransformer.kt、PlaceholderTransformer.kt、DynamicPrompts.kt、macros.py、macro-probe.kt.in 及审批回放|
+|`3afe262e6116952c47efce5d37373fefb98ffe87`|窗口边界复核，runtime.js、inject-shims.js、positive.py、positive.cjs.in、realm.js.in|
+
+沿用上文 F05_LIB、F05_OUT、MVU_TEST_CP 及编译步骤，再运行以下专项。旧版本命令会验证能观察到旧故障，退出成功表示复现成立。旧 shim、Store、文档、操作和相关转换器均由 git show 读取，不切换工作树。
+
+```bash
+node --test tools/st-runtime/f06/*.test.mjs
+python3 tools/st-runtime/f06/macros.py --before
+python3 tools/st-runtime/f06/macros.py
+python3 tools/st-runtime/f06/positive.py
+```
+
+`macros.py` 使用实际 MacroEngine、PlaceholderTransformer、AuthorsNoteTransformer 和外置书 transformMessages、isTriggered。移除 Android 显示标签，替换 Koin、设备 API 和设置存储为离线环境，计数点在临时源码中。计数覆盖宏引擎调用、可变后端 set/delete 以及设置提交。合成数据不含内置角色书。直接复用同一快照重复组装是宏层测试。实际网络重试、工具和审批另由 positive.py 的无宏标记场景验证。该夹具从 PlaceholderTransformer 取回移动后的插入表达式，省略中间的设备依赖阶段。没有把两套证据当成完整 Android 调用链。
+
+### 后续 Android 集中验收
+
+|场景|应核对的结果|
+|---|---|
+|主窗口和实际脚本 iframe，Panel 无令牌|裸 API、TavernHelper、_bind 一致，拆帧及独立 Panel 拒绝写入，确认 WebView 桥的 Boolean 回执|
+|异步超时、同会话下一轮、A→B→A、永久等待、完整重建|旧函数登记、删除和旧句柄不能写新版本。未结束时原生生成可继续，文档重建后新调用成功|
+|多帧暂存后拆帧、取消和超时|无半批登记，宿主待处理数归零，临时回调可清理|
+|审批暂停和恢复、停止、替换工具、关闭文档|有效 JS 输入随文档失效，纯命令仍按会话及工具身份恢复。核对 once 不重复、不误删新版本|
+|真实预设和作者注释、混合注入、续写、重生成|用回环 HTTP/SSE 对照世界书关键词、消息角色及位置、真实用户冻结键、工具参数、插件遮蔽和变量写入次数|
+|保存并重启|对照 Room 原始节点、Swipe、选中索引、变量与消息事件，确认发送行未落库。未执行真实设备持久化差分|
+
+### 局部验收结果
+
+|范围|实测及限制|
+|---|---|
+|F06 Node|固定 ST 和 JSR 的 reference.mjs 通过。原 6 加新增 6，12/12。包含迟到新增和删除、旧句柄、跨代、同会话新轮、交错、永久等待、文档替换、并行有效结果及拒收清理|
+|生产 Kotlin 与宏对照|独立原 60/60，DynamicPromptsTest 8/8，含无监听和无 filter 时 1000 次空操作及 1000 次纯命令，JS 调用 0。旧版故障与修订版对照均符合上表，MacroEngineTest 与 AuthorsNoteTransformerTest 合计 57/57|
+|Chromium 与回环请求|原 F05 15 组、F06 正向 15 组通过。流式和非流式重试各 1 次 Hook、3 次 Provider。工具和审批各 2 步、2 次请求，中止 0 请求。新增脚本帧、迟到镜像断言通过。独立 Chromium MVU 通过，含 B15 旧写入拒绝及事件回执|
+|数据安全及关联测试|DataLossPreventionTest 4/4，CustomThought 与 Provider 等 190/190，会话与恢复 21/21，注册表 14/14。文件 SQLite 17 类异常拒写且原始行相同，FTS 回滚、跨连接、过期写入、并发及重开 67 行 134 分支通过。恢复预检 34 个本地及 5 个上游布局通过，10 类不兼容输入拒绝|
+|原 Node 全量|117/118，唯一失败仍是 native-events.test.mjs 第 117 行的旧保存源码检查。保留原断言|
+|已知限制|[U-R02 对照](HD_U3A_1.md) 保留。未改动外置书预算逻辑与原失败断言，未重跑该 Android JVM 用例。未处理 Q01，未开展 F07–F10|
+|范围|相对 3B.1 的 git diff --check 通过。未调度 Android CI、长历史矩阵、APK 或付费模型。未修改正式分支、上游、安全机制及存储代码|
