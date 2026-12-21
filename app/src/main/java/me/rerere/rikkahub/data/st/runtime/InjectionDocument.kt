@@ -21,6 +21,7 @@ internal class InjectionDocument(
     val chat get() = checkNotNull(owner.chatId)
     @Volatile var listening = false
     @Volatile var wake: (String) -> Boolean = { false }
+    @Volatile var settled: (String, Boolean) -> Unit = { _, _ -> }
     @Volatile var release: (List<String>) -> Unit = {}
     @Volatile private var closed = false
     private val frames = ConcurrentHashMap<String, Store.Frame>()
@@ -111,8 +112,7 @@ internal class InjectionDocument(
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private suspend fun exchange(payload: JsonObject): String? {
-        val id = Uuid.random().toString()
+    private suspend fun exchange(payload: JsonObject, id: String = Uuid.random().toString()): String? {
         val request = Request(payload.toString())
         var delivered = false
         requests[id] = request
@@ -135,14 +135,21 @@ internal class InjectionDocument(
 
     suspend fun before(type: String) {
         if (!listening) return
-        val result = exchange(buildJsonObject { put("type", type) })
-            ?: throw CancellationException("Dynamic registration window unavailable")
+        val id = Uuid.random().toString()
+        var committed = false
         try {
-            currentCoroutineContext().ensureActive()
-            if (!edit(result)) throw CancellationException("Dynamic registration window rejected")
-        } catch (failure: Throwable) {
-            discardStaged(result)
-            throw failure
+            val result = exchange(buildJsonObject { put("type", type) }, id)
+                ?: throw CancellationException("Dynamic registration window unavailable")
+            try {
+                currentCoroutineContext().ensureActive()
+                committed = edit(result)
+                if (!committed) throw CancellationException("Dynamic registration window rejected")
+            } finally {
+                if (!committed) discardStaged(result)
+            }
+        } finally {
+            // Bridge receipt only acknowledges delivery, not application of the batch.
+            settled(id, committed)
         }
     }
 

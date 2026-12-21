@@ -142,12 +142,13 @@ export const clearChat = fwd('clearChat', () => {});
 export function setExtensionPrompt(key, value, position, depth, scan, role, filter) {
     try {
         const k = String(key || '');
-        extension_prompts[k] = { value, position, depth, scan, role, filter };
         const c = st();
         if (c && typeof c.setExtensionPrompt === 'function') {
+            if (c.extensionPrompts) extension_prompts = c.extensionPrompts;
             c.setExtensionPrompt(k, value, position, depth, scan, role, filter);
             return;
         }
+        extension_prompts[k] = { value, position, depth, scan, role, filter };
         const posStr = position === extension_prompt_types.BEFORE_PROMPT ? 'before_prompt'
             : (position === extension_prompt_types.IN_PROMPT ? 'in_prompt' : 'in_chat');
         const roleStr = (role === extension_prompt_roles.USER || role === 'user') ? 'user'

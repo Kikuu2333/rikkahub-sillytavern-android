@@ -146,3 +146,26 @@ test('same-realm switch cannot route a late global to a replacement document', a
     window.injectPrompts([{id:'new'}]);
     assert.deepEqual(writes,['B']);
 });
+
+test('compatibility mirror requires native commit and cannot cross a rebind', async () => {
+    const bus=new EventEmitter();
+    const run={hookKey:'test',ready:true};
+    const host=installInjections(bus,name=>name==='readInjection'?'{"type":"normal"}':true,()=>run,()=>true);
+    const values=[];
+    let value=0;
+    bus.on(event,()=>{
+        const copy=++value;
+        host.mirror('id',()=>values.push(copy));
+    });
+    for (const id of ['reject','commit','later','expired']) {
+        assert.ok(host.start(id));
+        await wait(1);
+        if (id==='reject') {
+            assert.deepEqual(values,[]);
+            host.settle(id,false);
+        } else if (id==='later') host.mirror('id',()=>values.push(4));
+        else if (id==='expired') host.reset();
+        host.settle(id,true);
+    }
+    assert.deepEqual(values,[2,4]);
+});
