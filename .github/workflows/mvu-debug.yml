@@ -1,0 +1,236 @@
+name: HD-3B.4 MVU Release
+run-name: HD-3B.4 MVU Release ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Test stage
+        type: string
+        required: true
+        default: HD-3B.4
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/test/hd-3b-release' && inputs.stage == 'HD-3B.4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: 8f0ab58516a7509d483af9ff717755ad385515e8
+      EXPECTED_ID: me.rerere.rikkahub.huadeng.debug
+      EXPECTED_LABEL: 华灯 MVU
+      BUILD_TOOLS_VERSION: '36.0.0' # AGP 9.4 default
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record source revision
+        id: source
+        run: |
+          test "$GITHUB_REF" = refs/heads/test/hd-3b-release
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code --stat "$SOURCE_SHA" HEAD -- '*/src/main/**' app/schemas
+          test "$(cat gradle/mvu-debug-certificate.sha256)" = 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774
+          git diff --exit-code --stat d425dec8e9589ba45d2019044c72efef05adac79 HEAD -- app/schemas gradle/mvu-debug-certificate.sha256 \
+            app/src/main/java/me/rerere/rikkahub/{browser/LoginVault,data/datastore/PreferencesStore,data/db/SQLiteConfiguration,data/st/runtime/TavernVariableStore,plugin/repository/PluginRepository}.kt
+          # Pin the complete old-to-new production delta including blob IDs.
+          test "$(git diff --no-renames --raw --no-abbrev d425dec8e9589ba45d2019044c72efef05adac79 HEAD -- '*/src/main/**' | sha256sum | cut -d ' ' -f1)" = 6e4b0dddd306d4c6195a0adccbf93042ca08ea6e39bc8264ffb9e02e71a02c3b
+          git diff --exit-code fb861236966bb9bb8ef67ee389b342f4d1660eb7 "$SOURCE_SHA" -- '*/src/main/**' '*/src/test/**' app/schemas
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git diff --exit-code --stat "$SOURCE_SHA" HEAD -- . \
+            ':(exclude).github/workflows/mvu-debug.yml' \
+            ':(exclude)app/build.gradle.kts' ':(exclude)gradle/mvu-debug-certificate.sha256' \
+            ':(exclude)build-tools/hd-p1/*' ':(exclude)docs/HD_3B_4.md'
+          test "$(git rev-parse HEAD:app/src/main)" = "$(git rev-parse "$SOURCE_SHA:app/src/main")"
+          echo "name=HD-3B.4-MVU-release-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "BUILD_UTC=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+          echo "HD-3B.4 MVU Release source=$SOURCE_SHA build=$GITHUB_SHA main=$(git rev-parse HEAD:app/src/main)" | tee source.log
+
+      - name: Record runner capacity
+        run: |
+          { free -h; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; } | tee runner-capacity.log
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare Python build tools
+        run: python -m pip install --upgrade pip setuptools wheel
+
+      - name: Setup Android native toolchain
+        uses: ./.github/actions/setup-android-native
+      - name: Install Android SDK platforms and Build Tools
+        run: |
+          sdk="$ANDROID_HOME"
+          if [[ ! -s "$sdk/platforms/android-37.0/android.jar" ||
+                ! -s "$sdk/platforms/android-36.1/android.jar" ||
+                ! -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --install \
+              'platforms;android-37.0' 'platforms;android-36.1' "build-tools;$BUILD_TOOLS_VERSION"
+          fi
+          test -s "$sdk/platforms/android-37.0/android.jar"
+          test -s "$sdk/platforms/android-36.1/android.jar"
+          test -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-mvu-debug-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+      - name: Build Web UI resources
+        working-directory: web-ui
+        run: |
+          pnpm install --frozen-lockfile 2>&1 | tee ../web-install.log
+          pnpm run build 2>&1 | tee ../web-build.log
+          test -s ../web/src/main/resources/static/index.html
+
+      - name: Record tools and generate About text
+        run: |
+          {
+            echo "$BUILD_UTC"
+            java -version
+            python --version
+            node -v
+            pnpm -v
+            grep -E 'rikkahub.(ndkVersion|cmakeVersion)' gradle.properties
+            grep -E '^(kotlin|agp) =' gradle/libs.versions.toml
+            echo "Android build tools $BUILD_TOOLS_VERSION"
+            ./gradlew --version
+          } 2>&1 | tee -a source.log
+          python build-tools/hd-p1/identity.py
+
+      - name: Check HD-U3B archive identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17359463983" | jq -e '
+            .expired == false and .workflow_run.id == 50609568891 and
+            .workflow_run.head_sha == "d425dec8e9589ba45d2019044c72efef05adac79" and
+            .name == "HD-U3B-MVU-release-d425dec8e958"'
+      - name: Fetch HD-U3B Release for upgrade comparison
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50609568891
+          name: HD-U3B-MVU-release-d425dec8e958
+          path: previous
+      - name: Authenticate HD-U3B Release
+        run: |
+          test "$(stat -c %s previous/app-release.apk)" = 118961257
+          echo "4af3a83d1ec3a2f82e360a341493cf35cbb546a5f45aab0059d7d94644227525  previous/app-release.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify --verbose --print-certs previous/app-release.apk > previous-signer.log
+          grep -Fxi "Signer #1 certificate SHA-256 digest: $(cat gradle/mvu-debug-certificate.sha256)" previous-signer.log
+          grep -Fx 'Number of signers: 1' previous-signer.log
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print previous/app-release.apk > previous-manifest.xml
+
+      - name: Assemble optimized unsigned Release
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP" | tee disk-before-build.log
+          ./gradlew :app:assembleRelease -Phd3b4Release=true -x :web:buildWebUi -Prikkahub.enableFirebase=false \
+            --no-build-cache --no-daemon --console=plain --stacktrace --max-workers=1 \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            '-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1536m' 2>&1 | tee build.log
+          git diff --exit-code --stat "$SOURCE_SHA" -- app/src/main app/schemas
+          test -z "$(git ls-files --others --exclude-standard -- app/src/main app/schemas)"
+
+      - name: Sign with pinned project test certificate
+        env:
+          MVU_DEBUG_KEYSTORE_BASE64: ${{ secrets.MVU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$MVU_DEBUG_KEYSTORE_BASE64" ]]; then
+            echo "::error::Configure the MVU_DEBUG_KEYSTORE_BASE64 Actions secret."
+            exit 1
+          fi
+          keystore=$(mktemp "$RUNNER_TEMP/mvu-debug.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          if ! printf '%s' "$MVU_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$keystore"; then
+            echo "::error::The project test keystore secret is not valid Base64."
+            exit 1
+          fi
+          if ! digest=$(keytool -exportcert -keystore "$keystore" -alias androiddebugkey \
+              -storepass android 2>/dev/null | sha256sum | cut -d ' ' -f 1); then
+            echo "::error::Cannot read the project test keystore or its androiddebugkey entry."
+            exit 1
+          fi
+          if [[ "$digest" != "$(cat gradle/mvu-debug-certificate.sha256)" ]]; then
+            echo "::error::The test keystore certificate differs from the pinned HD-G1A certificate."
+            exit 1
+          fi
+          unset MVU_DEBUG_KEYSTORE_BASE64
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" sign \
+            --ks "$keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out app-release.apk app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Verify signed APK and optimized code
+        run: |
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          "$tools/apksigner" verify --verbose --print-certs app-release.apk 2>&1 | tee signer.log
+          "$tools/aapt" dump badging app-release.apk > apk-badging.log
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print app-release.apk > manifest.xml
+          python build-tools/hd-p1/verify.py 2>&1 | tee apk-verification.log
+
+      - name: Record final disk usage
+        if: ${{ !cancelled() && steps.source.outputs.name != '' }}
+        run: |
+          {
+            df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+            echo 'Gradle caches, Android SDK components, and generated project files:'
+            for path in ~/.gradle/{caches,wrapper} "$ANDROID_HOME" \
+                "$ANDROID_HOME"/{platforms,build-tools,ndk,cmake} \
+                ./*/build ./*/.cxx web-ui/node_modules web/src/main/resources/static; do
+              if [[ -e "$path" ]]; then
+                du -sh -- "$path" || true
+              fi
+            done
+          } 2>&1 | tee disk-final.log
+
+      - name: Upload build logs
+        if: ${{ !cancelled() && steps.source.outputs.name != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.name }}-logs
+          path: |
+            source.log
+            runner-capacity.log
+            disk-before-build.log
+            disk-final.log
+            web-install.log
+            web-build.log
+            build.log
+            apk-verification.log
+            apk-badging.log
+            signer.log
+            manifest.xml
+            previous-manifest.xml
+            previous-signer.log
+            app/build/outputs/mapping/release/*.txt
+
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.name }}
+          path: app-release.apk
+          if-no-files-found: error
