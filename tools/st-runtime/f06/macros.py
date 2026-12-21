@@ -1,0 +1,116 @@
+"""Compile the production macro/author-note stages on the F05 JVM classpath.
+Use --before to check the 3B.1 sources against the same inputs.
+"""
+from pathlib import Path
+import os, re, subprocess as sp, tempfile, sys
+
+old = '--before' in sys.argv
+base = '8c845a30f5fcf446aa05b0fb32d2016755f8015b'
+root = Path('app/src/main/java/me/rerere/rikkahub')
+tests = Path(str(root).replace('/main/', '/test/'))
+data = root/'data'
+b = data/'ai/transformers'
+here = Path(__file__).parent
+tmp = tempfile.TemporaryDirectory()
+out = Path(tmp.name)
+def read(path):
+    return sp.check_output(['git','show',f'{base}:{path}'],text=True) if old else path.read_text()
+def put(name,text):
+    (out/name).write_text(text)
+def between(text,start,stop):
+    i=text.index(start)
+    return text[i:text.index(stop,i)]
+for path in [data/'st/runtime/InjectedPromptStore.kt',data/'st/runtime/InjectionDocument.kt',
+             b/'AuthorsNoteTransformer.kt',root/'utils/LocalizedText.kt',
+             data/'st/runtime/DynamicPrompts.kt',data/'model/AuthorNotePosition.kt',
+             data/'model/AuthorNoteEntry.kt',tests/'capability/LocalizedContract.kt',
+             tests/'MacroEngineTest.kt',tests/'data/ai/transformers/AuthorsNoteTransformerTest.kt']:
+    put(path.name,read(path))
+# Remove display composables only. Keep the actual resolver lambdas, cache, variable
+# backend, flush, and transform. No device APIs are used by these samples.
+p=read(b/'PlaceholderTransformer.kt')
+p=re.sub(r'^import (androidx\..*|android.os\..*|org.koin\..*|me.rerere.rikkahub.R)$','',p,flags=re.M)
+p=re.sub(r'\{ Text\(.*?\) \}\) \{','{}) {',p)
+p=p.replace('@Composable ','').replace(', KoinComponent','').replace('get<SettingsStore>()','SettingsStore.fixture')
+p=re.sub(r'    private fun Context.batteryLevel.*?\n    }','    private fun Context.batteryLevel(): Int = error("not available")',p,flags=re.S)
+p=re.sub(r'^ +".*\$\{Build\..*$', '            error("not available")',p,flags=re.M)
+# Observe the real mutable backend (including writes that never reach flush).
+p,n=re.subn(r'(        override fun (?:set|delete)\(chatKey: .*?\) \{)',r'\1\n            fixture.backendMutations++',p)
+assert n==2
+put('PlaceholderTransformer.kt',p)
+put('Counters.kt','package fixture\nvar backendMutations=0\nvar dynamicEvaluations=0\n')
+engine=read(b/'MacroEngine.kt')
+sig='fun substitute(text: String, ctx: PlaceholderCtx): String {'
+assert sig in engine
+put('MacroEngine.kt',engine.replace(sig,sig+'''
+        if (listOf("SCAN-","ONLY-","SEND-","IGNORE-").any { text.startsWith(it) }) fixture.dynamicEvaluations++
+'''))
+t=read(b/'PromptInjectionTransformer.kt')
+put('World.kt','''package me.rerere.rikkahub.data.model
+import kotlin.uuid.Uuid
+import kotlinx.serialization.*
+import kotlinx.serialization.json.*
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.*
+'''+between(read(data/'model/Assistant.kt'),'@Serializable\nenum class InjectionPosition','fun getTriggeredInjections').rsplit('/**',1)[0])
+put('TavernWorldInfoEvents.kt',read(data/'st/runtime/TavernWorldInfoEvents.kt'))
+put('Scan.kt','''package me.rerere.rikkahub.data.ai.transformers
+import me.rerere.ai.ui.*
+import me.rerere.ai.core.MessageRole
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.TavernWorldInfoEvents
+import kotlin.uuid.Uuid
+import kotlin.random.Random
+private fun buildCharacterBookEntries(card:TavernCharacterData?):List<PromptInjection.RegexInjection>{
+    check(card==null)
+    return emptyList()
+}
+'''+next(line for line in t.splitlines(True) if line.startswith('private val CHARACTER_BOOK_PLACEHOLDER'))+
+    t[t.index('internal fun transformMessages('):])
+put('Records.kt','''package me.rerere.rikkahub.data.model
+import kotlin.uuid.Uuid
+data class GroupChat(val name:String,val memberIds:List<Uuid>,val disabledMemberIds:List<Uuid>)
+data class Assistant(val id:Uuid=Uuid.random(),val name:String="",val cacheFriendlyTimeMacros:Boolean=true,
+ val cacheFriendlyRandomMacros:Boolean=true,val maxTokens:Int?=null,val contextMessageLimit:Int=0,
+ val modeInjectionIds:Set<Uuid> = emptySet(),val lorebookIds:Set<Uuid> = emptySet(),
+ val tavernData:TavernCharacterData?=null)
+data class TavernCharacterData(val firstMessage:String="",val alternateGreetings:List<String> = emptyList(),
+ val description:String="",val personality:String="",val scenario:String="",val creatorNotes:String="",
+ val characterVersion:String="",val creator:String="",val systemPrompt:String="",val postHistoryInstructions:String="",
+ val depthPrompt:String="",val mesExample:String="")
+''')
+put('Config.kt','''package me.rerere.rikkahub.data.datastore
+import me.rerere.rikkahub.data.model.*
+import me.rerere.ai.core.MessageRole
+import me.rerere.rikkahub.utils.l10n
+import kotlin.uuid.Uuid
+data class DisplaySetting(val userNickname:String="")
+data class Settings(val init:Boolean=false,val displaySetting:DisplaySetting=DisplaySetting(),
+ val groupChats:List<GroupChat> = emptyList(),val assistants:List<Assistant> = emptyList(),
+ val activePersonaId:Uuid?=null,val personas:List<Persona> = emptyList(),val authorNoteEnabled:Boolean=false,
+ val authorNoteEntries:List<AuthorNoteEntry>?=null,val authorNote:String="",val authorNoteDepth:Int=4,
+ val authorNoteRole:MessageRole=MessageRole.SYSTEM,val authorNoteInterval:Int=1,
+ val authorNotePosition:AuthorNotePosition=AuthorNotePosition.IN_CHAT,
+ val macroGlobalVariables:Map<String,String> = emptyMap(),
+ val macroChatVariables:Map<String,Map<String,String>> = emptyMap())
+class SettingsStore(initial:Settings) {
+ companion object { lateinit var fixture:SettingsStore }
+ val settingsFlow=kotlinx.coroutines.flow.MutableStateFlow(initial)
+ var writes=0
+ fun update(value:Settings){writes++;settingsFlow.value=value}
+}
+'''+between(read(data/'datastore/SettingsExt.kt'),'fun Settings.authorNoteEntriesOrLegacy()', '\n/**'))
+put('Owner.kt',(here/'owner-probe.kt.in').read_text())
+prepare='' if old else between(t,'        if (ctx.dynamicPrompts?.needsRender','        // A scan-only')
+put('Probe.kt',(here/'macro-probe.kt.in').read_text().replace('BEFORE',str(old).lower()).replace('// PREPARE',prepare))
+jar=Path(os.environ['F05_OUT'])
+cp=':'.join([str(jar),*map(str,Path(os.environ['F05_LIB']).glob('*.jar'))])
+sp.run(['java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-nowarn',
+        '-Xfriend-paths='+str(jar),'-cp',cp,'-d',out/'probe.jar',*out.glob('*.kt')],check=True)
+run=['java','-cp',f'{out}/probe.jar:{cp}']
+trace=out/'trace.jsonl'
+sp.run(['node','--test',here/'late.test.mjs'],env=dict(os.environ,F06_TRACE=str(trace),F06_BEFORE=str(int(old))),check=True)
+sp.run(run+['fixture.OwnerKt',trace,str(old).lower()],check=True)
+sp.run(run+['fixture.ProbeKt'],check=True)
+sp.run(run+['org.junit.runner.JUnitCore','me.rerere.rikkahub.MacroEngineTest',
+           'me.rerere.rikkahub.data.ai.transformers.AuthorsNoteTransformerTest'],check=True)

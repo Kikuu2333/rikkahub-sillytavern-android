@@ -424,6 +424,38 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
     /** 按消息冻结的渲染缓存上限（含宏的消息才占位） */
     private const val MAX_FROZEN_MESSAGES = 128
 
+    // Expand the operation before world-info matching, with the cropped
+    // chat UUIDs only. Neither the macro context nor Koin escapes this call.
+    internal fun prepareDynamic(ctx: TransformerContext, messages: List<UIMessage>) {
+        val operation = ctx.dynamicPrompts ?: return
+        if (!operation.needsRender) return
+        val ids = ctx.chatIds.toHashSet()
+        val chat = messages.filter { it.id in ids }
+        val store = get<SettingsStore>()
+        val engine = MacroEngine(defaultProvider.placeholders, DynamicReads(SettingsMacroVars(store, ctx.settings)))
+        val frozen = TurnMacroSnapshot(
+            frozenTime = LocalDateTime.now(),
+            frozenLastIndex = chat.lastIndex,
+            frozenLastCharText = chat.lastOrNull { it.role == MessageRole.ASSISTANT }
+                ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty(),
+        )
+        operation.renderOnce { text ->
+            replacePlaceholders(text, ctx, engine, store, chat, frozen, reusedFrozen = false)
+        }
+    }
+
+    // Shorthand operators also write through MacroVars, independently of
+    // allowVarMutations. Dynamic text (including scan-only) is read-only.
+    private class DynamicReads(private val source: MacroVars) : MacroVars {
+        override fun get(chatKey: String?, name: String) = source.get(chatKey, name)
+        override fun has(chatKey: String?, name: String) = source.has(chatKey, name)
+        override fun inc(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
+        override fun dec(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
+        override fun set(chatKey: String?, name: String, value: String) = Unit
+        override fun add(chatKey: String?, name: String, value: String) = Unit
+        override fun delete(chatKey: String?, name: String) = Unit
+    }
+
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
@@ -509,7 +541,9 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             }
         }
         vars.flush()
-        return result
+        // Preserve author-note anchors, real message selectors and turn keys.
+        // Dynamic rows are already expanded and must not re-enter MacroEngine.
+        return ctx.dynamicPrompts?.insert(result, ctx.chatIds, ctx.mainId) ?: result
     }
 
     /**

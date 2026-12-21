@@ -97,6 +97,9 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
 
         val lastUserMsgId = messages.lastOrNull { it.role == MessageRole.USER }?.id?.toString()
         val fingerprint = injectionFingerprint(ctx)
+        if (ctx.dynamicPrompts?.needsRender == true) {
+            PlaceholderTransformer.prepareDynamic(ctx, messages)
+        }
         // A scan-only extension can change even if the last user UUID is unchanged.
         val operation = ctx.dynamicPrompts?.takeIf { it.scan.isNotEmpty() }
         val frozen = if (operation != null) {
@@ -178,7 +181,7 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             },
         )
 
-        return ctx.dynamicPrompts?.insert(result, ctx.chatIds, ctx.mainId) ?: result
+        return result
     }
 
     /**

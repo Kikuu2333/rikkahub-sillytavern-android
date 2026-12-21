@@ -18,7 +18,25 @@ class DynamicPrompts private constructor(
     private val active: List<Store.Entry>,
 ) : AutoCloseable {
     private val closed = AtomicBoolean()
-    internal val scan = active.filter { it.prompt.shouldScan }.joinToString("\n") { it.prompt.content }
+    private var prompts = active.map { it.prompt }
+    private fun scanText() = prompts.filter { it.shouldScan }.joinToString("\n") { it.content }
+    internal var scan = scanText()
+        private set
+    internal var needsRender = prompts.any { '{' in it.content }
+        private set
+
+    // One operation owns the sequential generation steps, including approval
+    // resume. Keep only expanded strings, never the chat or its macro context.
+    internal fun renderOnce(expand: (String) -> String) {
+        validate()
+        if (!needsRender) return
+        prompts = prompts.map {
+            if ('{' in it.content) it.copy(content = expand(it.content)) else it
+        }
+        scan = scanText()
+        needsRender = false
+    }
+
     internal interface ScanResult
     internal var frozen: ScanResult? = null
 
@@ -84,7 +102,7 @@ class DynamicPrompts private constructor(
     /** Compute boundaries against the cropped chat, never against examples or newly inserted rows. */
     internal fun insert(rows: List<UIMessage>, chatIds: List<Uuid>, main: Uuid?): List<UIMessage> {
         validate()
-        val send = active.map { it.prompt }.filter { it.position != "none" && it.content.isNotBlank() }
+        val send = prompts.filter { it.position != "none" && it.content.isNotBlank() }
         if (send.isEmpty()) return rows
         val indices = rows.indices.associateBy { rows[it].id }
         val chat = chatIds.mapNotNull(indices::get)

@@ -1,0 +1,109 @@
+package fixture
+
+import android.content.Context
+import kotlinx.coroutines.runBlocking
+import kotlin.uuid.Uuid
+import me.rerere.ai.provider.Model
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
+import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore as Store
+
+private const val old = BEFORE
+fun main() = runBlocking {
+    expanded()
+    val user=UIMessage.user("PLAYER").copy(mvuData="state",mvuRevision=7)
+    val reply=UIMessage.assistant("REPLY")
+    val text="{{lastUserMessage}}|{{lastCharMessage}}|{{lastMessage}}|{{input}}|{{allchatrange}}"
+    val actor=Assistant(name="Alice")
+    val config=Settings(displaySetting=DisplaySetting("Bob"),authorNoteEnabled=true,
+        authorNoteDepth=1,authorNote="NOTE")
+    for (roles in listOf(emptyList(),listOf("user"),listOf("assistant"),listOf("system"),listOf("assistant","user","system"))) {
+        val chat=Uuid.random()
+        val store=SettingsStore(config)
+        SettingsStore.fixture=store
+        val main=UIMessage.system(text)
+        val rows=listOf(main,reply,user)
+        val ids=rows.drop(1).map{it.id}
+        val original=rows.map{it.copy()}
+        for(role in roles) Store.command(chat.toString(),role,Store.InjectedPrompt(
+            role,"chat",0,role,"D-$role",false,false))
+        val op=DynamicPrompts.start(chat.toString(),actor.id.toString(),null,"normal")
+        val ctx=TransformerContext(Context(),Model(),actor,config,chat,chatMessageCount=2,
+            chatUserMessageCount=1,dynamicPrompts=op,mainId=main.id,chatIds=ids)
+        val scan=if(old) op?.insert(rows,ids,main.id)?:rows else rows
+        val noted=AuthorsNoteTransformer.transform(ctx,scan)
+        val result=PlaceholderTransformer.transform(ctx,noted)
+        val dynamic=result.filter { it.id!=main.id && it.toText().startsWith("D-") }
+        check(dynamic.map { it.toText() }==roles.map { "D-$it" })
+        check(dynamic.all { it.isSynthetic && it.role.name.lowercase()==it.toText().removePrefix("D-") })
+        check(result.filter { it.id in ids }==listOf(reply,user))
+        val output=result.single{it.id==main.id}.toText()
+        val note=result.indexOfFirst{it.toText()=="NOTE"}
+        val key=PlaceholderTransformer.javaClass.getDeclaredField("frozenTurnMacros").apply { isAccessible=true }
+        val cache=key.get(PlaceholderTransformer) as Map<*,*>
+        val frozen=(cache["${actor.id}:$chat"] as Pair<*,*>).first
+        println("$roles -> $output note=$note realUser=${frozen==user.id.toString()}")
+        if(old && roles.isNotEmpty()) {
+            check(output.endsWith("0-${3+roles.size}") && note!=2)
+            if("user" in roles) check(frozen!=user.id.toString() && output.startsWith("D-user|"))
+            if("assistant" in roles) check("|D-assistant|" in output)
+        } else check(output=="PLAYER|REPLY|PLAYER|PLAYER|0-3" && note==2 && frozen==user.id.toString())
+        check(rows==original && store.writes==0)
+        op?.close()
+        Store.clearCommands(chat.toString())
+    }
+}
+
+private suspend fun expanded() {
+    val chat=Uuid.random()
+    val history=listOf(UIMessage.assistant("REPLY"), UIMessage.user("PLAYER").copy(mvuData="saved", mvuRevision=7))
+    val original=history.map { it.copy() }
+    val config=Settings(displaySetting=DisplaySetting("Bob"),
+        macroChatVariables=mapOf(chat.toString() to mapOf("x" to "7")))
+    val store=SettingsStore(config)
+    SettingsStore.fixture=store
+    val book=Lorebook(entries=listOf(
+        PromptInjection.RegexInjection(keywords=listOf("SEND-Bob-Alice-PLAYER"),content="BOTH_HIT"),
+        PromptInjection.RegexInjection(keywords=listOf("SCAN-PLAYER"),content="SCAN_HIT"),
+        PromptInjection.RegexInjection(keywords=listOf("ONLY-Bob"),content="BAD_HIT")))
+    val actor=Assistant(name="Alice",lorebookIds=setOf(book.id))
+    val writes="{{incvar::x}}/{{setvar::x::99}}/{{.x++}}/{{getvar::x}}"
+    fun add(id:String,text:String,scan:Boolean,position:String="chat") {
+        Store.command(chat.toString(),id, Store.InjectedPrompt(id,position,0,"user",text,scan,false))
+    }
+    add("both","SEND-{{user}}-{{char}}-{{lastUserMessage}}:{{lastCharMessage}}:{{input}}:{{lastMessage}}:{{allchatrange}}:$writes",true)
+    add("scan","SCAN-{{lastUserMessage}}:$writes",true,"none")
+    add("send","ONLY-{{user}}",false)
+    add("unused","IGNORE-{{incvar::x}}",false,"none")
+    val op=DynamicPrompts.start(chat.toString(),actor.id.toString(),null,"normal")!!
+    val tool=UIMessage.assistant("").copy(parts=listOf(UIMessagePart.Tool("call","calc","{}")))
+    val expected="SEND-Bob-Alice-PLAYER:REPLY:PLAYER:PLAYER:0-1:7//7/7"
+    for (step in 0..2) {
+        val messages=if(step==2) history+tool else history
+        val ctx=TransformerContext(Context(),Model(),actor,config,chat,dynamicPrompts=op,chatIds=messages.map{it.id})
+        // PREPARE
+        val world=transformMessages(messages,actor,emptyList(),listOf(book),dynamicScan=op.scan)
+        val send=if (old) op.insert(world,ctx.chatIds,null) else world
+        val result=PlaceholderTransformer.transform(ctx,AuthorsNoteTransformer.transform(ctx,send))
+        val raw=result.joinToString("\n"){it.toText()}
+        println("step=$step scan=${op.scan.replace('\n',';')} send=${raw.replace('\n',';')} writes=${store.writes}")
+        if (old) {
+            check("{{user}}" in op.scan && "_HIT" !in raw)
+            check("SEND-Bob-Alice-SEND-" in raw && store.writes==1 && backendMutations==1)
+            break
+        }
+        check(op.scan=="$expected\nSCAN-PLAYER:7//7/7")
+        check(raw.split(expected).size==2 && "ONLY-Bob" in raw && "SCAN-PLAYER" !in raw)
+        check("BOTH_HIT" in raw && "SCAN_HIT" in raw && "BAD_HIT" !in raw)
+        check(result.filter{it.id in ctx.chatIds}==messages && history==original)
+        check(store.writes==0 && store.settingsFlow.value.macroChatVariables==config.macroChatVariables && backendMutations==0)
+        check(dynamicEvaluations==3)
+        if (step==0) store.settingsFlow.value=config.copy(displaySetting=DisplaySetting("CHANGED"))
+        if (step==1) store.settingsFlow.value=config
+    }
+    op.close()
+    Store.clearCommands(chat.toString())
+}
