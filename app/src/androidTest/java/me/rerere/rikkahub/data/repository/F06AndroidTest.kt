@@ -109,6 +109,17 @@ class F06AndroidTest {
         check(Store.claim(chat,doc).single().key.id=="x")
         log("iframe aliases, panel rejection, async batch and invalid frame OK. rejected mirror="+
             js("return !!SillyTavern.getContext().extensionPrompts.staged06"))
+        check(js("return !!SillyTavern.getContext().extensionPrompts.staged06")=="false")
+        js("""
+          eventSource06.once(ev06,()=>{
+            const ctx=SillyTavern.getContext()
+            ctx.setExtensionPrompt('accepted06','yes',1,0)
+            window.private06=!ctx.extensionPrompts.accepted06
+          })
+        """)
+        start()!!.close()
+        check(js("return private06 && SillyTavern.getContext().extensionPrompts.accepted06?.value==='yes'")=="true")
+        js("uninjectPrompts(['accepted06'])")
         js("eventSource06.once(ev06,()=>{injectPrompts([{id:'partial'}]);throw Error('fixture')})")
         check(runCatching{start()}.isFailure)
         js("eventSource06.once(ev06,async()=>{injectPrompts([{id:'timeout'}]); await new Promise(r=>window.end06=r);injectPrompts([{id:'late'}])})")
@@ -116,7 +127,9 @@ class F06AndroidTest {
         js("end06()")
         delay(150)
         check(doc.pendingCount==0 && Store.claim(chat,doc).single().key.id=="x")
-        log("listener failure + timeout atomic")
+        bind(Uuid.random().toString(),"actor")
+        check(js("return !SillyTavern.getContext().extensionPrompts.accepted06")=="true")
+        log("listener failure + timeout atomic, private until commit, cleared on switch")
     }
 
     @Test fun filters() = runBlocking<Unit>(Dispatchers.IO) {
@@ -173,6 +186,7 @@ class F06AndroidTest {
     }
 
     private class Loopback : java.io.Closeable {
+        @Volatile var next="normal"
         val calls=CopyOnWriteArrayList<String>()
         val socket=ServerSocket(0,10,InetAddress.getByName("127.0.0.1"))
         val url="http://127.0.0.1:${socket.localPort}/v1"
@@ -205,14 +219,24 @@ class F06AndroidTest {
                         val body=bytes.toString("UTF-8")
                         calls.add(body)
                         val sse=JSONObject(body).optBoolean("stream")
-                        val message="""{"role":"assistant","content":"ANSWER06"}"""
+                        val action=next
+                        next="normal"
+                        if(action=="retry") return@use
+                        if(action=="fail") {
+                            it.getOutputStream().write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            return@use
+                        }
+                        val message=if(action=="approval")
+                            """{"role":"assistant","content":null,"tool_calls":[{"id":"call06","type":"function","function":{"name":"ask_user","arguments":"{}"}}]}"""
+                        else """{"role":"assistant","content":"ANSWER06"}"""
                         val result=if(sse) """data: {"id":"test","created":1,"model":"probe","object":"chat.completion.chunk","choices":[{"index":0,"delta":$message,"finish_reason":"stop"}]}
 
 data: [DONE]
 
 """ else """{"id":"test","model":"probe","created":1,"object":"chat.completion","choices":[{"index":0,"message":$message,"finish_reason":"stop"}]}"""
+                        val payload=if(action=="approval") result.replace("stop","tool_calls") else result
                         val type=if(sse) "text/event-stream" else "application/json"
-                        it.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${result.length}\r\nConnection: close\r\n\r\n"+result).toByteArray())
+                        it.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: $type\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n"+payload).toByteArray())
                     }
                 }
             }
@@ -339,6 +363,133 @@ data: [DONE]
                 check(summaries[0]==summaries[1])
             } finally {
                 TavernEvents.page=null
+                settings.update(old)
+            }
+        }
+    }
+    @Test fun turns() = lifecycle("turns")
+    @Test fun approval() = lifecycle("approval")
+    @Test fun pendingSwitch() = lifecycle("switch")
+    @Test fun stopPending() = lifecycle("stop")
+    @Test fun commandApproval() = lifecycle("commands")
+    @Test fun rejectAndRetry() = lifecycle("retry")
+    @Test fun rejectedRequest() = lifecycle("fail")
+
+    private fun lifecycle(mode:String)=runBlocking<Unit>(Dispatchers.IO) {
+        u3Emulator()
+        val graph=GlobalContext.get()
+        val repo=graph.get<ConversationRepository>()
+        val service=graph.get<ChatService>()
+        val settings=graph.get<SettingsStore>()
+        val old=settings.awaitLoaded()
+        val model=Model(modelId="probe",displayName="probe",abilities=listOf(me.rerere.ai.provider.ModelAbility.TOOL))
+        val actor=Assistant(name="Alice",systemPrompt="MAIN06",chatModelId=model.id,streamOutput=false,
+            enableMemory=false,enableAutoMemoryExtract=false,
+            localTools=listOf(me.rerere.rikkahub.data.ai.tools.LocalToolOption.AskUser))
+        val input=Conversation(assistantId=actor.id,title=mode,messageNodes=listOf(
+            MessageNode(messages=listOf(UIMessage.user("PLAYER")))))
+        val id=input.id
+        val key=id.toString()
+        Loopback().use { server ->
+            val provider=ProviderSetting.OpenAI(name="offline",apiKey="fixture",baseUrl=server.url,models=listOf(model))
+            settings.update(old.copy(providers=listOf(provider),chatModelId=model.id,assistantId=actor.id,
+                assistants=listOf(actor),enableAutoTitle=false,enableSuggestion=false))
+            withTimeout(15000) { settings.settingsFlow.first { it.chatModelId==model.id } }
+            try {
+                repo.insertConversation(input)
+                val vm=withContext(Dispatchers.Main) {
+                    graph.get<me.rerere.rikkahub.ui.pages.chat.ChatVM> { org.koin.core.parameter.parametersOf(key) }
+                }
+                withTimeout(20000) { vm.conversationReady.first { it } }
+                val hooks=bind(key,actor.id.toString())
+                val host=me.rerere.rikkahub.ui.pages.chat.buildChatSlashHost(context,vm)
+                fun command(content:String) {
+                    me.rerere.rikkahub.data.st.script.StSlashExecutor.execute(
+                        "/inject id=same position=chat depth=0 role=system once=true $content",host)
+                    check(Store.commands(key).single().let { it.once && it.content==content })
+                }
+                fun tail()=service.getConversationFlow(id).value.messageNodes.last().currentMessage
+                suspend fun join() {
+                    withTimeout(60000) { while(service.isGenerating(id)) delay(80) }
+                    log("$mode requests=${server.calls.size} pending=${tail().getTools().any{it.isPending}} commands=${Store.commands(key).size}")
+                }
+                val manager=service.javaClass.getDeclaredField("sessionManager").apply{isAccessible=true}.get(service)
+                    as me.rerere.rikkahub.service.ConversationSessionManager
+                fun parked():Boolean {
+                    val p=checkNotNull(manager.get(id)).pendingInjections
+                    return p.javaClass.getDeclaredField("paused").apply{isAccessible=true}.get(p)!=null
+                }
+                command("COMMAND06")
+                if(mode!="commands") js("""
+                    window.calls06=0
+                    injectPrompts([{id:'same',content:'ACTIVE06 {{lastUserMessage}}',filter:async()=>{calls06++;return true}},
+                        {id:'false',content:'NO06',filter:()=>false}],{once:true})
+                """)
+                server.next=when(mode) {
+                    "turns"->"normal"
+                    "retry","fail"->mode
+                    else->"approval"
+                }
+                service.triggerGeneration(id)
+                join()
+                check(server.calls.isNotEmpty())
+                fun checkBodies() {
+                    for (raw in server.calls) {
+                        check(raw.split("COMMAND06").size==2 && "NO06" !in raw)
+                        if(mode!="commands") check(raw.split("ACTIVE06 PLAYER").size==2)
+                    }
+                }
+                checkBodies()
+                if(mode!="commands") check(js("return calls06")=="1")
+                when(mode) {
+                    "turns"->{
+                        check(tail().toText()=="ANSWER06")
+                        command("REGEN06")
+                        service.regenerateAtMessage(id,tail())
+                        join()
+                        check(server.calls.size==2 && "REGEN06" in server.calls.last())
+                        command("CONT06")
+                        service.continueGeneration(id)
+                        join()
+                        check(server.calls.size==3 && "CONT06" in server.calls.last())
+                        check(tail().toText().split("ANSWER06").size==3)
+                    }
+                    "retry"->check(server.calls.size>=2 && tail().toText()=="ANSWER06")
+                    "fail"->check(tail().toText()!="ANSWER06")
+                    else->{
+                        check(parked() && tail().getTools().single().isPending)
+                        service.handleToolApproval(id,"unrelated",true,answer="wrong")
+                        join()
+                        check(parked() && server.calls.size==1)
+                        if(mode=="stop") service.stopGeneration(id)
+                        else {
+                            if(mode=="switch" || mode=="commands") bind(Uuid.random().toString(),actor.id.toString())
+                            if(mode=="approval") {
+                                command("NEXT06")
+                                js("injectPrompts([{id:'same',content:'LATER06'}])")
+                            }
+                            service.handleToolApproval(id,"call06",true,answer="choice06")
+                            join()
+                            if(mode=="switch") check(server.calls.size==1)
+                            else {
+                                check(server.calls.size==2)
+                                checkBodies()
+                                check("choice06" in server.calls.last() && "call06" in server.calls.last())
+                                check(tail().toText()=="ANSWER06")
+                            }
+                        }
+                    }
+                }
+                check(!parked())
+                if(mode=="approval") {
+                    check(js("return calls06")=="1")
+                    check(Store.commands(key).single().content=="NEXT06")
+                    check(Store.claim(key,hooks.injections).any { it.prompt.content=="LATER06" })
+                    check("NEXT06" !in server.calls.last() && "LATER06" !in server.calls.last())
+                } else check(Store.commands(key).isEmpty())
+                log("lifecycle OK $mode")
+            } finally {
+                Store.clearCommands(key)
                 settings.update(old)
             }
         }

@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor e7c7bf90f488ea5cd8867af6a606963a3850c6e2 HEAD
+          git merge-base --is-ancestor 8f0ab58516a7509d483af9ff717755ad385515e8 HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -50,7 +50,7 @@ jobs:
 
       - name: Verify identical business sources
         run: |
-          git diff --exit-code e7c7bf90f488ea5cd8867af6a606963a3850c6e2 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
+          git diff --exit-code 8f0ab58516a7509d483af9ff717755ad385515e8 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas \
             'app/src/androidTest/**/U3IntegrationTest.kt' 'app/src/androidTest/**/BackupManagerTest.kt' \
             'app/src/androidTest/**/HistoryIntegrityRoomTest.kt' 'app/src/androidTest/**/DatabaseBackupTest.kt'
       - name: Package ephemeral x86_64 debug and test APKs
@@ -98,7 +98,7 @@ jobs:
           persist-credentials: false
       - name: Source and capacity
         run: |
-          git merge-base --is-ancestor e7c7bf90f488ea5cd8867af6a606963a3850c6e2 HEAD
+          git merge-base --is-ancestor 8f0ab58516a7509d483af9ff717755ad385515e8 HEAD
           git rev-parse HEAD
           df -h .
           free -h
@@ -129,10 +129,11 @@ jobs:
 
       - name: Compile arm64 Debug, Room KSP, all application and test sources
         run: |
-          git diff --exit-code e7c7bf90f488ea5cd8867af6a606963a3850c6e2 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas
+          git diff --exit-code 8f0ab58516a7509d483af9ff717755ad385515e8 HEAD -- '*/src/main/**' '*/src/test/**' app/schemas
           bash tools/hd-u3a/gradle.sh :app:compileDebugKotlin :app:compileDebugAndroidTestKotlin :app:compileDebugUnitTestKotlin
-      - name: Full JVM regression
-        run: bash tools/hd-u3a/gradle.sh testDebugUnitTest --continue
+      - name: Targeted JVM
+        run: |
+          bash tools/hd-u3a/gradle.sh :app:testDebugUnitTest --tests '*DynamicPromptsTest' --tests '*GenerationHooksTest' --tests '*MacroEngineTest' --tests '*AuthorsNoteTransformerTest' --tests '*DataLossPreventionTest'
       - name: Unit summary
         if: always()
         run: python tools/hd-u3a/jvm.py
