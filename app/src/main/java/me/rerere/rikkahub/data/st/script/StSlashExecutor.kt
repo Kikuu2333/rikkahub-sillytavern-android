@@ -640,10 +640,14 @@ object StSlashExecutor {
         "inject" -> {
             val (named, rest) = StSlashParser.extractNamedArgs(rawArgs)
             val text = StSlashParser.unwrapQuotes(resolveRest(rest, pipe, isFirst, seg.noPipeInject)).trim()
-            val id = named["id"]?.trim()?.takeIf { it.isNotEmpty() } ?: "slash_inject_${System.currentTimeMillis()}"
-            val pos = named["position"]?.trim()?.lowercase() ?: "chat"
-            val depth = named["depth"]?.toIntOrNull() ?: 4
+            val id = named["id"]?.trim()?.takeIf { it.isNotEmpty() } ?: kotlin.uuid.Uuid.random().toString()
+            require("filter" !in named) { "/inject filter closures are unsupported" }
+            val pos = named["position"]?.trim()?.lowercase() ?: "after"
+            require(pos in setOf("before", "after", "chat", "none")) { "Invalid /inject position" }
+            val depth = (named["depth"] ?: "4").trim().toIntOrNull()
+            require(depth != null && depth in 0..10000) { "Invalid /inject depth" }
             val role = named["role"]?.trim()?.lowercase() ?: "system"
+            require(role in setOf("system", "user", "assistant")) { "Invalid /inject role" }
             val scan = isTrueBoolean(named["scan"] ?: "")
             val once = isTrueBoolean(named["ephemeral"] ?: named["once"] ?: "")
             host?.injectPrompt(id, text, pos, depth, role, scan, once) ?: unavailable(seg.command)

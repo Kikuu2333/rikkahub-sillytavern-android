@@ -1,155 +1,148 @@
-/**
- * rikkaST shim: inject-shims.js  [v241 + Dynamic Filter Evaluation]
- * ============================================================
- * JSR（酒馆助手）`injectPrompts` / `uninjectPrompts` —— 注入提示词。
- *
- * 完整支持：
- * - `injectPrompts(prompts, { once })` → `{ uninject() }`
- * - `uninjectPrompts(ids)`
- * - `position: 'in_chat'` 插入聊天并发送；`'none'` 不发送，仅 `should_scan` 参与世界书扫描
- * - `once: true` 只影响下一次生成
- * - `filter?: () => boolean | Promise<boolean>` 动态过滤回调：在注册时、事件触发时及生成前实时求值，
- *   经 `RikkaBridge.updateInjectFilterResults(json)` 同步至宿主 `InjectedPromptStore`。
- */
+// Host capabilities are scoped to one openTavernEvents epoch. Child realms capture
+// their own capability rather than looking up whichever chat happens to be active.
+let main;
+function unavailable() { throw new Error('No active injection host'); }
+export function injectPrompts(...args) { return (main?.injectPrompts ?? unavailable)(...args); }
+export function uninjectPrompts(...args) { return (main?.uninjectPrompts ?? unavailable)(...args); }
 
-function hostBridge() {
-    try {
-        if (window.RikkaBridge && typeof window.RikkaBridge.injectPrompts === 'function') {
-            return window.RikkaBridge;
-        }
-        if (window.parent && window.parent !== window && window.parent.RikkaBridge &&
-            typeof window.parent.RikkaBridge.injectPrompts === 'function') {
-            return window.parent.RikkaBridge;
-        }
-    } catch (_e) { /* noop */ }
-    return null;
-}
-
-const activeInjections = new Map();
-const filterCallbacks = new Map();
-
-function evalFilterSync(fn) {
-    if (typeof fn !== 'function') return { isAsync: false, passed: true };
-    try {
-        const res = fn();
-        if (res && typeof res.then === 'function') {
-            return { isAsync: true, promise: res.then((v) => !!v).catch(() => false), passed: true };
-        }
-        return { isAsync: false, passed: !!res };
-    } catch (_e) {
-        return { isAsync: false, passed: false };
+export function installInjections(bus, bridge, getRun, current) {
+    const event = 'GENERATION_AFTER_COMMANDS';
+    const callbacks = new Map();
+    // One JS realm, even when activeRun changes. An outstanding listener may
+    // still resolve a bare global through the new window. Fail closed until it settles.
+    let windowOwner = null;
+    const release = tokens => tokens.forEach(token => callbacks.delete(token));
+    const valid = run => !!run?.hookKey && current(run);
+    function publish() {
+        const run = getRun();
+        if (valid(run) && run.ready) bridge('injectionListeners', run.hookKey, !!bus.events[event]?.length);
     }
-}
+    for (const method of ['on', 'makeFirst', 'makeLast', 'removeListener']) {
+        const original = bus[method];
+        bus[method] = function (name, ...args) {
+            const result = original.call(this, name, ...args);
+            if (name === event) publish();
+            return result;
+        };
+    }
+    const once = bus.once;
+    bus.once = function (name, fn) {
+        if (name !== event) return once.call(this, name, fn);
+        this.on(name, function single(...args) {
+            this.removeListener(name, single);
+            return fn.apply(this, args);
+        });
+    };
 
-export async function evaluateAllInjectFilters(seq) {
-    const results = {};
-    try {
-        for (const [id, fn] of filterCallbacks.entries()) {
-            try {
-                const r = await fn();
-                results[id] = !!r;
-            } catch (_e) {
-                results[id] = false;
-            }
-            const entry = activeInjections.get(id);
-            if (entry) entry.filterPassed = results[id];
+    function bind(run, w, connected) {
+        const key = run.hookKey;
+        const frame = bridge('openInjectionFrame', key);
+        let live = !!frame;
+        const alive = () => live && valid(run) && connected();
+        function dispose() {
+            if (!live) return;
+            live = false;
+            for (const [token, entry] of callbacks) if (entry.frame === frame) callbacks.delete(token);
+            bridge('detachInjectionFrame', key, frame);
+            run.controller.signal.removeEventListener('abort', dispose);
+            w.removeEventListener('pagehide', dispose);
         }
-        try {
-            const bridge = hostBridge();
-            if (bridge && typeof bridge.updateInjectFilterResults === 'function' && Object.keys(results).length > 0) {
-                bridge.updateInjectFilterResults(JSON.stringify(results));
-            }
-        } catch (_e) { /* noop */ }
-    } finally {
-        if (seq !== undefined && seq !== null) {
-            try {
-                const bridge = hostBridge();
-                if (bridge && typeof bridge.onInjectFiltersEvaluated === 'function') {
-                    bridge.onInjectFiltersEvaluated(Number(seq));
+        run.controller.signal.addEventListener('abort', dispose, { once: true });
+        w.addEventListener('pagehide', dispose, { once: true });
+        w.__rikkaDisposeInjections = dispose;
+        function edit(rows) {
+            if (!alive() || (windowOwner && windowOwner !== run)) return unavailable();
+            const lane = run.injectionWindow;
+            if (lane) {
+                if (!lane.active()) return unavailable();
+                lane.edits.push(...rows);
+            } else if (!bridge('editInjections', key, JSON.stringify(rows))) return unavailable();
+        }
+        function injectPrompts(prompts, options = {}) {
+            const list = (Array.isArray(prompts) ? prompts : [prompts]).map(raw => {
+                const id = String(raw.id ?? crypto.randomUUID());
+                const depth = raw.depth ?? 0;
+                const position = raw.position ?? 'in_chat';
+                const role = raw.role ?? 'system';
+                if (!id.trim() || !Number.isInteger(depth) || depth < 0 || depth > 10000 ||
+                    !['none', 'in_chat', 'before', 'after'].includes(position) ||
+                    !['user', 'assistant', 'system'].includes(role) ||
+                    (raw.filter != null && typeof raw.filter !== 'function')) {
+                    throw new TypeError('Invalid injection');
                 }
-            } catch (_e) { /* noop */ }
-        }
-    }
-    return JSON.stringify(results);
-}
-
-try {
-    if (typeof window !== 'undefined') {
-        window.__rikkaEvaluateAllInjectFilters = evaluateAllInjectFilters;
-    }
-} catch (_e) { /* noop */ }
-
-function normalizePrompt(raw, once) {
-    if (!raw || typeof raw !== 'object') return null;
-    const id = String(raw.id == null ? '' : raw.id).trim();
-    if (!id) return null;
-    const depthRaw = Number(raw.depth);
-    const hasFilter = typeof raw.filter === 'function';
-    let filterPassed = true;
-    if (hasFilter) {
-        filterCallbacks.set(id, raw.filter);
-        const syncEval = evalFilterSync(raw.filter);
-        filterPassed = syncEval.passed;
-        if (syncEval.isAsync && syncEval.promise) {
-            syncEval.promise.then((passed) => {
-                const existing = activeInjections.get(id);
-                if (existing) existing.filterPassed = passed;
-                try {
-                    const bridge = hostBridge();
-                    if (bridge && typeof bridge.updateInjectFilterResults === 'function') {
-                        bridge.updateInjectFilterResults(JSON.stringify({ [id]: passed }));
-                    }
-                } catch (_e) { /* noop */ }
+                const token = crypto.getRandomValues(new Uint32Array(4)).join('-');
+                return { frame, id, token, position, depth, role, content: String(raw.content ?? ''),
+                    shouldScan: !!raw.should_scan, once: !!options.once, hasFilter: !!raw.filter };
             });
+            edit(list);
+            const input = Array.isArray(prompts) ? prompts : [prompts];
+            list.forEach(({id, token, hasFilter}, i) => {
+                if (hasFilter) callbacks.set(token, { frame, id, alive, fn: input[i].filter });
+            });
+            return { uninject() {
+                if (alive()) edit(list.map(({id, token}) => ({ frame, id, token })));
+            } };
         }
-    } else {
-        filterCallbacks.delete(id);
+        function uninjectPrompts(ids) {
+            edit((Array.isArray(ids) ? ids : [ids]).map(id => ({ frame, id: String(id), token: '' })));
+        }
+        const api = { injectPrompts, uninjectPrompts };
+        if (w === window) main = api;
+        return api;
     }
-    return {
-        id,
-        position: raw.position === 'none' ? 'none' : 'in_chat',
-        depth: Number.isFinite(depthRaw) && depthRaw >= 0 ? Math.floor(depthRaw) : 0,
-        role: (raw.role === 'user' || raw.role === 'assistant') ? raw.role : 'system',
-        content: String(raw.content == null ? '' : raw.content),
-        shouldScan: !!raw.should_scan,
-        once: !!once,
-        hasFilter,
-        filterPassed,
-    };
-}
 
-export function injectPrompts(prompts, options) {
-    const once = !!(options && options.once);
-    const list = Array.isArray(prompts) ? prompts : [prompts];
-    const normalized = list.map((p) => normalizePrompt(p, once)).filter(Boolean);
-    normalized.forEach((p) => activeInjections.set(p.id, p));
-    try {
-        const bridge = hostBridge();
-        if (bridge) bridge.injectPrompts(JSON.stringify(normalized));
-    } catch (e) {
-        console.warn('[injectPrompts] host bridge failed:', e);
+    async function evaluate(item) {
+        const entry = callbacks.get(item.token);
+        if (!entry?.alive() || entry.id !== item.id || entry.frame !== item.frame) return false;
+        try {
+            const fn = entry.fn;
+            return (await fn()) === true && entry.alive();
+        } catch (_) { return false; }
     }
-    let deleted = false;
-    const uninject = () => {
-        if (deleted) return;
-        deleted = true;
-        uninjectPrompts(normalized.map((p) => p.id));
-    };
-    return { uninject };
-}
 
-export function uninjectPrompts(ids) {
-    const list = (Array.isArray(ids) ? ids : [ids])
-        .map((id) => String(id == null ? '' : id).trim())
-        .filter(Boolean);
-    list.forEach((id) => {
-        activeInjections.delete(id);
-        filterCallbacks.delete(id);
-    });
-    try {
-        const bridge = hostBridge();
-        if (bridge) bridge.uninjectPrompts(JSON.stringify(list));
-    } catch (e) {
-        console.warn('[uninjectPrompts] host bridge failed:', e);
+    function start(id) {
+        const run = getRun();
+        if (!valid(run) || !run.ready || windowOwner) return false;
+        const key = run.hookKey;
+        const read = () => valid(run) && bridge('readInjection', key, id);
+        const payload = read();
+        if (!payload) return false;
+        const request = JSON.parse(payload);
+        const lane = { edits: [], active: () => !request.filters && !!read() };
+        windowOwner = run;
+        run.injectionWindow = lane;
+        void (async () => {
+            let reply = '';
+            try {
+                if (request.filters) {
+                    const passed = [];
+                    let timer;
+                    await Promise.race([
+                        Promise.all(request.filters.map(async item => {
+                            if (await evaluate(item)) passed.push(item);
+                        })),
+                        new Promise(resolve => { timer = setTimeout(resolve, 1000); }),
+                    ]);
+                    clearTimeout(timer);
+                    reply = JSON.stringify(passed);
+                } else {
+                    for (const fn of [...(bus.events[event] || [])]) {
+                        if (!lane.active()) return;
+                        await fn.call(bus, request.type, {}, false);
+                    }
+                    reply = JSON.stringify(lane.edits);
+                }
+            } catch (_) {
+                // A failed listener cannot commit a partial registration batch.
+            } finally {
+                windowOwner = null;
+                run.injectionWindow = null;
+                const open = read();
+                if (open) bridge('completeInjection', key, id, reply);
+                if (!open || !reply) release(lane.edits.filter(row => row.hasFilter).map(row => row.token));
+            }
+        })();
+        return true;
     }
+    return { publish, bind, start, release };
 }

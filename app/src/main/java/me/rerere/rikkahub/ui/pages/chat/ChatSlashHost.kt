@@ -58,6 +58,7 @@ internal fun buildChatSlashHost(
     toaster: ToasterState? = null,
     inputState: ChatInputState? = null,
     onOpenConversation: ((Uuid) -> Unit)? = null,
+    nativeInjections: Boolean = true,
 ): StSlashHost {
     fun conversationKey(): String = vm.conversation.value.id.toString()
     var workingSettings: Settings = vm.latestSettingsSnapshot()
@@ -594,30 +595,18 @@ internal fun buildChatSlashHost(
             scan: Boolean,
             once: Boolean,
         ): String? {
+            require(nativeInjections) { "Unbound JS slash host. Use injectPrompts/uninjectPrompts" }
             val key = conversationKey()
-            if (content.isBlank()) {
-                InjectedPromptStore.uninject(key, listOf(id))
-            } else {
-                InjectedPromptStore.inject(
-                    key,
-                    listOf(
-                        InjectedPromptStore.InjectedPrompt(
-                            id = id,
-                            position = position,
-                            depth = depth,
-                            role = role,
-                            content = content,
-                            shouldScan = scan,
-                            once = once,
-                        )
-                    ),
-                )
-            }
-            return ""
+            InjectedPromptStore.command(
+                key, id, if (content.isBlank()) null else
+                    InjectedPromptStore.InjectedPrompt(id, position, depth, role, content, scan, once),
+            )
+            return id
         }
 
         override fun listInjects(): String? {
-            val list = InjectedPromptStore.snapshot(conversationKey())
+            require(nativeInjections) { "Unbound JS slash host. Use injectPrompts/uninjectPrompts" }
+            val list = InjectedPromptStore.commands(conversationKey())
             return buildJsonArray {
                 list.forEach { item ->
                     add(
@@ -636,11 +625,12 @@ internal fun buildChatSlashHost(
         }
 
         override fun flushInjects(id: String): String? {
+            require(nativeInjections) { "Unbound JS slash host. Use injectPrompts/uninjectPrompts" }
             val key = conversationKey()
             if (id.isBlank()) {
-                InjectedPromptStore.clear(key)
+                InjectedPromptStore.clearCommands(key)
             } else {
-                InjectedPromptStore.uninject(key, listOf(id))
+                InjectedPromptStore.command(key, id, null)
             }
             return ""
         }

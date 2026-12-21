@@ -36,12 +36,13 @@ class GenerationHooks internal constructor(
     @Volatile private var closed = false
     @Volatile internal var listening: Boolean? = null
 
+    internal val injections = InjectionDocument(key, owner, ::valid)
     internal fun valid() = !closed && current()
     internal fun active(id: String) = valid() && pending[id]?.let {
         it.reply.isActive && it.started.elapsedNow().inWholeMilliseconds < timeoutMs
     } == true
     internal fun read(id: String): String? = pending[id]?.takeIf { active(id) }?.payload
-    internal val size get() = pending.size
+    internal val size get() = pending.size + injections.pendingCount
 
     internal fun complete(id: String, result: String) {
         if (active(id)) pending[id]?.reply?.complete(result)
@@ -49,11 +50,13 @@ class GenerationHooks internal constructor(
 
     internal fun close() {
         closed = true
+        injections.close()
         pending.values.forEach { it.reply.complete("STALE") }
         pending.clear()
     }
 
     internal fun abortAll() {
+        injections.abort()
         pending.values.forEach { it.reply.complete("ABORTED") }
     }
 

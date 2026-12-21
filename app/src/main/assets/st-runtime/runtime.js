@@ -1894,7 +1894,7 @@ const stCtx = {
     t: (text) => String(text == null ? '' : text),
     translate: (text) => String(text == null ? '' : text),
     addLocaleData: () => {},
-    setExtensionPrompt: (key, value, position, depth, scan = false, role = 0) => {
+    setExtensionPrompt: (key, value, position, depth, scan = false, role = 0, filter) => {
         try {
             const k = String(key == null ? '' : key).trim();
             if (!k) return;
@@ -1905,7 +1905,8 @@ const stCtx = {
             } else {
                 const roleStr = (role === 1 || role === 'user') ? 'user'
                     : ((role === 2 || role === 'assistant') ? 'assistant' : 'system');
-                const posStr = (position === -1 || position === 'none') ? 'none' : 'in_chat';
+                const posStr = (position === -1 || position === 'none') ? 'none'
+                    : position === 2 ? 'before' : position === 0 ? 'after' : 'in_chat';
                 const depthNum = Number.isFinite(Number(depth)) ? Number(depth) : 4;
                 shimInject.injectPrompts([{
                     id: k,
@@ -1913,7 +1914,7 @@ const stCtx = {
                     position: posStr,
                     depth: depthNum,
                     role: roleStr,
-                    should_scan: !!scan,
+                    should_scan: !!scan, filter,
                 }]);
             }
         } catch (_e) { /* noop */ }
@@ -2350,7 +2351,6 @@ const TavernHelper = {
     updateFrontendVersion: shimUtil.updateFrontendVersion,
     updateTavernHelper: shimUtil.updateTavernHelper,
     // [v241] JSR 注入提示词（酒馆助手）：injectPrompts / uninjectPrompts
-    // 语义与差异见 shims/inject-shims.js 头部注释（filter 不支持，已在 DIVERGENCE §H.4 登记）
     injectPrompts: shimInject.injectPrompts,
     uninjectPrompts: shimInject.uninjectPrompts,
     _bind: {},
@@ -2785,12 +2785,25 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
 
 const generationHooks = installGenerationHooks(eventSource, event_types, callBridge, () => activeRun, isCurrent);
 window.__rikkaRunGenerationHooks = generationHooks.start;
+const injections = shimInject.installInjections(eventSource, callBridge, () => activeRun, isCurrent);
+window.__rikkaRunInjection = injections.start;
+window.__rikkaReleaseInjections = injections.release;
 
 window.__rikkaOpenEvents = run => {
     const key = callBridge('openTavernEvents', run.generation);
     if (!key) return;
     run.hookKey = key;
-    run.publishHooks = generationHooks.publish;
+    const bound = injections.bind(run, window, () => true);
+    for (const [name, fn] of Object.entries(bound)) {
+        TavernHelper[name] = fn;
+        try { window[name] = fn; } catch (_) { /* third-party read-only alias */ }
+        try {
+            const live = window.TavernHelper;
+            live[name] = fn;
+            if (live._bind) live._bind['_' + name] = fn;
+        } catch (_) { /* missing or read-only extension */ }
+    }
+    run.publishHooks = () => { generationHooks.publish(); injections.publish(); };
     run.controller.signal.addEventListener('abort', () => callBridge('releaseGenerationHooks', key), { once: true });
     const drain = createTavernDrain({
         valid: () => run.ready && isCurrent(run),
@@ -3349,6 +3362,7 @@ function teardownScriptIframe(frame) {
     frame.__rikkaStopIdentityRepair?.();
     try { frame.contentWindow?.__rikkaReleaseMvuWaiters?.(); } catch (_e) { /* noop */ }
     try { if (frame.__rikkaHostVerifyTimer) clearTimeout(frame.__rikkaHostVerifyTimer); } catch (_e) { /* noop */ }
+    try { frame.contentWindow?.__rikkaDisposeInjections?.(); } catch (_e) { /* noop */ }
     try { frame.contentWindow?.__rikkaEventApi?.dispose(); } catch (_e) { /* noop */ }
     try { URL.revokeObjectURL(frame.src); } catch (_e) { /* noop */ }
     try { frame.remove(); } catch (_e) { /* noop */ }
@@ -3927,6 +3941,9 @@ window.__rikkaInstallFrameApi = w => {
     };
     const owned = window.__rikkaFrameMessages?.(() =>
         !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed, run, frame);
+    if (owned && run?.hookKey && window.__rikkaRunInjection) {
+        Object.assign(owned, injections.bind(run, w, () => !!frame?.isConnected && !frame.__rikkaDisposed));
+    }
     w.__rikkaRestoreMvuAliases = () => {
         const th = w.TavernHelper;
         if (!th) return;

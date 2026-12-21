@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.provider.Model
@@ -26,6 +27,9 @@ class TransformerContext(
     val chatUserMessageCount: Int? = null,
     /** 送入上下文的消息条数（截断后），导演备注 In-chat 深度计算用 */
     val chatMessageCount: Int? = null,
+    val dynamicPrompts: DynamicPrompts? = null,
+    val mainId: Uuid? = null,
+    val chatIds: List<Uuid> = emptyList(),
 )
 
 interface MessageTransformer {
@@ -84,6 +88,9 @@ suspend fun List<UIMessage>.transforms(
     generationType: GenerationType = GenerationType.NORMAL,
     chatUserMessageCount: Int? = null,
     chatMessageCount: Int? = null,
+    dynamicPrompts: DynamicPrompts? = null,
+    mainId: Uuid? = null,
+    chatIds: List<Uuid> = emptyList(),
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -98,6 +105,9 @@ suspend fun List<UIMessage>.transforms(
         generationType = generationType,
         chatUserMessageCount = chatUserMessageCount,
         chatMessageCount = chatMessageCount,
+        dynamicPrompts = dynamicPrompts,
+        mainId = mainId,
+        chatIds = chatIds,
     )
     // 只过滤发送用副本。输出转换和存档不经过此分支，TTTF 行为保持不变。
     val input = if (transformers.any { it is InputMessageTransformer }) {

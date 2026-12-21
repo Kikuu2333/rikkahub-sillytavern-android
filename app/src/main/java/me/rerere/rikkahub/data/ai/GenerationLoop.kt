@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai
 
+import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -145,6 +146,7 @@ class GenerationLoop(
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
         maxTokensOverride: Int? = null,
         generationHooks: GenerationHooks? = null,
+        dynamicPrompts: DynamicPrompts? = null,
         // 后台生成（主动消息）：没有界面等用户回答，HITL 工具不挂起而是直接判为拒绝
         headless: Boolean = false,
         onFinalReply: (UIMessage) -> Unit = {},
@@ -175,6 +177,7 @@ class GenerationLoop(
     // Cache plugin fragments together with the system prompt across tool steps.
     val pluginPrompts = pluginToolProvider.getPluginSystemPrompts().toList()
     var cachedPluginSource: Uuid? = null
+    var cachedMainId: Uuid? = null
     val pluginSystemPromptText = pluginPrompts.joinToString("\n\n")
 
     // 缓存 system prompt，避免每步重建 PromptContext 和 tool.systemPrompt。
@@ -304,6 +307,7 @@ class GenerationLoop(
         return buildList {
             if (mainText.isNotBlank()) {
                 val main = UIMessage.system(prompt = mainText)
+                cachedMainId = main.id
                 if (pluginSystemPromptText.isNotBlank()) cachedPluginSource = main.id
                 add(main)
             }
@@ -451,6 +455,8 @@ class GenerationLoop(
                     generationHooks = generationHooks,
                     pluginPrompts = pluginPrompts,
                     cachedPluginSource = cachedPluginSource,
+                    dynamicPrompts = dynamicPrompts,
+                    cachedMainId = cachedMainId,
                     prebuiltSystemMessages = prebuiltSystemMessages,
                     prebuiltRecentChats = prebuiltRecentChats,
                     ragRecall = ragRecall,
@@ -713,6 +719,8 @@ class GenerationLoop(
         generationHooks: GenerationHooks?,
         pluginPrompts: List<String>,
         cachedPluginSource: Uuid?,
+        dynamicPrompts: DynamicPrompts?,
+        cachedMainId: Uuid?,
         prebuiltSystemMessages: List<UIMessage> = emptyList(),
         workspaceCwd: String? = null,
         conversationId: Uuid? = null,
@@ -727,6 +735,7 @@ class GenerationLoop(
         // Use the same snapshot for assembly, hook masking and debug redaction.
         val pluginSystemPromptText = pluginPrompts.joinToString("\n\n")
         var pluginSource = cachedPluginSource
+        var mainId = cachedMainId
         val assembled = buildList {
             // 延迟构建：prebuiltSystemMessages 几乎总是非空，fallback 每步白算一遍是纯浪费
             val fallbackSystem = { buildString {
@@ -807,6 +816,7 @@ class GenerationLoop(
                 addAll(prebuiltSystemMessages)
             } else if (fallbackSystem().isNotBlank()) {
                 val fallback = UIMessage.system(prompt = fallbackSystem())
+                mainId = fallback.id
                 if (pluginSystemPromptText.isNotBlank()) pluginSource = fallback.id
                 add(fallback)
             }
@@ -1030,6 +1040,7 @@ class GenerationLoop(
         }
         // Keep provenance outside the messages. Normal copy-based transforms retain UUIDs.
         val knownIds = pluginSource?.let { assembled.mapTo(hashSetOf()) { it.id } }
+        dynamicPrompts?.checkOwner(conversationId.toString(), assistant.id.toString(), generationHooks)
         val internalMessages = assembled.transforms(
             transformers = transformers,
             context = context,
@@ -1044,6 +1055,11 @@ class GenerationLoop(
             generationType = generationType,
             chatUserMessageCount = messages.count { it.role == MessageRole.USER },
             chatMessageCount = limitedChat.size,
+            dynamicPrompts = dynamicPrompts,
+            mainId = mainId,
+            chatIds = if (dynamicPrompts == null) emptyList() else limitedChat.filter {
+                it.role != MessageRole.SYSTEM && !it.isSynthetic
+            }.map { it.id },
         )
 
         var messages: List<UIMessage> = messages
@@ -1089,6 +1105,7 @@ class GenerationLoop(
         val original = HookRequest(internalMessages, originalParams)
         val redactions = pluginPrompts.filter { it.isNotBlank() }.flatMap { listOf(it, it.escapeXmlTags()) }.distinct()
         val result = try {
+            dynamicPrompts?.validate()
             generationHooks?.runGenerationHooks(original, assistant.id.toString(), stream, generationType.value, redactions, protectedIds)
                 ?: HookResult(HookStatus.UNAVAILABLE, original)
         } catch (e: CancellationException) {
@@ -1142,6 +1159,7 @@ class GenerationLoop(
                 )
                 currentCoroutineContext().ensureActive()
                 // A reload during escaping, cache publication or perturbation invalidates the edit.
+                dynamicPrompts?.validate()
                 if (!modified || generationHooks?.valid() == true) return request
             }
         }

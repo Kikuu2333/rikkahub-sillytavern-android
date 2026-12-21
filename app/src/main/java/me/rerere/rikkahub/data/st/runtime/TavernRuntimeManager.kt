@@ -211,9 +211,6 @@ object TavernRuntimeManager {
     }
     private val activeJavaBridgeBlockingCalls = java.util.concurrent.atomic.AtomicInteger(0)
 
-    private val filterEvalSeqCounter = AtomicLong(0)
-    private val pendingFilterEvals = ConcurrentHashMap<Long, CompletableDeferred<Unit>>()
-
     /** 判断当前是否处于 WebView @JavascriptInterface 同步调用栈内（含内部启动的 runBlocking 子协程）。 */
     fun isInJavaBridgeCall(): Boolean = (inJavaBridgeCall.get() == true) || activeJavaBridgeBlockingCalls.get() > 0
 
@@ -602,41 +599,6 @@ object TavernRuntimeManager {
         }
     }
 
-    /**
-     * 在提示词组装前异步求值当前会话所有带动态 JS `filter` 的注入提示词（带超时保护，绝不永久阻塞生成管线）。
-     */
-    suspend fun evaluateActiveInjectFilters(conversationId: String?, timeoutMs: Long = 1200L) {
-        if (conversationId.isNullOrBlank()) return
-        if (isInJavaBridgeCall()) return
-        val rawList = InjectedPromptStore.rawSnapshot(conversationId)
-        if (rawList.none { it.hasFilter }) return
-        val wv = webView ?: return
-        if (!pageReady) return
-        val seq = filterEvalSeqCounter.incrementAndGet()
-        val deferred = CompletableDeferred<Unit>()
-        pendingFilterEvals[seq] = deferred
-        mainHandler.post {
-            val currentWv = webView
-            if (currentWv == null || !pageReady) {
-                pendingFilterEvals.remove(seq)?.complete(Unit)
-                return@post
-            }
-            runCatching {
-                currentWv.evaluateJavascript(
-                    "(async function(){try{if(window.__rikkaEvaluateAllInjectFilters){await window.__rikkaEvaluateAllInjectFilters($seq);}else if(window.RikkaBridge&&window.RikkaBridge.onInjectFiltersEvaluated){window.RikkaBridge.onInjectFiltersEvaluated($seq);}}catch(e){if(window.RikkaBridge&&window.RikkaBridge.onInjectFiltersEvaluated){window.RikkaBridge.onInjectFiltersEvaluated($seq);}}})()",
-                    null,
-                )
-            }.onFailure {
-                pendingFilterEvals.remove(seq)?.complete(Unit)
-            }
-        }
-        try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() }
-        } finally {
-            pendingFilterEvals.remove(seq)
-        }
-    }
-
     @Volatile private var exitInfoLogged = false
     @Volatile var lastAbnormalExitSummary: String? = null
         private set
@@ -1000,10 +962,6 @@ object TavernRuntimeManager {
         val fmtKeys = pendingFormatterStages.keys.toList()
         fmtKeys.forEach { seq ->
             pendingFormatterStages.remove(seq)?.cancel()
-        }
-        val filterKeys = pendingFilterEvals.keys.toList()
-        filterKeys.forEach { seq ->
-            pendingFilterEvals.remove(seq)?.cancel()
         }
         val proxyKeys = activeProxyHttpJobs.keys.toList()
         proxyKeys.forEach { id -> abortProxyHttpRequest(id) }
@@ -3180,6 +3138,30 @@ object TavernRuntimeManager {
                     }
                 },
             )
+            endpoint.injections.wake = { id ->
+                !isInJavaBridgeCall() && mainHandler.post {
+                    val target = hooks(key)?.injections ?: return@post
+                    if (target.read(id) == null) return@post
+                    if (isInJavaBridgeCall()) {
+                        target.complete(id, "")
+                        return@post
+                    }
+                    try {
+                        view.evaluateJavascript("window.__rikkaRunInjection?.('$id') === true") {
+                            if (it != "true") target.complete(id, "")
+                        }
+                    } catch (_: Exception) {
+                        target.complete(id, "")
+                    }
+                }
+            }
+            endpoint.injections.release = { tokens ->
+                mainHandler.post {
+                    if (hooks(key) === endpoint) {
+                        runCatching { view.evaluateJavascript("window.__rikkaReleaseInjections?.(${org.json.JSONArray(tokens)})", null) }
+                    }
+                }
+            }
             inbox.attach(key, endpoint)
             return key
         }
@@ -3352,75 +3334,28 @@ object TavernRuntimeManager {
             }
         }
 
-        /**
-         * [v241] JSR `injectPrompts(prompts, { once })`：登记注入提示词（会话作用域）。
-         *
-         * 载荷 = JSR `InjectionPrompt[]` 的 JSON；字段：id / position('in_chat'|'none') / depth /
-         * role / content / should_scan / once。解析失败返回 false（不把异常抛进 JS）。
-         */
         @JavascriptInterface
-        fun injectPrompts(jsonText: String): Boolean {
-            val conversationId = activeConversationId ?: return false
-            return runCatching {
-                val arr = json.parseToJsonElement(jsonText) as? JsonArray ?: return false
-                val prompts = arr.mapNotNull { element ->
-                    val obj = element as? JsonObject ?: return@mapNotNull null
-                    val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    if (id.isEmpty()) return@mapNotNull null
-                    InjectedPromptStore.InjectedPrompt(
-                        id = id,
-                        position = obj["position"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
-                            ?.takeIf { it == "none" } ?: "in_chat",
-                        depth = obj["depth"]?.jsonPrimitive?.contentOrNull?.trim()?.toIntOrNull()
-                            ?.coerceAtLeast(0) ?: 0,
-                        role = obj["role"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "system",
-                        content = obj["content"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        shouldScan = obj["shouldScan"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?.equals("true", ignoreCase = true) == true,
-                        once = obj["once"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?.equals("true", ignoreCase = true) == true,
-                        hasFilter = obj["hasFilter"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?.equals("true", ignoreCase = true) == true,
-                        filterPassed = obj["filterPassed"]?.jsonPrimitive?.contentOrNull?.trim()
-                            ?.let { !it.equals("false", ignoreCase = true) } ?: true,
-                    )
-                }
-                InjectedPromptStore.inject(conversationId, prompts)
-                appendLog("info", "[jsr] injectPrompts n=${prompts.size}")
-                true
-            }.getOrDefault(false)
+        fun openInjectionFrame(key: String): String? = hooks(key)?.injections?.open()
+
+        @JavascriptInterface
+        fun detachInjectionFrame(key: String, frame: String) {
+            hooks(key)?.injections?.detach(frame)
         }
 
-        /**
-         * JSR `injectPrompts` 动态 `filter` 回调求值结果同步：`{"id1": true, "id2": false}`。
-         */
         @JavascriptInterface
-        fun updateInjectFilterResults(resultsJson: String): Boolean {
-            val conversationId = activeConversationId ?: return false
-            return runCatching {
-                val obj = json.parseToJsonElement(resultsJson) as? JsonObject ?: return false
-                val map = mutableMapOf<String, Boolean>()
-                obj.forEach { (k, v) ->
-                    val b = (v as? JsonPrimitive)?.contentOrNull?.trim()?.equals("true", ignoreCase = true) == true
-                    map[k] = b
-                }
-                InjectedPromptStore.updateFilterResults(conversationId, map)
-                true
-            }.getOrDefault(false)
+        fun editInjections(key: String, edits: String): Boolean = hooks(key)?.injections?.edit(edits) == true
+
+        @JavascriptInterface
+        fun injectionListeners(key: String, active: Boolean) {
+            hooks(key)?.injections?.listening = active
         }
 
-        /** [v241] JSR `uninjectPrompts(ids)`：按 id 移除注入（载荷 = id 字符串数组 JSON）。 */
         @JavascriptInterface
-        fun uninjectPrompts(idsJson: String): Boolean {
-            val conversationId = activeConversationId ?: return false
-            return runCatching {
-                val arr = json.parseToJsonElement(idsJson) as? JsonArray ?: return false
-                val ids = arr.mapNotNull {
-                    (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { id -> id.isNotEmpty() }
-                }
-                InjectedPromptStore.uninject(conversationId, ids)
-                true
-            }.getOrDefault(false)
+        fun readInjection(key: String, id: String): String? = hooks(key)?.injections?.read(id)
+
+        @JavascriptInterface
+        fun completeInjection(key: String, id: String, result: String) {
+            hooks(key)?.injections?.complete(id, result)
         }
 
         @JavascriptInterface
@@ -3677,15 +3612,6 @@ object TavernRuntimeManager {
         @JavascriptInterface
         fun onGenerationHooksResult(key: String, id: String, result: String) {
             hooks(key)?.complete(id, result)
-        }
-
-        /** 动态注入提示词异步 filter 求值完成回调（JS → Kotlin）。 */
-        @JavascriptInterface
-        fun onInjectFiltersEvaluated(seq: Long) {
-            try {
-                pendingFilterEvals.remove(seq)?.complete(Unit)
-            } catch (_: Exception) {
-            }
         }
 
         // ==================== [v229 A1] JSR 生成兼容桥 ====================

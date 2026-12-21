@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -62,7 +63,7 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
         val injections: List<PromptInjection>,
         val anchors: Map<String, String>,
         val fingerprint: Int,
-    )
+    ) : DynamicPrompts.ScanResult
 
     // 绑定的预设/世界书（含启用状态与内容）指纹：改动后当前轮立即重算，而非等新会话
     private fun injectionFingerprint(ctx: TransformerContext): Int {
@@ -96,7 +97,12 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
 
         val lastUserMsgId = messages.lastOrNull { it.role == MessageRole.USER }?.id?.toString()
         val fingerprint = injectionFingerprint(ctx)
-        val frozen = lastUserMsgId?.let { id ->
+        // A scan-only extension can change even if the last user UUID is unchanged.
+        val operation = ctx.dynamicPrompts?.takeIf { it.scan.isNotEmpty() }
+        val frozen = if (operation != null) {
+            frozenTurnInjections.remove(key)
+            operation.frozen as? FrozenTurnInjection
+        } else lastUserMsgId?.let { id ->
             frozenTurnInjections[key]?.takeIf { it.first == id && it.second.fingerprint == fingerprint }?.second
         }
 
@@ -145,7 +151,8 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
                 .firstOrNull { p -> p.id == ctx.settings.activePersonaId && p.enabled }
                 ?.description ?: "",
             vectorActivatedIds = vectorActivatedIds,
-            tickState = !alreadyTicked,
+            tickState = !alreadyTicked && (operation == null || frozen == null),
+            dynamicScan = operation?.scan.orEmpty(),
             frozenInjections = frozen?.injections,
             anchors = anchors,
             // 世界书 outlet（position=OUTLET）汇聚结果发布给宏引擎：{{outlet::name}} 读取
@@ -161,7 +168,9 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             },
             onResolved = { resolved ->
                 // 本轮首次计算：冻结激活集合与尾部锚点，供本轮后续 agentic 步骤复用
-                if (frozen == null && lastUserMsgId != null) {
+                if (operation != null) {
+                    if (frozen == null) operation.frozen = FrozenTurnInjection(resolved, anchors.toMap(), fingerprint)
+                } else if (frozen == null && lastUserMsgId != null) {
                     if (frozenTurnInjections.size >= MAX_FROZEN_TURNS) frozenTurnInjections.clear()
                     frozenTurnInjections[key] = lastUserMsgId to
                         FrozenTurnInjection(resolved, anchors.toMap(), fingerprint)
@@ -169,7 +178,7 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             },
         )
 
-        return result
+        return ctx.dynamicPrompts?.insert(result, ctx.chatIds, ctx.mainId) ?: result
     }
 
     /**
@@ -427,6 +436,7 @@ internal fun transformMessages(
     anchors: java.util.concurrent.ConcurrentHashMap<String, String>? = null,
     onResolved: ((List<PromptInjection>) -> Unit)? = null,
     outletSink: ((Map<String, String>) -> Unit)? = null,
+    dynamicScan: String = "",
     worldInfoEventSink: ((String, String) -> Unit)? = null,
 ): List<UIMessage> {
     // 收集所有需要注入的内容（按用户轮冻结时直接复用首轮扫描结果）
@@ -454,10 +464,12 @@ internal fun transformMessages(
         personaDescription = personaDescription,
         onOverflow = onOverflow,
         vectorActivatedIds = vectorActivatedIds,
+        dynamicScan = dynamicScan,
         worldInfoEventSink = worldInfoEventSink,
     )
 
     if (injections.isEmpty()) {
+        if (dynamicScan.isNotEmpty()) onResolved?.invoke(emptyList())
         // 无注入时仍要推进粘性和冷却状态
         if (tickState) {
             tickSticky(activeStickyEntries, cooldownEntries, emptyList())
@@ -568,6 +580,7 @@ internal fun collectInjections(
     personaDescription: String = "",
     onOverflow: () -> Unit = {},
     vectorActivatedIds: Set<Uuid> = emptySet(),
+    dynamicScan: String = "",
     worldInfoEventSink: ((String, String) -> Unit)? = null,
 ): List<PromptInjection> {
     val injections = mutableListOf<PromptInjection>()
@@ -749,6 +762,7 @@ internal fun collectInjections(
                         append(recursionContext)
                         appendLine()
                     }
+                    if (depth > 0 && dynamicScan.isNotEmpty()) appendLine(dynamicScan)
                     append(chatContext)
                 }
                 if (entry.isTriggered(context, rollProbability = false)) {

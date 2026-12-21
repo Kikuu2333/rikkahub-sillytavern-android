@@ -466,7 +466,11 @@ private fun ChatPageContent(
         TavernRuntimeManager.slashRunner = { script ->
             StSlashExecutor.execute(
                 script,
-                buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation),
+                // This legacy JS runner has no frame/epoch credential. Use injectPrompts from JS.
+                buildChatSlashHost(
+                    currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation,
+                    nativeInjections = false,
+                ),
             )
         }
         TavernRuntimeManager.quietGenerator = { prompt, raw, sys ->

@@ -80,6 +80,7 @@ class ConversationSession(
         committedStamp = saved.loadedHistoryStamp
     }
 
+    internal val pendingInjections = me.rerere.rikkahub.data.st.runtime.PendingInjections()
     internal val messageFlush = MessageFlush()
     internal val eventReceipts = TavernReceipts()
     // Index hints are never authoritative. Validate both node and message UUIDs on use.
@@ -380,6 +381,7 @@ class ConversationSession(
 
     @Synchronized
     fun cleanup() {
+        pendingInjections.clear()
         _generationJob.value = null
         cancelJobs()
         idleCheckJob?.cancel()

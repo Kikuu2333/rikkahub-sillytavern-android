@@ -157,6 +157,7 @@ import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.regex.getStRegexed
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
+import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import me.rerere.rikkahub.data.st.runtime.GenerationHooks
 import me.rerere.rikkahub.data.st.runtime.TavernEvents
 import me.rerere.rikkahub.data.st.runtime.TavernOperation
@@ -1297,7 +1298,7 @@ class ChatService(
 
                     // Only continue generation when all pending tools are handled
                     if (!hasPendingTools) {
-                        handleMessageComplete(conversationId, events = events)
+                        handleMessageComplete(conversationId, events = events, resumeTools = true)
                     }
 
                     _generationDoneFlow.emit(conversationId)
@@ -1360,24 +1361,30 @@ class ChatService(
                         append(it)
                     }
                 }
+                session.pendingInjections.clear()
                 events.start("continue")
-                val continuation = generateForAssistant(
-                    assistant = assistant,
-                    settings = settings,
-                    prompt = prompt,
-                    promptRole = MessageRole.ASSISTANT,
-                    history = nodes.take(lastAssistantIndex).map { node ->
-                        UIMessage(
-                            role = node.role,
-                            parts = listOf(UIMessagePart.Text(
-                                node.messages.getOrNull(node.selectIndex)?.toText().orEmpty()
-                            )),
-                        )
-                    },
-                    conversationId = conversationId,
-                    generationHooks = events.hooks,
-                    generationType = GenerationType.CONTINUE,
-                )
+                val continuation = DynamicPrompts.start(
+                    conversationId.toString(), assistant.id.toString(), events.hooks, "continue",
+                ).use { snapshot ->
+                    generateForAssistant(
+                        dynamicPrompts = snapshot,
+                        assistant = assistant,
+                        settings = settings,
+                        prompt = prompt,
+                        promptRole = MessageRole.ASSISTANT,
+                        history = nodes.take(lastAssistantIndex).map { node ->
+                            UIMessage(
+                                role = node.role,
+                                parts = listOf(UIMessagePart.Text(
+                                    node.messages.getOrNull(node.selectIndex)?.toText().orEmpty()
+                                )),
+                            )
+                        },
+                        conversationId = conversationId,
+                        generationHooks = events.hooks,
+                        generationType = GenerationType.CONTINUE,
+                    )
+                }
                 if (continuation.isBlank()) return@launch
 
                 val extended = targetNode.currentMessage.copy(
@@ -1597,6 +1604,7 @@ class ChatService(
         messageRange: ClosedRange<Int>? = null,
         generationType: GenerationType = GenerationType.NORMAL,
         events: TavernOperation,
+        resumeTools: Boolean = false,
     ) {
         val settings = settingsStore.awaitLoaded()
         val initialConversation = getConversationFlow(conversationId).value
@@ -1612,210 +1620,234 @@ class ChatService(
         }
         val useExternalWebSearch = shouldUseExternalWebSearch(assistant, model)
 
-        runCatching {
+        val session = sessionManager.getOrCreate(conversationId)
+        val pending = session.pendingInjections
+        // Approval never opens a second window, including after process death.
+        var snapshot = pending.take(if (resumeTools) initialConversation.currentMessages.lastOrNull() else null)
+        try {
+            runCatching {
+                // reset suggestions
+                updateConversationState(conversationId) { it.copy(chatSuggestions = emptyList()) }
 
-            // reset suggestions
-            updateConversationState(conversationId) { it.copy(chatSuggestions = emptyList()) }
+                // memory tool
+                // 酒馆模式且不保留工具：请求里没有任何工具，能力告警与 MCP 校验都不适用
+                val tavernToolFree = settings.huadengSettings.enableTavernMode &&
+                    !settings.huadengSettings.tavernModeKeepTools
+                if (!tavernToolFree && !model.abilities.contains(ModelAbility.TOOL)) {
+                    if (useExternalWebSearch || mcpManager.getAllAvailableTools(assistant).isNotEmpty()) {
+                        addError(
+                            IllegalStateException(context.getString(R.string.tools_warning)),
+                            conversationId,
+                            title = context.getString(R.string.error_title_tool_unavailable)
+                        )
+                    }
+                }
 
-            // memory tool
-            // 酒馆模式且不保留工具：请求里没有任何工具，能力告警与 MCP 校验都不适用
-            val tavernToolFree = settings.huadengSettings.enableTavernMode &&
-                !settings.huadengSettings.tavernModeKeepTools
-            if (!tavernToolFree && !model.abilities.contains(ModelAbility.TOOL)) {
-                if (useExternalWebSearch || mcpManager.getAllAvailableTools(assistant).isNotEmpty()) {
+                // check invalid messages
+                checkInvalidMessages(conversationId)
+                val conversation = getConversationFlow(conversationId).value
+
+                // 预构建工具列表只为提前校验（非法 MCP 服务名在此抛错暂停队列）；
+                // 实际请求的工具列表在生成时另行构建，此处的结果不使用。
+                // 酒馆模式不注册 MCP 工具，该校验跳过，否则纯净模式会被 MCP 配置拖停队列
+                if (!settings.huadengSettings.enableTavernMode) try {
+                    chatToolFactory.createTools(
+                        settings = settings,
+                        assistant = assistant,
+                        model = model,
+                        workspaceCwd = conversation.workspaceCwd,
+                    )
+                } catch (error: InvalidMcpServerNamesException) {
+                    sessionManager.get(conversationId)?.messageQueue?.pause()
                     addError(
-                        IllegalStateException(context.getString(R.string.tools_warning)),
-                        conversationId,
-                        title = context.getString(R.string.error_title_tool_unavailable)
+                        error = IllegalStateException(
+                            context.getString(
+                                R.string.error_mcp_invalid_server_name,
+                                error.names.joinToString(", "),
+                            )
+                        ),
+                        conversationId = conversationId,
+                    )
+                    return
+                }
+
+                // start generating
+
+                // ── 上下文滚动压缩（移植自 Rikkahub-Revised）：达到阈值时先生成/刷新摘要 ──
+                val generationMessages = conversation.currentMessages.let {
+                    if (messageRange != null) {
+                        it.subList(messageRange.start, messageRange.endInclusive + 1)
+                    } else {
+                        it
+                    }
+                }
+                // 自动上下文压缩已全部停用：宁可超出模型上限，也不在用户不知情时改写历史。
+                // 只看用户手动压缩留下的检查点，请求窗口从它开始。
+
+                events.start(generationType.value)
+                if (resumeTools) {
+                    snapshot?.checkOwner(conversationId.toString(), assistant.id.toString(), events.hooks)
+                } else {
+                    snapshot = DynamicPrompts.start(
+                        conversationId.toString(), assistant.id.toString(), events.hooks, generationType.value,
                     )
                 }
-            }
 
-            // check invalid messages
-            checkInvalidMessages(conversationId)
-            val conversation = getConversationFlow(conversationId).value
+                // 如果不在前台，提前启动前台 Service：异步启动 + 失败兜底，绝不让 Service 启动阻塞/中断生成
+                if (!isForeground.value && settings.displaySetting.enableNotificationOnMessageGeneration) {
+                    appScope.launch {
+                        runCatching { startGenerationForeground(senderName, conversationId.toString()) }
+                    }
+                }
 
-            // 预构建工具列表只为提前校验（非法 MCP 服务名在此抛错暂停队列）；
-            // 实际请求的工具列表在生成时另行构建，此处的结果不使用。
-            // 酒馆模式不注册 MCP 工具，该校验跳过，否则纯净模式会被 MCP 配置拖停队列
-            if (!settings.huadengSettings.enableTavernMode) try {
-                chatToolFactory.createTools(
-                    settings = settings,
-                    assistant = assistant,
-                    model = model,
-                    workspaceCwd = conversation.workspaceCwd,
-                )
-            } catch (error: InvalidMcpServerNamesException) {
-                sessionManager.get(conversationId)?.messageQueue?.pause()
-                addError(
-                    error = IllegalStateException(
-                        context.getString(
-                            R.string.error_mcp_invalid_server_name,
-                            error.names.joinToString(", "),
-                        )
-                    ),
+                // 监听前后台切换：切后台 600ms 后才启动 FG Service 保活（防短暂切走造成反复启停），
+                // 启动失败不影响生成（Android 12+ 后台启动限制等）
+                val fgJob: Job? = if (settings.displaySetting.enableNotificationOnMessageGeneration) {
+                    appScope.launch {
+                        isForeground.drop(1).debounce(600).collect { foreground ->
+                            if (!foreground) {
+                                runCatching { startGenerationForeground(senderName, conversationId.toString()) }
+                            } else {
+                                stopGenerationForeground()
+                            }
+                        }
+                    }
+                } else null
+
+                val targets = GenerationMessageTargets(conversation)
+                generationLoop.generateText(
                     conversationId = conversationId,
-                )
-                return
-            }
+                    settings = settings,
+                    model = model,
+                    generationType = generationType,
+                    processingStatus = session.processingStatus,
+                    generationHooks = events.hooks,
+                    dynamicPrompts = snapshot,
+                    onFinalReply = events::terminal,
+                    messages = generationMessages,
+                    assistant = assistant,
+                    maxSteps = assistant.totalStepsLimit,
+                    conversationSystemPrompt = conversation.customSystemPrompt,
+                    conversationModeInjectionIds = conversation.modeInjectionIds,
+                    conversationLorebookIds = conversation.lorebookIds,
+                    workspaceCwd = conversation.workspaceCwd,
+                    memories = memoryRepository.getFiles(assistant.memoryId),
+                    inputTransformers = buildGenerationInputTransformers(assistant, settings),
+                    outputTransformers = outputTransformers,
+                    tools = buildGenerationTools(
+                        conversation = conversation,
+                        assistant = assistant,
+                        settings = settings,
+                        model = model,
+                        useExternalWebSearch = useExternalWebSearch,
+                    ),
+                ).onCompletion {
+                    // 取消前台服务；通知由 ChatNotificationManager 通过 AppEventBus 消费
+                    fgJob?.cancel()
+                    stopGenerationForeground()
 
-            // start generating
-            val session = sessionManager.getOrCreate(conversationId)
+                    // 可能被取消了，或者意外结束，兜底更新
+                    val updatedConversation = synchronized(session) {
+                        val current = session.state.value
+                        session.updateConversation(current.copy(
+                            messageNodes = current.messageNodes.map { node ->
+                                node.copy(messages = node.messages.map { it.finishReasoning() })
+                            },
+                            updateAt = Instant.now(),
+                        ))
+                        session.state.value
+                    }
 
-            // ── 上下文滚动压缩（移植自 Rikkahub-Revised）：达到阈值时先生成/刷新摘要 ──
-            val generationMessages = conversation.currentMessages.let {
-                if (messageRange != null) {
-                    it.subList(messageRange.start, messageRange.endInclusive + 1)
-                } else {
-                    it
-                }
-            }
-            // 自动上下文压缩已全部停用：宁可超出模型上限，也不在用户不知情时改写历史。
-            // 只看用户手动压缩留下的检查点，请求窗口从它开始。
+                    // 生成结束：取消 Live Update 通知，后台时发送完成通知
+                    appEventBus.emit(
+                        AppEvent.ChatGenerationEnded(
+                            conversationId = conversationId,
+                            senderName = senderName,
+                            contentPreview = updatedConversation.currentMessages.lastOrNull()
+                                ?.toText()?.take(50)?.trim() ?: "",
+                        )
+                    )
+                }.collect { chunk ->
+                    when (chunk) {
+                        is GenerationChunk.Messages -> {
+                            session.publishChunk(targets, chunk.messages)
 
-            // 如果不在前台，提前启动前台 Service：异步启动 + 失败兜底，绝不让 Service 启动阻塞/中断生成
-            if (!isForeground.value && settings.displaySetting.enableNotificationOnMessageGeneration) {
-                appScope.launch {
-                    runCatching { startGenerationForeground(senderName, conversationId.toString()) }
-                }
-            }
+                            // 前台时停止前台 Service（用户切回来了）
+                            if (isForeground.value) {
+                                stopGenerationForeground()
+                            }
 
-            // 监听前后台切换：切后台 600ms 后才启动 FG Service 保活（防短暂切走造成反复启停），
-            // 启动失败不影响生成（Android 12+ 后台启动限制等）
-            val fgJob: Job? = if (settings.displaySetting.enableNotificationOnMessageGeneration) {
-                appScope.launch {
-                    isForeground.drop(1).debounce(600).collect { foreground ->
-                        if (!foreground) {
-                            runCatching { startGenerationForeground(senderName, conversationId.toString()) }
-                        } else {
-                            stopGenerationForeground()
+                            // 通知等边缘副作用由 ChatNotificationManager 消费；
+                            // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
+                            chunk.messages.lastOrNull()?.let { lastMessage ->
+                                appEventBus.tryEmit(
+                                    AppEvent.ChatGenerationUpdate(conversationId, lastMessage, senderName)
+                                )
+                            }
                         }
                     }
                 }
-            } else null
+            }.onFailure {
+                // 兜底取消 Live Update 通知（生成开始前失败时 onCompletion 不会执行）
+                appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+                if (it is CancellationException) {
+                    events.cancel()
+                    throw it
+                }
+                sessionManager.get(conversationId)?.messageQueue?.pause()
 
-            val targets = GenerationMessageTargets(conversation)
-            events.start(generationType.value)
-            generationLoop.generateText(
-                conversationId = conversationId,
-                settings = settings,
-                model = model,
-                generationType = generationType,
-                processingStatus = session.processingStatus,
-                generationHooks = events.hooks,
-                onFinalReply = events::terminal,
-                messages = generationMessages,
-                assistant = assistant,
-                maxSteps = assistant.totalStepsLimit,
-                conversationSystemPrompt = conversation.customSystemPrompt,
-                conversationModeInjectionIds = conversation.modeInjectionIds,
-                conversationLorebookIds = conversation.lorebookIds,
-                workspaceCwd = conversation.workspaceCwd,
-                memories = memoryRepository.getFiles(assistant.memoryId),
-                inputTransformers = buildGenerationInputTransformers(assistant, settings),
-                outputTransformers = outputTransformers,
-                tools = buildGenerationTools(
-                    conversation = conversation,
-                    assistant = assistant,
-                    settings = settings,
-                    model = model,
-                    useExternalWebSearch = useExternalWebSearch,
-                ),
-            ).onCompletion {
-                // 取消前台服务；通知由 ChatNotificationManager 通过 AppEventBus 消费
-                fgJob?.cancel()
+                // 取消前台服务
                 stopGenerationForeground()
 
-                // 可能被取消了，或者意外结束，兜底更新
-                val updatedConversation = synchronized(session) {
-                    val current = session.state.value
-                    session.updateConversation(current.copy(
-                        messageNodes = current.messageNodes.map { node ->
-                            node.copy(messages = node.messages.map { it.finishReasoning() })
-                        },
-                        updateAt = Instant.now(),
-                    ))
-                    session.state.value
-                }
-
-                // 生成结束：取消 Live Update 通知，后台时发送完成通知
-                appEventBus.emit(
-                    AppEvent.ChatGenerationEnded(
-                        conversationId = conversationId,
-                        senderName = senderName,
-                        contentPreview = updatedConversation.currentMessages.lastOrNull()
-                            ?.toText()?.take(50)?.trim() ?: "",
+                it.printStackTrace()
+                // 组装请求时一次性分配上百 MB（多张大图 base64）会 OOM，它不是 Exception，要给明确提示
+                val error = if (it is OutOfMemoryError) {
+                    IllegalStateException(
+                        "Out of memory while building the request. The conversation likely contains too many " +
+                            "or too large images; remove some of them or start a new conversation.",
+                        it
                     )
-                )
-            }.collect { chunk ->
-                when (chunk) {
-                    is GenerationChunk.Messages -> {
-                        session.publishChunk(targets, chunk.messages)
-
-                        // 前台时停止前台 Service（用户切回来了）
-                        if (isForeground.value) {
-                            stopGenerationForeground()
-                        }
-
-                        // 通知等边缘副作用由 ChatNotificationManager 消费；
-                        // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
-                        chunk.messages.lastOrNull()?.let { lastMessage ->
-                            appEventBus.tryEmit(
-                                AppEvent.ChatGenerationUpdate(conversationId, lastMessage, senderName)
-                            )
-                        }
+                } else it
+                addError(error, conversationId, title = context.getString(R.string.error_title_generation))
+                Logging.log(TAG, "handleMessageComplete: $it")
+                Logging.log(TAG, it.stackTraceToString())
+            }.onSuccess {
+                try {
+                    saveCurrent(conversationId, allowShrink = false, committed = { _, saved -> events.complete(saved) }) { it }
+                } catch (e: CancellationException) {
+                    events.cancel()
+                    throw e
+                } catch (e: Exception) {
+                    addError(e, conversationId, title = context.getString(R.string.error_title_operation))
+                    return@onSuccess
+                }
+                val finalConversation = getConversationFlow(conversationId).value
+                val tail = finalConversation.currentMessages.lastOrNull()
+                if (tail != null && tail.getTools().any { it.isPending }) {
+                    val caller = currentCoroutineContext()
+                    synchronized(session) {
+                        caller.ensureActive()
+                        snapshot?.let { pending.park(tail, it) }
+                        snapshot = null
                     }
                 }
-            }
-        }.onFailure {
-            // 兜底取消 Live Update 通知（生成开始前失败时 onCompletion 不会执行）
-            appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
-            if (it is CancellationException) {
-                events.cancel()
-                throw it
-            }
-            sessionManager.get(conversationId)?.messageQueue?.pause()
 
-            // 取消前台服务
-            stopGenerationForeground()
-
-            it.printStackTrace()
-            // 组装请求时一次性分配上百 MB（多张大图 base64）会 OOM，它不是 Exception，要给明确提示
-            val error = if (it is OutOfMemoryError) {
-                IllegalStateException(
-                    "Out of memory while building the request. The conversation likely contains too many " +
-                        "or too large images; remove some of them or start a new conversation.",
-                    it
-                )
-            } else it
-            addError(error, conversationId, title = context.getString(R.string.error_title_generation))
-            Logging.log(TAG, "handleMessageComplete: $it")
-            Logging.log(TAG, it.stackTraceToString())
-        }.onSuccess {
-            try {
-                saveCurrent(conversationId, allowShrink = false, committed = { _, saved -> events.complete(saved) }) { it }
-            } catch (e: CancellationException) {
-                events.cancel()
-                throw e
-            } catch (e: Exception) {
-                addError(e, conversationId, title = context.getString(R.string.error_title_operation))
-                return@onSuccess
-            }
-            val finalConversation = getConversationFlow(conversationId).value
-
-            launchWithConversationReference(conversationId) {
-                generateTitle(conversationId, finalConversation)
-            }
-            launchWithConversationReference(conversationId) {
-                generateSuggestion(conversationId, finalConversation)
-            }
-            // 跨窗口生活流：fire-and-forget 记录本轮可见正文，超阈值时后台压缩旧前缀
-            if (assistant.enableCrossWindowMemory) {
                 launchWithConversationReference(conversationId) {
-                    recordCrossWindowMemory(conversationId, assistant)
+                    generateTitle(conversationId, finalConversation)
                 }
+                launchWithConversationReference(conversationId) {
+                    generateSuggestion(conversationId, finalConversation)
+                }
+                // 跨窗口生活流：fire-and-forget 记录本轮可见正文，超阈值时后台压缩旧前缀
+                if (assistant.enableCrossWindowMemory) {
+                    launchWithConversationReference(conversationId) {
+                        recordCrossWindowMemory(conversationId, assistant)
+                    }
+                }
+                if (assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(finalConversation)
             }
-            if (assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(finalConversation)
+        } finally {
+            snapshot?.close()
         }
     }
 
@@ -2395,6 +2427,7 @@ class ChatService(
         extraSystemMessages: List<UIMessage> = emptyList(),
         maxTokensOverride: Int? = null,
         generationHooks: GenerationHooks? = null,
+        dynamicPrompts: DynamicPrompts? = null,
         onChunk: ((String, List<UIMessagePart>?) -> Unit)? = null,
     ): String {
         val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
@@ -2436,6 +2469,7 @@ class ChatService(
         val boundConversation = conversationId?.let { conversationRepo.getConversationById(it) }
         generationLoop.generateText(
             generationHooks = generationHooks,
+            dynamicPrompts = dynamicPrompts,
             settings = settings,
             model = model,
             messages = messages,
@@ -3597,6 +3631,7 @@ class ChatService(
         val session = sessionManager.get(conversationId) ?: return
         val jobs = synchronized(session) {
             session.messageQueue.pause()
+            session.pendingInjections.clear()
             session.cancelJobs()
         }
         if (jobs.isEmpty()) return
