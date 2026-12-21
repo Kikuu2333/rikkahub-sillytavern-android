@@ -10,6 +10,7 @@ import kotlin.uuid.Uuid
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
@@ -228,6 +229,7 @@ class F06AndroidTest {
                         }
                         val message=if(action=="approval")
                             """{"role":"assistant","content":null,"tool_calls":[{"id":"call06","type":"function","function":{"name":"ask_user","arguments":"{}"}}]}"""
+                        else if(action=="extend") """{"role":"assistant","content":"EXTEND06"}"""
                         else """{"role":"assistant","content":"ANSWER06"}"""
                         val result=if(sse) """data: {"id":"test","created":1,"model":"probe","object":"chat.completion.chunk","choices":[{"index":0,"delta":$message,"finish_reason":"stop"}]}
 
@@ -367,15 +369,19 @@ data: [DONE]
             }
         }
     }
-    @Test fun turns() = lifecycle("turns")
-    @Test fun approval() = lifecycle("approval")
-    @Test fun pendingSwitch() = lifecycle("switch")
-    @Test fun stopPending() = lifecycle("stop")
-    @Test fun commandApproval() = lifecycle("commands")
-    @Test fun rejectAndRetry() = lifecycle("retry")
-    @Test fun rejectedRequest() = lifecycle("fail")
+    @Test fun turns() {
+        val control=lifecycle("control")
+        val injected=lifecycle("turns")
+        check(control==injected)
+    }
+    @Test fun approval() { lifecycle("approval") }
+    @Test fun pendingSwitch() { lifecycle("switch") }
+    @Test fun stopPending() { lifecycle("stop") }
+    @Test fun commandApproval() { lifecycle("commands") }
+    @Test fun rejectAndRetry() { lifecycle("retry") }
+    @Test fun rejectedRequest() { lifecycle("fail") }
 
-    private fun lifecycle(mode:String)=runBlocking<Unit>(Dispatchers.IO) {
+    private fun lifecycle(mode:String):String=runBlocking(Dispatchers.IO) {
         u3Emulator()
         val graph=GlobalContext.get()
         val repo=graph.get<ConversationRepository>()
@@ -419,14 +425,14 @@ data: [DONE]
                     val p=checkNotNull(manager.get(id)).pendingInjections
                     return p.javaClass.getDeclaredField("paused").apply{isAccessible=true}.get(p)!=null
                 }
-                command("COMMAND06")
-                if(mode!="commands") js("""
+                if(mode!="control") command("COMMAND06")
+                if(mode!="commands" && mode!="control") js("""
                     window.calls06=0
                     injectPrompts([{id:'same',content:'ACTIVE06 {{lastUserMessage}}',filter:async()=>{calls06++;return true}},
                         {id:'false',content:'NO06',filter:()=>false}],{once:true})
                 """)
                 server.next=when(mode) {
-                    "turns"->"normal"
+                    "turns","control"->"normal"
                     "retry","fail"->mode
                     else->"approval"
                 }
@@ -436,23 +442,30 @@ data: [DONE]
                 fun checkBodies() {
                     for (raw in server.calls) {
                         check(raw.split("COMMAND06").size==2 && "NO06" !in raw)
-                        if(mode!="commands") check(raw.split("ACTIVE06 PLAYER").size==2)
+                        if(mode!="commands" && mode!="control") check(raw.split("ACTIVE06 PLAYER").size==2)
                     }
                 }
-                checkBodies()
-                if(mode!="commands") check(js("return calls06")=="1")
+                if(mode!="control") checkBodies()
+                if(mode!="commands" && mode!="control") check(js("return calls06")=="1")
                 when(mode) {
-                    "turns"->{
+                    "turns","control"->{
                         check(tail().toText()=="ANSWER06")
-                        command("REGEN06")
+                        if(mode!="control") command("REGEN06")
                         service.regenerateAtMessage(id,tail())
                         join()
-                        check(server.calls.size==2 && "REGEN06" in server.calls.last())
-                        command("CONT06")
+                        check(server.calls.size==2 && ("REGEN06" in server.calls.last())==(mode!="control"))
+                        val prior=tail()
+                        check(prior.toText()=="ANSWER06")
+                        if(mode!="control") command("CONT06")
+                        server.next="extend"
                         service.continueGeneration(id)
                         join()
-                        check(server.calls.size==3 && "CONT06" in server.calls.last())
-                        check(tail().toText().split("ANSWER06").size==3)
+                        check(server.calls.size==3 && ("CONT06" in server.calls.last())==(mode!="control"))
+                        val result=tail()
+                        log("$mode continuation="+result.toText().replace("\n","/")+" parts="+result.parts.size)
+                        check(result.id==prior.id && result.parts.dropLast(1)==prior.parts)
+                        check(result.toText().split("EXTEND06").size==2 && result.toText().endsWith("EXTEND06"))
+                        check(repo.getConversationById(id)!!.messageNodes.last().currentMessage.let { it.id==result.id && it.parts==result.parts && it.mvuData==result.mvuData && it.mvuRevision==result.mvuRevision })
                     }
                     "retry"->check(server.calls.size>=2 && tail().toText()=="ANSWER06")
                     "fail"->check(tail().toText()!="ANSWER06")
@@ -475,7 +488,12 @@ data: [DONE]
                                 check(server.calls.size==2)
                                 checkBodies()
                                 check("choice06" in server.calls.last() && "call06" in server.calls.last())
-                                check(tail().toText()=="ANSWER06")
+                                val result=tail()
+                                log("$mode response="+result.toText().replace("\n","/")+" tools="+result.getTools().size)
+                                check(result.parts.filterIsInstance<UIMessagePart.Text>().joinToString(""){it.text}=="ANSWER06")
+                                val tool=result.getTools().single()
+                                check(tool.toolCallId=="call06" && tool.isExecuted && tool.output.single()==UIMessagePart.Text("choice06"))
+                                check(repo.getConversationById(id)!!.messageNodes.last().currentMessage.let { it.id==result.id && it.parts==result.parts && it.mvuData==result.mvuData && it.mvuRevision==result.mvuRevision })
                             }
                         }
                     }
@@ -488,6 +506,7 @@ data: [DONE]
                     check("NEXT06" !in server.calls.last() && "LATER06" !in server.calls.last())
                 } else check(Store.commands(key).isEmpty())
                 log("lifecycle OK $mode")
+                tail().toText()
             } finally {
                 Store.clearCommands(key)
                 settings.update(old)
