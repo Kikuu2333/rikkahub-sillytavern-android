@@ -56,6 +56,14 @@ if (enableFirebase) {
     apply(plugin = "com.google.gms.google-services")
     apply(plugin = "com.google.firebase.crashlytics")
 }
+// CI-only. No Android x86_64 wheel exists for the optional PDF rasterizer.
+val u3aEmulator = providers.gradleProperty("hdU3aEmulator").orNull == "true"
+if (u3aEmulator) {
+    require(gradle.startParameter.taskNames.all {
+        it == ":app:assembleDebug" || it == ":app:assembleDebugAndroidTest"
+    } && gradle.startParameter.taskNames.isNotEmpty())
+}
+
 // Python 引擎配置 — Chaquopy 新 DSL
 chaquopy {
     defaultConfig {
@@ -108,7 +116,7 @@ chaquopy {
             // 出一张静态 PNG，8.1 MB 换来的能力与它高度重叠。
             install("ebooklib")
             install("pyyaml")          // convert.py 的 yaml 分支用它做严格解析
-            install("pypdfium2")       // 自带 android wheel 的 PDFium，PDF 页面渲染
+            if (!u3aEmulator) install("pypdfium2")       // 自带 android wheel 的 PDFium，PDF 页面渲染
 
             // ── 符号数学与代码解析 ──────────────────────────────
             // 纯 Python 无原生依赖，且都是「聊天里真的会用到」的：
@@ -254,7 +262,7 @@ android {
 
         ndk {
             // 只出 arm64-v8a 单一 APK（Chaquopy 要求 ndk.abiFilters，故不再用 splits abi）
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += if (u3aEmulator) listOf("x86_64") else listOf("arm64-v8a")
         }
 
         externalNativeBuild {
