@@ -15,6 +15,7 @@ export function installInjections(bus, bridge, getRun, current) {
     // no async caller identity, even after abort/rebind. Keep only pending tokens
     // until actual settlement or realm destruction, never a run or a frame.
     const unsettled = new Set();
+    let warned = false;
     const release = tokens => tokens.forEach(token => callbacks.delete(token));
     const valid = run => !!run?.hookKey && current(run);
     function publish() {
@@ -105,7 +106,10 @@ export function installInjections(bus, bridge, getRun, current) {
             const fn = entry.fn;
             return (await fn()) === true && entry.alive();
         } catch (_) { return false; }
-        finally { unsettled.delete(item.token); }
+        finally {
+            unsettled.delete(item.token);
+            if (!unsettled.size) warned = false;
+        }
     }
 
     function start(id) {
@@ -119,6 +123,8 @@ export function installInjections(bus, bridge, getRun, current) {
         // Do not let an orphaned filter enter a new registration lane. No
         // listener edits this turn, but the native operation can still proceed.
         if (!request.filters && unsettled.size) {
+            if (!warned) console.warn('Dynamic registration skipped: unresolved filter');
+            warned = true;
             bridge('completeInjection', key, id, '[]');
             return true;
         }
@@ -155,7 +161,7 @@ export function installInjections(bus, bridge, getRun, current) {
                 run.injectionWindow = null;
                 const open = read();
                 const accepted = open && bridge('completeInjection', key, id, reply);
-                if (!open || !reply || accepted === false) release(lane.edits.filter(row => row.hasFilter).map(row => row.token));
+                if (!accepted || !reply) release(lane.edits.filter(row => row.hasFilter).map(row => row.token));
             }
         })();
         return true;

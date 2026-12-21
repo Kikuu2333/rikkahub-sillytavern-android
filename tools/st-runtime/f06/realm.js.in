@@ -1,0 +1,49 @@
+    const checkRealm = await page.evaluate(async () => {
+        const edits = [];
+        Object.assign(RikkaBridge, {
+            openInjectionFrame: () => 'child',
+            editInjections(key, rows) {
+                if (key !== window.hooks.key) throw Error('wrong owner');
+                edits.push(...JSON.parse(rows));
+                return true;
+            },
+        });
+        const frame = document.createElement('iframe');
+        document.body.appendChild(frame);
+        const child = frame.contentWindow;
+        __rikkaInstallFrameApi(child);
+        const helper = child.TavernHelper;
+        for (const name of ['injectPrompts','uninjectPrompts']) {
+            if (typeof child[name] !== 'function' || helper[name] !== child[name] ||
+                helper._bind['_'+name] !== child[name]) throw Error('missing child binding '+name);
+        }
+        child.injectPrompts([{id:'frame'}]);
+        child.TavernHelper.uninjectPrompts(['frame']);
+        const stale = child.injectPrompts;
+        child.__rikkaDisposeInjections();
+        frame.remove();
+        let denied = false;
+        try { stale([{id:'retired'}]); } catch { denied = true; }
+        if (!denied) throw Error('detached frame wrote');
+
+        const gate = Promise.withResolvers();
+        const ctx = SillyTavern.getContext();
+        window.injectPrompts([{id:'timeout',filter:async()=>{
+            await gate.promise;
+            ctx.setExtensionPrompt('late06','leak',1,0);
+            return true;
+        }}]);
+        const result = await new Promise(resolve => {
+            RikkaBridge.readInjection = () => JSON.stringify({filters:[edits.at(-1)]});
+            RikkaBridge.completeInjection = (_,id,rows) => { resolve(JSON.parse(rows)); return true; };
+            if (!__rikkaRunInjection('timeout')) throw Error('no filter host');
+        });
+        gate.resolve();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        ctx.setExtensionPrompt('fresh06','live',1,0);
+        ctx.setExtensionPrompt('fresh06','',1,0);
+        return { writes:edits.map(row=>[row.frame,row.id]), result, mirror:'late06' in ctx.extensionPrompts };
+    });
+    console.log('filter/iframe',checkRealm);
+    assert.deepEqual(checkRealm,{writes:[['child','frame'],['child','frame'],['host','timeout'],
+        ['host','fresh06'],['host','fresh06']],result:[],mirror:false});

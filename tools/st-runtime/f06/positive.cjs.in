@@ -14,6 +14,7 @@
                             const result=JSON.parse(text);
                             for (const item of result) if (item.frame === 'host') item.frame = frame;
                             resolve(JSON.stringify(result));
+                            return true;
                         },
                     });
                     if (!__rikkaRunInjection(dynamic)) reject(Error('no injection endpoint'));

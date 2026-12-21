@@ -1899,7 +1899,6 @@ const stCtx = {
             const k = String(key == null ? '' : key).trim();
             if (!k) return;
             const val = value == null ? '' : String(value);
-            stCtx.extensionPrompts[k] = { value: val, position: position, depth: depth, scan: !!scan, role: role };
             if (!val) {
                 shimInject.uninjectPrompts([k]);
             } else {
@@ -1917,6 +1916,8 @@ const stCtx = {
                     should_scan: !!scan, filter,
                 }]);
             }
+            // A denied late filter must not mutate the compatibility mirror either.
+            stCtx.extensionPrompts[k] = { value: val, position: position, depth: depth, scan: !!scan, role: role };
         } catch (_e) { /* noop */ }
     },
     updateChatMetadata: (patch) => {
@@ -3948,6 +3949,8 @@ window.__rikkaInstallFrameApi = w => {
         const th = w.TavernHelper;
         if (!th) return;
         if (owned) {
+            // A newly installed script frame may have no JSR alias table yet.
+            th._bind ??= {};
             for (const [name, fn] of Object.entries(owned)) {
                 w[name] = th[name] = fn;
                 if (th._bind) th._bind['_' + name] = fn;

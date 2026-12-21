@@ -52,6 +52,10 @@ def between(path,start,stop):
     text=path.read_text()
     i=text.index(start)
     return text[i:text.index(stop,i)]
+# Marker-only wire scenarios omit Android macro/author settings. Take the
+# post-macro insertion call from its actual production location.
+placeholder=t.with_name('PlaceholderTransformer.kt')
+post=next(line for line in placeholder.read_text().splitlines() if 'return ctx.dynamicPrompts?.insert(' in line)
 put('Turns.kt',"""package fixture
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.*
@@ -77,7 +81,7 @@ internal class Turns(val book:Lorebook) {
 """+between(t,'            activeStickyEntries = stickyTracker','            authorNotePosition = ctx.settings')+
     between(t,'            tickState = !alreadyTicked','            // 世界书 outlet')+"""
             outletSink={outlets=it},
-"""+between(t,'            onResolved = { resolved ->','    /**\n     * 官方 Vector')+"}")
+"""+between(t,'            onResolved = { resolved ->','    /**\n     * 官方 Vector').replace('        return result',post)+"}")
 
 x=base/'ui/pages/chat/ChatSlashHost.kt'
 sl=slash/'StSlashExecutor.kt'
@@ -160,7 +164,7 @@ lib=Path(os.environ['F05_LIB'])
 jars=':'.join(str(p) for p in lib.glob('*.jar'))
 sub.run(['java','-cp',jars,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-nowarn',
          '-Xfriend-paths='+cp,'-cp',cp+':'+jars,'-d',out/'probe.jar',*out.glob('*.kt')],check=True)
-put('provider.cjs',(f/'provider.cjs').read_text().replace(".find(m => m.role === 'user')",".findLast(m => m.role === 'user')").replace(
+put('provider.cjs',(f/'provider.cjs').read_text().replace('    assert.ok(done);',(here/'realm.js.in').read_text()+'    assert.ok(done);').replace(".find(m => m.role === 'user')",".findLast(m => m.role === 'user')").replace(
     '            if (!packet.id) continue;', (here/'positive.cjs.in').read_text()).replace(
     '        const count =', (here/'listener.js.in').read_text()+'        const count ='))
 put('browser.cjs',(here.parent/'mvu-browser.cjs').read_text().replace('./f05/provider.cjs','./provider.cjs').replace(
