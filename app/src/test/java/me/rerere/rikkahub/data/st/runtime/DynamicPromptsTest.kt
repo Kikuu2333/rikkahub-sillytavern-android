@@ -102,6 +102,29 @@ class DynamicPromptsTest {
         assertNull(start())
     }
 
+    @Test fun rejectedOrCancelledWindowReleasesStagedFilters() = runBlocking {
+        val released = mutableListOf<String>()
+        doc.release = { released.addAll(it) }
+        doc.listening = true
+        doc.wake = { id ->
+            val rows = edit("temp", filter = true).dropLast(1) + "," +
+                edit("lost", filter = true, source = "detached").drop(1)
+            doc.complete(id, rows)
+        }
+        check(runCatching { start() }.exceptionOrNull() is CancellationException)
+        assertEquals(listOf("temp", "lost"), released)
+        var request = ""
+        doc.wake = { request = it; true }
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { start() }
+        check(doc.complete(request, edit("cancel", filter = true)))
+        job.cancelAndJoin()
+        assertEquals(listOf("temp", "lost", "cancel"), released)
+        check(!doc.complete(request, edit("late")))
+        assertTrue(Store.claim(chat,doc).isEmpty())
+        assertEquals(0, doc.pendingCount)
+        hooks.close()
+    }
+
     @Test fun timeoutAndMissingCallback() = runBlocking {
         val short = InjectionDocument("short",owner,{ true },30)
         short.listening = true

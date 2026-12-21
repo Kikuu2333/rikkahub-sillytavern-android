@@ -38,15 +38,15 @@ class DynamicPrompts private constructor(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             document?.forget(this)
-            finish(batch, document)
+            finish(batch)
         }
     }
 
     companion object {
-        private fun finish(batch: List<Store.Entry>, doc: InjectionDocument?) {
+        private fun finish(batch: List<Store.Entry>) {
             Store.finish(batch, consume = true)
             val tokens = batch.filter { it.prompt.once && it.prompt.hasFilter }.map { it.token }
-            if (tokens.isNotEmpty()) doc?.release?.invoke(tokens)
+            if (tokens.isNotEmpty()) batch.firstNotNullOfOrNull { it.frame }?.document?.release?.invoke(tokens)
         }
 
         internal suspend fun start(
@@ -63,13 +63,19 @@ class DynamicPrompts private constructor(
                 // Claim is the start boundary. Even a denied once entry has spent its opportunity.
                 val allowed = doc?.allowed(batch).orEmpty()
                 currentCoroutineContext().ensureActive()
-                val active = batch.filter { !it.prompt.hasFilter || it.version in allowed }
-                val operation = DynamicPrompts(chat, assistant, doc, batch, active)
+                val active = batch.filter {
+                    (!it.prompt.hasFilter || it.version in allowed) &&
+                        (it.prompt.shouldScan || it.prompt.position != "none")
+                }
+                // Commands and denied filters carry no JS input into a request.
+                // The claim still owns once cleanup, even without a live document.
+                val source = doc?.takeIf { active.any { entry -> entry.frame != null } }
+                val operation = DynamicPrompts(chat, assistant, source, batch, active)
                 operation.validate()
-                doc?.track(operation)
+                source?.track(operation)
                 return operation
             } catch (failure: Throwable) {
-                finish(batch, doc)
+                finish(batch)
                 throw failure
             }
         }

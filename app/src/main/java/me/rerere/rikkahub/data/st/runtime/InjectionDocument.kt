@@ -95,27 +95,55 @@ internal class InjectionDocument(
         valid() && it.reply.isActive && it.start.elapsedNow().inWholeMilliseconds < timeout
     }?.payload
 
-    fun complete(id: String, result: String) {
-        if (read(id) != null) requests[id]?.reply?.complete(result)
+    fun complete(id: String, result: String): Boolean =
+        read(id) != null && requests[id]?.reply?.complete(result) == true
+
+    // A valid frame can stage filters in a batch rejected because another
+    // frame detached, or because the coroutine was cancelled after JS replied.
+    private fun discardStaged(result: String) {
+        val tokens = runCatching {
+            Json.parseToJsonElement(result).jsonArray.mapNotNull {
+                val row = it.jsonObject
+                if (row["hasFilter"] == JsonPrimitive(true)) row["token"]?.jsonPrimitive?.content else null
+            }
+        }.getOrNull() ?: return
+        if (tokens.isNotEmpty()) release(tokens)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun exchange(payload: JsonObject): String? {
         val id = Uuid.random().toString()
         val request = Request(payload.toString())
+        var delivered = false
         requests[id] = request
         try {
             if (!valid() || !wake(id)) return null
-            return withTimeoutOrNull(timeout) { request.reply.await() }?.takeIf { valid() }
+            val result = withTimeoutOrNull(timeout) { request.reply.await() } ?: return null
+            if (!valid()) return null
+            delivered = true
+            return result
         } finally {
             requests.remove(id)
+            // Win cancellation vs complete atomically. A losing JS complete
+            // returns false and releases its own tokens.
+            request.reply.cancel()
+            if (!delivered && "filters" !in payload && !request.reply.isCancelled) {
+                discardStaged(request.reply.getCompleted())
+            }
         }
     }
 
     suspend fun before(type: String) {
         if (!listening) return
         val result = exchange(buildJsonObject { put("type", type) })
-        currentCoroutineContext().ensureActive()
-        if (result == null || !edit(result)) throw CancellationException("Dynamic registration window unavailable")
+            ?: throw CancellationException("Dynamic registration window unavailable")
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!edit(result)) throw CancellationException("Dynamic registration window rejected")
+        } catch (failure: Throwable) {
+            discardStaged(result)
+            throw failure
+        }
     }
 
     suspend fun allowed(entries: List<Store.Entry>): Set<Long> {

@@ -11,6 +11,10 @@ export function installInjections(bus, bridge, getRun, current) {
     // One JS realm, even when activeRun changes. An outstanding listener may
     // still resolve a bare global through the new window. Fail closed until it settles.
     let windowOwner = null;
+    // A timeout ends the host wait, not the JS function. Bare window calls have
+    // no async caller identity, even after abort/rebind. Keep only pending tokens
+    // until actual settlement or realm destruction, never a run or a frame.
+    const unsettled = new Set();
     const release = tokens => tokens.forEach(token => callbacks.delete(token));
     const valid = run => !!run?.hookKey && current(run);
     function publish() {
@@ -51,6 +55,7 @@ export function installInjections(bus, bridge, getRun, current) {
         w.addEventListener('pagehide', dispose, { once: true });
         w.__rikkaDisposeInjections = dispose;
         function edit(rows) {
+            if (unsettled.size) throw new Error('Injection edit denied: unresolved filter');
             if (!alive() || (windowOwner && windowOwner !== run)) return unavailable();
             const lane = run.injectionWindow;
             if (lane) {
@@ -94,10 +99,13 @@ export function installInjections(bus, bridge, getRun, current) {
     async function evaluate(item) {
         const entry = callbacks.get(item.token);
         if (!entry?.alive() || entry.id !== item.id || entry.frame !== item.frame) return false;
+        if (unsettled.has(item.token)) return false;
+        unsettled.add(item.token);
         try {
             const fn = entry.fn;
             return (await fn()) === true && entry.alive();
         } catch (_) { return false; }
+        finally { unsettled.delete(item.token); }
     }
 
     function start(id) {
@@ -108,6 +116,12 @@ export function installInjections(bus, bridge, getRun, current) {
         const payload = read();
         if (!payload) return false;
         const request = JSON.parse(payload);
+        // Do not let an orphaned filter enter a new registration lane. No
+        // listener edits this turn, but the native operation can still proceed.
+        if (!request.filters && unsettled.size) {
+            bridge('completeInjection', key, id, '[]');
+            return true;
+        }
         const lane = { edits: [], active: () => !request.filters && !!read() };
         windowOwner = run;
         run.injectionWindow = lane;
@@ -116,13 +130,15 @@ export function installInjections(bus, bridge, getRun, current) {
             try {
                 if (request.filters) {
                     const passed = [];
+                    let collecting = true;
                     let timer;
                     await Promise.race([
                         Promise.all(request.filters.map(async item => {
-                            if (await evaluate(item)) passed.push(item);
+                            if (await evaluate(item) && collecting) passed.push(item);
                         })),
                         new Promise(resolve => { timer = setTimeout(resolve, 1000); }),
                     ]);
+                    collecting = false;
                     clearTimeout(timer);
                     reply = JSON.stringify(passed);
                 } else {
@@ -138,8 +154,8 @@ export function installInjections(bus, bridge, getRun, current) {
                 windowOwner = null;
                 run.injectionWindow = null;
                 const open = read();
-                if (open) bridge('completeInjection', key, id, reply);
-                if (!open || !reply) release(lane.edits.filter(row => row.hasFilter).map(row => row.token));
+                const accepted = open && bridge('completeInjection', key, id, reply);
+                if (!open || !reply || accepted === false) release(lane.edits.filter(row => row.hasFilter).map(row => row.token));
             }
         })();
         return true;

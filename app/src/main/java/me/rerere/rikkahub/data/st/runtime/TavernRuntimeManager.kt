@@ -3354,9 +3354,8 @@ object TavernRuntimeManager {
         fun readInjection(key: String, id: String): String? = hooks(key)?.injections?.read(id)
 
         @JavascriptInterface
-        fun completeInjection(key: String, id: String, result: String) {
-            hooks(key)?.injections?.complete(id, result)
-        }
+        fun completeInjection(key: String, id: String, result: String): Boolean =
+            hooks(key)?.injections?.complete(id, result) == true
 
         @JavascriptInterface
         fun saveChat() {

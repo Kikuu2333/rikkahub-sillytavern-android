@@ -1,0 +1,46 @@
+package fixture
+
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore as Store
+
+fun main(args:Array<String>) = runBlocking {
+    val old=args[1].toBoolean()
+    val traces=java.io.File(args[0]).readLines()
+    check(traces.size==3)
+    for (line in traces) {
+        val trace=Json.parseToJsonElement(line).jsonArray
+        val key=trace.first().jsonObject.getValue("frame").jsonPrimitive.content
+        val chat=key.take(1)
+        val hooks=GenerationHooks(key,RuntimeBinding().bind(chat,"actor"),{true},{false})
+        val doc=hooks.injections
+        val frame=doc.open()
+        for (row in trace) {
+            check(row.jsonObject["frame"]==JsonPrimitive(key))
+            check(doc.edit(JsonArray(listOf(JsonObject(row.jsonObject+("frame" to JsonPrimitive(frame))))).toString()))
+        }
+        val final=Store.claim(chat,doc).map{it.key.id to it.prompt.content}
+        println("Store $key=$final")
+        check(final==if(old && key!="A") listOf("leak" to "late") else listOf("protected" to "keep"))
+        hooks.close()
+        check(Store.claim(chat,doc).isEmpty())
+    }
+    for (denied in listOf(false,true)) {
+        val hooks=GenerationHooks("host",RuntimeBinding().bind("test","actor"),{true},{false})
+        val doc=hooks.injections
+        if (denied) {
+            val frame=doc.open()
+            check(doc.edit("""[{"frame":"$frame","id":"deny","token":"test","content":"denied","position":"in_chat","depth":0,"role":"user","shouldScan":true,"once":true,"hasFilter":true}]"""))
+            doc.wake={ id->doc.complete(id,"[]");true }
+        } else Store.command("test","cmd",Store.InjectedPrompt("cmd","chat",0,"system","cmd",true,true))
+        val operation=DynamicPrompts.start("test","actor",hooks,"normal")!!
+        hooks.close()
+        val valid=runCatching{operation.checkOwner("test","actor",null)}.isSuccess
+        println("doc closed denied=$denied valid=$valid")
+        check(valid!=old)
+        check(operation.scan==if(denied) "" else "cmd")
+        operation.close()
+        check(Store.claim("test",null).isEmpty())
+    }
+}
