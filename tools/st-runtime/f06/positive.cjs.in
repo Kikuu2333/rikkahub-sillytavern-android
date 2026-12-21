@@ -1,0 +1,41 @@
+            if (packet.dynamic) {
+                const value = await page.evaluate(({ dynamic, payload, frame }) => new Promise((resolve, reject) => {
+                    const live = (key, id) => key === window.hooks.key && id === dynamic;
+                    // Translate the fixture's single main frame alias to the probe JVM's UUID.
+                    const query = JSON.parse(payload);
+                    for (const item of query.filters || []) {
+                        if (item.frame !== frame) return reject(Error('wrong injection owner'));
+                        item.frame = 'host';
+                    }
+                    Object.assign(RikkaBridge, {
+                        readInjection: (key, id) => live(key,id) ? JSON.stringify(query) : null,
+                        completeInjection(key, id, text) {
+                            if (!live(key,id)) return reject(Error('wrong reply'));
+                            const result=JSON.parse(text);
+                            for (const item of result) if (item.frame === 'host') item.frame = frame;
+                            resolve(JSON.stringify(result));
+                        },
+                    });
+                    if (!__rikkaRunInjection(dynamic)) reject(Error('no injection endpoint'));
+                }), packet);
+                jvm.stdin.write(JSON.stringify([packet.dynamic,value,'injection'])+'\n');
+                continue;
+            }
+            if (packet.passed && ['wire','tool','retry','approval','abort','plain'].includes(packet.passed)) {
+                const calls = await page.evaluate(() => {
+                    const result=window.calls06;
+                    window.calls06=[0,0];
+                    return result;
+                });
+                assert.deepEqual(calls,[1,1]);
+            }
+            if (!packet.id) continue;
+            if (scenario === 'plain') {
+                assert.match(packet.payload,/KEY06slash/);
+                assert.match(packet.payload,/WI06hitscan/);
+                assert.doesNotMatch(packet.payload,/KEY06scan/);
+            }
+            if (['wire','tool','retry','approval','abort'].includes(scenario)) {
+                assert.match(packet.payload,/已遮蔽/);
+                assert.doesNotMatch(packet.payload,/KEY06|WI06hit/);
+            }

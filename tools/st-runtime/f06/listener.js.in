@@ -1,0 +1,21 @@
+        window.calls06=[0,0];
+        eventOn('GENERATION_AFTER_COMMANDS', async (type, options, dry) => {
+            if (type !== 'normal' || dry !== false) throw Error('window arguments');
+            window.calls06[0]++;
+            const old=injectPrompts([{id:'send', content:'KEY06old'}, {id:'gone',content:'KEY06gone'}]);
+            await new Promise(resolve=>setTimeout(resolve,12));
+            injectPrompts([
+                {id:'no', content:'KEY06no', position:'none'},
+                {id:'scan', content:'KEY06scan', position:'none', should_scan:true},
+                {id:'send', content:'KEY06new', role:'user', depth:1},
+                {id:'both', content:'KEY06both', role:'assistant', depth:2, should_scan:true, filter:async()=>{
+                    await new Promise(resolve=>setTimeout(resolve,10));
+                    window.calls06[1]++;
+                    return true;
+                }},
+                {id:'deny', content:'KEY06deny', should_scan:true, filter:async()=>false},
+                {id:'far', content:'KEY06far', depth:10000},
+            ],{once:true});
+            uninjectPrompts(['gone']);
+            old.uninject();
+        });

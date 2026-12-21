@@ -1,0 +1,109 @@
+package fixture
+
+import kotlinx.serialization.json.*
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.model.Lorebook
+import me.rerere.rikkahub.data.model.PromptInjection.RegexInjection
+import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore as Store
+
+fun commands(chat:String) {
+    val host=Host(chat)
+    check(runCatching { Host(chat,false).execute("/inject id=bad NO") }.isFailure)
+    for(bad in listOf("depth=-1","depth=1.2","depth=10001","filter=x","position=unknown","role=bogus")) {
+        check(runCatching { host.execute("/inject id=bad $bad NO") }.isFailure)
+    }
+    check(host.execute("/inject a")!=host.execute("/inject b"))
+    host.execute("/flushinjects")
+    check(host.execute("/inject id=test abc")=="test")
+    check(Store.commands(chat).single().let { it.position=="after" && it.depth==4 })
+    host.execute("/inject id=test")
+    check(Store.commands(chat).isEmpty())
+    host.execute("/inject id=delete first")
+    host.execute("/flushinject delete")
+    check(Store.commands(chat).isEmpty())
+    host.execute("/inject id=before position=before once=true PRE06")
+    host.execute("/inject id=after ephemeral=true POST06")
+    host.execute("/inject id=send position=chat depth=0 scan=true once=true KEY06slash")
+}
+
+val scan=object:InputMessageTransformer{
+    private var operationId:Any?=null
+    private lateinit var turns:Turns
+    override suspend fun transform(ctx:TransformerContext,messages:List<UIMessage>):List<UIMessage>{
+        val operation=ctx.dynamicPrompts ?: return messages
+        val entries=listOf("scan","new","both","no","slash","deny").map {
+            RegexInjection(keywords=listOf("KEY06$it"),content="WI06hit$it")
+        }+listOf(
+            RegexInjection(keywords=listOf("KEY06scan"),scanDepth=0,content="ZERO06"),
+            RegexInjection(keywords=listOf("WI06hitboth"),content="CHAIN06"))
+        val book=Lorebook(entries=entries)
+        scanInputs.clear()
+        if (operationId === operation) {
+            val next=turns.apply(ctx,messages)
+            check(scanInputs.isEmpty() && next.any { "WI06hitboth" in it.toText() })
+            return next
+        }
+        regeneration(ctx,messages)
+        operationId=operation
+        turns=Turns(book)
+        val result=turns.apply(ctx,messages)
+        check(scanInputs.isNotEmpty() && scanInputs.any{"KEY06scan" in it})
+        check(scanInputs.all{ "KEY06new" !in it && "KEY06deny" !in it &&
+            "KEY06no" !in it && it.split("KEY06scan").size<=2 })
+        val text=result.joinToString { it.toText() }
+        check(listOf("WI06hitscan","WI06hitboth","WI06hitslash","CHAIN06").all { it in text }) { text }
+        check(listOf("ZERO06","WI06hitnew","WI06hitno","WI06hitdeny").none { it in text })
+        // Repeat the same input without the buffer and with minimum activation widening.
+        val widen=Lorebook(entries=listOf(RegexInjection(keywords=listOf("past"),content="EARLY06")))
+        val early=transformMessages(messages,Assistant(setOf(widen.id)),emptyList(),listOf(widen),
+            worldInfoDepth=1,worldInfoMinActivations=1,dynamicScan=operation.scan)
+        check(early.any { "EARLY06" in it.toText() })
+        val clean=transformMessages(messages,Assistant(setOf(book.id)),emptyList(),listOf(book))
+        check(clean==messages)
+        check(operation.insert(clean,ctx.chatIds,ctx.mainId).any{ "KEY06slash" in it.toText() })
+        return result
+    }
+}
+
+fun inspectWire(body:JsonObject) {
+    val rows=body.getValue("messages").jsonArray
+    val layout=rows.map { it.jsonObject.getValue("role").jsonPrimitive.content to it.toString() }
+    val anchors=listOf("PRE06","WI06hitboth","POST06","KEY06far","past","U06","KEY06both","A06","KEY06new","hooked","KEY06slash")
+    val idx=anchors.map { key -> layout.indices.single { key in layout[it].second } }
+    check(idx==idx.sorted() && idx.distinct().size==idx.size)
+    val roles="system system system system assistant user assistant assistant user user system".split(" ")
+    val stream=body.getValue("stream").jsonPrimitive.boolean
+    check(idx.map{layout[it].first}==roles.map { if(!stream && it=="system") "user" else it })
+    check(idx==if(stream) (0..10).toList() else listOf(0)+(2..11).toList())
+    if (!stream) check("Understood." in layout[1].second)
+    val text=body.toString()
+    for(tag in anchors) check(text.split(tag).size==2)
+    check(listOf("KEY06scan","KEY06no","KEY06old","KEY06deny","KEY06gone","ZERO06").none { it in text })
+    System.err.println("wire "+idx.zip(anchors)+" stream="+body["stream"])
+}
+
+private suspend fun regeneration(ctx:TransformerContext,messages:List<UIMessage>) {
+    val chat = "regeneration"
+    val turns = Turns(Lorebook(entries=listOf(
+        RegexInjection(keywords=listOf("apple06"),content="FIRST06"),
+        RegexInjection(keywords=listOf("berry06"),content="SECOND06"),
+        RegexInjection(keywords=listOf("apple06"),content="STICK06",sticky=3),
+        RegexInjection(keywords=listOf("apple06"),content="OUT06",outletName="o",
+            position=me.rerere.rikkahub.data.model.InjectionPosition.OUTLET))))
+    suspend fun step(content:String?, once:Boolean=false):String {
+        if (content!=null) Store.command(chat,"id", Store.InjectedPrompt("id","none",0,"system",content,true,once))
+        val op=me.rerere.rikkahub.data.st.runtime.DynamicPrompts.start(chat,"actor",null,"regenerate")
+        val next=TransformerContext(ctx.context,ctx.model,ctx.assistant,ctx.settings,ctx.conversationId,
+            dynamicPrompts=op,mainId=ctx.mainId,chatIds=ctx.chatIds)
+        return op.use { turns.apply(next,messages).joinToString { it.toText() } }
+    }
+    check("FIRST06" !in step(null))
+    val first=step("apple06")
+    check("FIRST06" in first && "OUT06" !in first && turns.outlets["o"]=="OUT06")
+    val counter=turns.remaining()
+    val second=step("berry06",once=true)
+    check("FIRST06" !in second && "SECOND06" in second && turns.outlets.isEmpty())
+    val clean=step(null)
+    check("SECOND06" !in clean && "STICK06" in clean && turns.remaining()==counter)
+}
