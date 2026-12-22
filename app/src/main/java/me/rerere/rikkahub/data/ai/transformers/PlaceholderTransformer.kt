@@ -412,13 +412,13 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
     private val frozenTurnMacros =
         java.util.concurrent.ConcurrentHashMap<String, Pair<String, TurnMacroSnapshot>>()
 
-    // Text parts are independent: appending a tool result must not replay earlier parts.
+    // Only assembled prompts need receipts. Real messages are read-only, even on a cold start.
     private data class Source(val scope: String, val owner: String, val occurrence: Int)
-    private data class Render(val digest: String, val text: String)
+    private data class Render(val digest: String, val text: String, val version: Long?)
     private val frozenMessageRenders = java.util.concurrent.ConcurrentHashMap<Source, Render>()
 
     // Process-local receipts, independent of both evictable caches. Retain only digests,
-    // never the original prompt. A different revision of a chat part can write again.
+    // never the original prompt.
     private val expandedVariables = java.util.concurrent.ConcurrentHashMap<Source, String>()
     private fun digest(text: String): String =
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).toHexString()
@@ -494,31 +494,27 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 MacroSource(msg.id).takeUnless { msg.role == MessageRole.SYSTEM || msg.isSynthetic || msg.isInjectedBlock() }
             }
             fun render(text: String, index: Int): String {
-                val chatSource = original?.let { Source(turnKey, it.id.toString(), index) }
-                if ('{' !in text) {
-                    // Editing a macro away and then restoring it is a fresh revision.
-                    if (chatSource != null) {
-                        frozenMessageRenders.remove(chatSource)
-                        expandedVariables.remove(chatSource)
-                    }
-                    return stripInjectedMarker(text)
-                }
+                if ('{' !in text) return stripInjectedMarker(text)
+                // A request regex, continuation projection or cache miss is not an edit.
+                // The explicit continuation suffix is assembled for this turn.
+                val history = original?.takeIf { index >= 0 }
+                val version = history?.let { TavernVariableStore.mutationVersion }
                 val hash = digest(text)
-                val source = chatSource ?: run {
+                val source = history?.let { Source(turnKey, it.id.toString(), index) } ?: run {
                     val owner = "${lastUserMsgId ?: msg.id}:${msg.role}:$hash"
                     val nth = occurrences.getOrDefault(owner, 0)
                     occurrences[owner] = nth + 1
                     Source(turnKey, owner, nth)
                 }
-                val cachedText = frozenMessageRenders[source]?.takeIf { it.digest == hash }?.text
+                val cachedText = frozenMessageRenders[source]?.takeIf { it.digest == hash && it.version == version }?.text
                 return cachedText ?: run {
                     val rendered = stripInjectedMarker(
-                        replacePlaceholders(text, ctx, engine, settingsStore, messages, frozen, allowVarMutations = true) {
+                        replacePlaceholders(text, ctx, engine, settingsStore, messages, frozen, allowVarMutations = history == null) {
                             expandedVariables.put(source, hash) != hash
                         }
                     )
                     if (frozenMessageRenders.size >= MAX_FROZEN_MESSAGES) frozenMessageRenders.clear()
-                    frozenMessageRenders[source] = Render(hash, rendered)
+                    frozenMessageRenders[source] = Render(hash, rendered, version)
                     rendered
                 }
             }
@@ -545,6 +541,19 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         // Preserve author-note anchors, real message selectors and turn keys.
         // Dynamic rows are already expanded and must not re-enter MacroEngine.
         return ctx.dynamicPrompts?.insert(result, ctx.chatIds, ctx.mainId) ?: result
+    }
+
+    internal fun substituteStoredVariables(
+        settings: Settings,
+        assistant: Assistant,
+        conversationId: Uuid,
+        text: String,
+        capture: ((String) -> String)? = null,
+        names: ((String) -> String)? = null,
+    ): String {
+        if ("{{" !in text) return capture?.invoke(text) ?: text
+        val ctx = PlaceholderCtx(null, null, settings, Model(), assistant, conversationId = conversationId)
+        return MacroEngine(defaultProvider.placeholders, TavernVars).substituteStored(text, ctx, capture, names)
     }
 
     /**

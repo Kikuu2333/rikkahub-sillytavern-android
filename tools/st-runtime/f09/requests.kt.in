@@ -53,11 +53,13 @@ fun main(args: Array<String>) = runBlocking {
     expect("{{incglobalvar::A}}/{{decglobalvar::A}}/{{addglobalvar::A::2}}{{\$A}}", "10/9/11")
     expect("{{\$A--}}/{{\$A+=2}}{{\$A-=1}}{{\$A}}/{{hasglobalvar::A}}", "10/11/true")
     expect("{{flushglobalvar::A}}{{hasglobalvar::A}}/{{flushvar::a}}{{hasvar::a}}", "false/false")
-    val isolated = UIMessage.user("{{.A++}}/{{.A}}")
+    fun stored(text:String,id:Uuid=chat) =
+        PlaceholderTransformer.substituteStoredVariables(config,actor,id,text)
+    val isolated = UIMessage.user(stored("{{.A++}}/{{.A}}"))
     val other = Uuid.random()
     check(PlaceholderTransformer.transform(ctx,listOf(isolated)).single().toText()=="2/2")
     check(PlaceholderTransformer.transform(TransformerContext(Context(),Model(),actor,config,other),
-        listOf(isolated)).single().toText()=="1/1")
+        listOf(UIMessage.user(stored("{{.A++}}/{{.A}}",other)))).single().toText()=="1/1")
     check(read("A")=="2" && vars.macroGet(other.toString(),"A")=="1")
     val version = vars.mutationVersion
     val orphan = UIMessage.user("{{setvar::A::bad}}{{.A++}}{{incvar::A}}")
@@ -102,7 +104,7 @@ fun main(args: Array<String>) = runBlocking {
             return body.map { it.jsonObject.getValue("content").jsonPrimitive.content }
         }
         fun system() = UIMessage.system("S{{incvar::sys}}/{{.short++}}")
-        val user = UIMessage.user("U{{setvar::Name::ok}}{{getvar::Name}}/{{incvar::count}}/{{.count++}}")
+        val user = UIMessage.user(stored("U{{setvar::Name::ok}}{{getvar::Name}}/{{incvar::count}}/{{.count++}}"))
         fun request(type: GenerationType, rows: List<UIMessage>, originals: List<UIMessage> = rows) =
             TransformerContext(Context(),Model(),actor,config,chat,generationType=type,
                 macroSources=rows.map { it.id }.zip(originals.map { if (type == GenerationType.CONTINUE) MacroSource.projected(it) else MacroSource(it.id) }).toMap(),
@@ -116,31 +118,31 @@ fun main(args: Array<String>) = runBlocking {
         }
         val step = request(GenerationType.NORMAL,listOf(user,tool))
         val second = send(step, listOf(system(), user, tool))
-        check(second.take(2)==first && "T1" in second && "42" in second)
+        check(second.take(2)==first && "T" in second && "42" in second)
         val afterTool = vars.mutationVersion
         check(send(step,listOf(system(),user,tool))==second)
         check(send(request(GenerationType.REGENERATE,listOf(user)), listOf(system(),user))==first)
         val rebuilt = listOf(user.copy(id=Uuid.random()), UIMessage.assistant(tool.toText()))
         val continuation = request(GenerationType.CONTINUE,rebuilt,listOf(user,tool))
-        check(send(continuation,listOf(system())+rebuilt)==first+"T1\n")
+        check(send(continuation,listOf(system())+rebuilt)==first+"T\n")
         check(vars.mutationVersion==afterTool)
         val extra = rebuilt.last().copy(parts=listOf(UIMessagePart.Text(tool.toText()+"\nX{{.extra++}}")))
         val extended = rebuilt.dropLast(1) + extra
-        check(send(continuation,extended).last()=="T1\n\nX1")
-        check(read("new")=="1" && read("extra")=="1")
-        val next = UIMessage.user("N{{.count++}}/{{getvar::count}}")
+        check(send(continuation,extended).last()=="T\n\nX1")
+        check(read("new")==null && read("extra")=="1")
+        val next = UIMessage.user(stored("N{{.count++}}/{{getvar::count}}"))
         check(send(ctx,listOf(system(),user,next))==listOf("S2/2","Uok/1/2","N3/3"))
-        val edit = next.copy(parts=listOf(UIMessagePart.Text("E{{decvar::count}}/{{.count--}}")))
+        val edit = next.copy(parts=listOf(UIMessagePart.Text(stored("E{{decvar::count}}/{{.count--}}"))))
         check(send(ctx,listOf(system(),user,edit))==listOf("S2/2","Uok/1/2","E2/1"))
-        val appended = edit.copy(parts=edit.parts+UIMessagePart.Text("{{.count+=4}}{{.count}}"))
+        val appended = edit.copy(parts=edit.parts+UIMessagePart.Text(stored("{{.count+=4}}{{.count}}")))
         val history = listOf(user,appended)
         check(PlaceholderTransformer.transform(ctx,history).last().parts.last()==UIMessagePart.Text("5"))
         check(read("count")=="5")
         val stable = UIMessage.user("{{time}}/{{random}}/{{allchatrange}}/{{.count}}")
         val frozen = PlaceholderTransformer.transform(ctx,listOf(stable)).single().toText()
         check(PlaceholderTransformer.transform(ctx,listOf(stable,user)).first().toText()==frozen)
-        val mixed = UIMessage.user("{{.m=3}}{{incvar::m}}/{{.m--}}/{{addvar::m::2}}{{.m-=1}}{{.m}}/" +
-            "{{.cond??=first}}/{{.cond||=second}}/{{.m+=2}}{{decvar::m}}")
+        val mixed = UIMessage.user(stored("{{.m=3}}{{incvar::m}}/{{.m--}}/{{addvar::m::2}}{{.m-=1}}{{.m}}/" +
+            "{{.cond??=first}}/{{.cond||=second}}/{{.m+=2}}{{decvar::m}}"))
         check(PlaceholderTransformer.transform(ctx,listOf(mixed)).single().toText()=="4/3/4/first/first/5")
         val beforeEviction = vars.mutationVersion
         // Force both production eviction thresholds. Replay must be read-only even on cache miss.
@@ -148,8 +150,8 @@ fun main(args: Array<String>) = runBlocking {
             PlaceholderTransformer.transform(TransformerContext(Context(),Model(),actor,config,Uuid.random()),
                 listOf(UIMessage.user("{{time}}")))
         }
-        check(PlaceholderTransformer.transform(ctx,history).first().toText()=="Uok/5/5")
-        check(PlaceholderTransformer.transform(ctx,listOf(mixed)).single().toText()=="5/5/5/first/first/5")
+        check(PlaceholderTransformer.transform(ctx,history).first().toText()=="Uok/1/2")
+        check(PlaceholderTransformer.transform(ctx,listOf(mixed)).single().toText()=="4/3/4/first/first/5")
         check(read("m")=="5" && read("count")=="5" && vars.mutationVersion==beforeEviction)
         println("M01-M08 OK")
     } finally {

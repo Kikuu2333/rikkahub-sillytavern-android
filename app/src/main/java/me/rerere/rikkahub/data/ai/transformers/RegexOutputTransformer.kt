@@ -28,10 +28,10 @@ internal fun List<UIMessage>.regexDepths(continuing: Boolean = false): Map<Uuid,
 }
 
 internal class MessageRegexes(
-    settings: Settings,
-    assistant: Assistant,
+    private val settings: Settings,
+    private val assistant: Assistant,
     modeIds: Set<Uuid>,
-    conversationId: Uuid?,
+    private val conversationId: Uuid?,
 ) {
     private val scripts = mergeActiveRegexScripts(settings, assistant, modeIds)
     val requestFingerprint = scripts.filter { it.promptOnly }.hashCode()
@@ -40,7 +40,7 @@ internal class MessageRegexes(
     private val character = assistant.tavernData?.nickname?.ifBlank { null } ?: assistant.name
     private val chatKey = conversationId?.toString()
 
-    // Only read substitutions in regex fields. Leave writes for the existing macro stage.
+    // Find patterns, trimStrings and non-persistent stages never authorize writes.
     private fun substitute(value: String): String {
         if ("{{" !in value) return value
         return reads.replace(value) { match ->
@@ -54,8 +54,16 @@ internal class MessageRegexes(
         }
     }
 
+    private fun storedReplacement(template: String, captures: (String) -> String): String =
+        PlaceholderTransformer.substituteStoredVariables(
+            settings, assistant, checkNotNull(conversationId), template, captures, ::substitute,
+        )
+
     fun apply(text: String, placement: Int, stage: RegexStage, depth: Int? = null, edit: Boolean = false) =
-        RegexScriptEngine.getRegexedString(text, scripts, placement, stage, edit, depth, ::substitute)
+        RegexScriptEngine.getRegexedString(
+            text, scripts, placement, stage, edit, depth, ::substitute,
+            storedReplacement = if (stage == RegexStage.PERSIST && conversationId != null) ::storedReplacement else null,
+        )
 
     fun parts(
         parts: List<UIMessagePart>,
@@ -66,7 +74,10 @@ internal class MessageRegexes(
         slash: Boolean = false,
         previous: List<UIMessagePart> = emptyList(),
     ): List<UIMessagePart> {
-        if (scripts.isEmpty()) return parts
+        // The queue reaches this point only on dispatch. Slash commands and greetings
+        // have their own evaluators. Provider text is never itself an executable template.
+        val consume = stage == RegexStage.PERSIST && !slash && (edit || role == MessageRole.USER)
+        if (scripts.isEmpty() && !consume) return parts
         val placement = when (role) {
             MessageRole.USER -> RegexPlacement.USER_INPUT
             MessageRole.ASSISTANT -> if (slash) RegexPlacement.SLASH_COMMAND else RegexPlacement.AI_OUTPUT
@@ -75,7 +86,12 @@ internal class MessageRegexes(
         // Streaming appends parts. Non-streaming providers can coalesce the first
         // delta into the last Text, including a continuation's existing prefill.
         fun rewrite(value: String, old: String?, target: Int): String {
-            if (old == null) return apply(value, target, stage, depth, edit)
+            if (edit && old == value) return value
+            if (consume && conversationId != null && target != RegexPlacement.REASONING) {
+                val stored = PlaceholderTransformer.substituteStoredVariables(settings, assistant, conversationId, value)
+                return apply(stored, target, stage, depth, edit)
+            }
+            if (old == null || edit) return apply(value, target, stage, depth, edit)
             if (value == old || !value.startsWith(old)) return value
             return old + apply(value.substring(old.length), target, stage, depth, edit)
         }

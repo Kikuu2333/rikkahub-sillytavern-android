@@ -38,6 +38,52 @@ class MacroEngine(
     private val vars: MacroVars,
 ) {
 
+    /**
+     * Only consume self-contained variable expressions. Keep request-dependent blocks
+     * intact (including their closing tags). Captures are data, never parser input.
+     */
+    internal fun substituteStored(
+        text: String,
+        ctx: PlaceholderCtx,
+        capture: ((String) -> String)? = null,
+        names: ((String) -> String)? = null,
+    ): String {
+        if ("{{" !in text) return capture?.invoke(text) ?: text
+        val escaped = text.replace("\\{{", ESCAPE_SENTINEL)
+        val state = EvalState(ctx, escaped, capture, names)
+        val result = buildString {
+            var start = 0
+            for (node in parse(escaped)) {
+                val length = when (node) {
+                    is Node.Text -> node.text.length
+                    is Node.Macro -> node.sourceLength
+                }
+                val raw = escaped.substring(start, start + length)
+                start += length
+                when {
+                    node is Node.Macro && node.containsVariable() && node.canStore() ->
+                        append(evalNode(node, state, 0))
+                    names != null && node is Node.Macro && node.name in setOf("user", "char") ->
+                        append(names(raw))
+                    else -> append(capture?.invoke(raw) ?: raw)
+                }
+            }
+        }
+        return result.replace(ESCAPE_SENTINEL, "\\{{")
+    }
+
+    private fun Node.Macro.variable() = name in VARIABLE_MACROS || name.startsWith(".") || name.startsWith("$")
+
+    private fun Node.Macro.children() = sequence {
+        args.forEach { yieldAll(it) }
+        if (name == "if") scopedContent?.let { yieldAll(it) }
+    }.filterIsInstance<Node.Macro>()
+
+    private fun Node.Macro.containsVariable(): Boolean = variable() || children().any { it.containsVariable() }
+
+    private fun Node.Macro.canStore(): Boolean =
+        (variable() || name in STORED_OPERATORS) && children().all { it.canStore() }
+
     /** 解析并求值整段文本。任何解析失败都会原样返回输入，绝不吞文本。 */
     fun substitute(text: String, ctx: PlaceholderCtx): String {
         if (!text.contains("{")) return text
@@ -116,6 +162,7 @@ class MacroEngine(
             val isElse: Boolean = false,
             val operator: String? = null,
             val isClosing: Boolean = false,
+            val sourceLength: Int = raw.length,
         ) : Node()
     }
 
@@ -238,6 +285,7 @@ class MacroEngine(
                 name = name,
                 args = finalArgs.map { parse(it, depth + 1) },
                 scopedContent = contentNodes,
+                sourceLength = end - open,
                 preserveWhitespace = preserveWhitespace,
             ) to end
         }
@@ -356,6 +404,8 @@ class MacroEngine(
     private inner class EvalState(
         val ctx: PlaceholderCtx,
         seedSource: String,
+        val capture: ((String) -> String)? = null,
+        val names: ((String) -> String)? = null,
     ) {
         // One claim per substitution, including nested expressions. Avoid a second
         // variable grammar in the cache and keep variable-free prompts out of the ledger.
@@ -385,7 +435,7 @@ class MacroEngine(
 
     private fun evalNode(node: Node, state: EvalState, depth: Int): String {
         return when (node) {
-            is Node.Text -> node.text
+            is Node.Text -> state.capture?.invoke(node.text) ?: node.text
             is Node.Macro -> {
                 if (node.isClosing || node.isElse) return ""
                 evalMacro(node, state, depth)
@@ -395,6 +445,8 @@ class MacroEngine(
 
     private fun evalMacro(node: Node.Macro, state: EvalState, depth: Int): String {
         val name = node.name
+        if (name == "match" && state.capture != null) return state.capture(node.raw)
+        if ((name == "user" || name == "char") && state.names != null) return state.names(node.raw)
         // 变量简写：{{.var}} {{$var}} 及运算符（= ++ -- += -= || ?? ||= ??= == != > >= < <=）
         if (name.startsWith(".") || name.startsWith("$")) {
             return evalVarShorthand(node, state)
@@ -1002,6 +1054,9 @@ class MacroEngine(
         private val COMPARE_OPS = setOf("==", "!=", ">=", "<=", ">", "<")
         private val VAR_SHORTHAND_OPS = listOf(
             "||=", "??=", "++", "--", "+=", "-=", "==", "!=", ">=", "<=", "||", "??", ">", "<", "=",
+        )
+        private val STORED_OPERATORS = setOf(
+            "if", "else", "trim", "reverse", "space", "newline", "noop", "user", "char", "match", "//", "comment",
         )
         private val VARIABLE_MACROS = setOf(
             "setvar", "getvar", "incvar", "decvar", "addvar", "hasvar", "deletevar", "varexists", "flushvar",

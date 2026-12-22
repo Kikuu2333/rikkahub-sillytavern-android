@@ -568,6 +568,7 @@ object RegexScriptEngine {
         script: RegexScript,
         rawString: String,
         substitute: (String) -> String = { it },
+        storedReplacement: ((String, (String) -> String) -> String)? = null,
     ): String {
         if (script.disabled) return rawString
         if (script.findRegex.isEmpty()) return rawString
@@ -636,7 +637,7 @@ object RegexScriptEngine {
                         val subMatch = regex.find(BoundedRegexCharSequence(tailAfterShield))
                         if (subMatch != null) {
                             sb.append(mVal, 0, afterShieldIdx + subMatch.range.first)
-                            sb.append(buildReplacement(script, subMatch, substitute))
+                            sb.append(buildReplacement(script, subMatch, substitute, storedReplacement))
                             sb.append(tailAfterShield, subMatch.range.last + 1, tailAfterShield.length)
                             cursor = match.range.last + 1
                             matched = true
@@ -655,7 +656,7 @@ object RegexScriptEngine {
                             sb.append(mVal, localCur, pm.range.first)
                             val exactPairMatch = regex.matchEntire(BoundedRegexCharSequence(pm.value))
                             if (exactPairMatch != null) {
-                                sb.append(buildReplacement(script, exactPairMatch, substitute))
+                                sb.append(buildReplacement(script, exactPairMatch, substitute, storedReplacement))
                             } else {
                                 sb.append(pm.value)
                             }
@@ -668,7 +669,7 @@ object RegexScriptEngine {
                         continue
                     }
                 }
-                sb.append(buildReplacement(script, match, substitute))
+                sb.append(buildReplacement(script, match, substitute, storedReplacement))
                 cursor = match.range.last + 1
                 matched = true
                 if (!global) break
@@ -695,6 +696,7 @@ object RegexScriptEngine {
         script: RegexScript,
         match: MatchResult,
         substitute: (String) -> String,
+        storedReplacement: ((String, (String) -> String) -> String)?,
     ): String {
         fun filtered(value: String?): String {
             if (value.isNullOrEmpty()) return ""
@@ -706,7 +708,7 @@ object RegexScriptEngine {
             return out
         }
 
-        val built = REPLACEMENT_TOKEN.replace(script.replaceString) { token ->
+        fun captures(text: String) = REPLACEMENT_TOKEN.replace(text) { token ->
             val num = token.groupValues[1]
             val name = token.groupValues[2]
             when {
@@ -717,7 +719,8 @@ object RegexScriptEngine {
                 else -> filtered(match.value)
             }
         }
-        return substitute(built)
+        return storedReplacement?.invoke(script.replaceString, ::captures)
+            ?: substitute(captures(script.replaceString))
     }
 
     fun getRegexedString(
@@ -728,6 +731,7 @@ object RegexScriptEngine {
         isEdit: Boolean = false,
         depth: Int? = null,
         substitute: (String) -> String = { it },
+        storedReplacement: ((String, (String) -> String) -> String)? = null,
     ): String {
         if (rawString.isEmpty()) return rawString
         var finalString = rawString
@@ -746,7 +750,7 @@ object RegexScriptEngine {
                 val replaced = me.rerere.rikkahub.data.model.replaceWithRegex(finalString, native)
                 if (stage == RegexStage.DISPLAY && replaced != finalString) substitute(replaced) else replaced
             } else {
-                runRegexScript(script, finalString, substitute)
+                runRegexScript(script, finalString, substitute, storedReplacement)
             }
         }
         return finalString

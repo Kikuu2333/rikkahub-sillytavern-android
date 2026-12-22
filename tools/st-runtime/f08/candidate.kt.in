@@ -248,13 +248,16 @@
             parts=listOf(UIMessagePart.Text("A{{incvar::left}}"),UIMessagePart.Text("A{{incvar::right}}")))
         val projected=UIMessage.assistant(historical.toText())
         val gate=Assistant(regexes=listOf(onlySend))
-        check(request(context(gate),listOf(historical)).joinToString("").count { it=='1' }==2)
+        val beforeHistory=vars.mutationVersion
+        check(request(context(gate),listOf(historical)).joinToString("").count { it=='1' }==0)
+        check(vars.mutationVersion==beforeHistory && vars.macroGet(chat.toString(),"left")==null &&
+            vars.macroGet(chat.toString(),"right")==null)
         val afterFirst=vars.mutationVersion
         val originals=mapOf(projected.id to MacroSource.projected(historical))
         repeat(2) {
             val c=TransformerContext(Context(),Model(),gate,Settings(),chat,generationType=GenerationType.CONTINUE,
                 macroSources=originals)
-            check(request(c,listOf(projected))==listOf("WIRE1\nWIRE1"))
+            check(request(c,listOf(projected))==listOf("WIRE\nWIRE"))
             check(vars.mutationVersion==afterFirst)
         }
         check(originals.getValue(projected.id).projection?.first()=="A{{incvar::left}}")

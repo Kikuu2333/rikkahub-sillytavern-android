@@ -3399,7 +3399,7 @@ class ChatService(
         val assistant = settings.getAssistantById(currentConversation.assistantId)
             ?: settings.getCurrentAssistant()
         val processedParts = MessageRegexes(settings, assistant, currentConversation.modeInjectionIds, conversationId)
-            .parts(parts, original.role, RegexStage.PERSIST, edit = true)
+            .parts(parts, original.role, RegexStage.PERSIST, edit = true, previous = original.parts)
         changeMessages(conversationId, setOf(node.id), edit = true) { it.editBranch(node.id, original, processedParts) }
     }
 
