@@ -2,6 +2,8 @@
 
 ## 交接摘要
 
+**F07 阶段性独立审查通过。** review/hd-4a 固定在 `ee52b5b21066449371e66dcea097fcb9a5a418b6`，单项开发结束，仍待联合 Android 正式验收。未快进 fix/mvu-compat。以下为历史交接。
+
 **HD-4A.2 修订完成，等待独立复审。** 基于 7cb25ef 修订 ST context 外部赋值和 frame 草稿归属，业务与专项 d6d35a2。上轮基于 f8bf7e8 修订有效 frame、ST 持有引用和独立设置页 global，业务与测试 5929345。 [F07 记录](HD_4A.md) 对应 review/hd-4a，固定基线 `1b214b1e2c05ecb26d0f7808e1125d62dc495af2`。T06 补录 a24281a，业务 4756e0f，专项 9dbedaf。正式分支保持不变。F07 未正式接受，F08–F10 未启动，Android 构建和真机留待联合验收。
 
 **HD-3B.5 · F01–F06 已按各自范围接受，HD-3A、HD-3B 正式结案。** 正式分支从 HD-U5 的 `41b3d137c94f299cc9adb3aeeecc606d7f81b586` 快进至 `8f0ab58516a7509d483af9ff717755ad385515e8`，随后仅追加验收文档。该结案提交作为 HD-4A 固定基线。
@@ -69,7 +71,7 @@
 | F04 | HD-G3D 正式通过，限 COMPAT 核心功能及已验证原生事件，未验项见第 5 节 | F02、F03 |
 | F05 | [HD-G4C 已正式接受，范围见第 5 节及专项记录](HD_3A.md) | F02 会话校验与 F04 接收端 |
 | F06 | [HD-3B.5 已正式接受](HD_3B_5.md) | 扫描阶段早于 F05 |
-| F07 | [HD-4A.2 修订待独立复审](HD_4A.md) | 为 F09、F10 明确读写行为 |
+| F07 | [阶段性独立审查通过，待联合验收](HD_4A.md) | 为 F09、F10 明确读写行为 |
 | F08 | 总开关已修，层级行为待修 | F10 需确认规则的执行层 |
 | F09 | 首步命名宏门控错误已确认，旧语法症状待复现 | F07 |
 | F10 | 源码中存在时序风险，旧真机根因待复现 | F07–F09 |
@@ -746,7 +748,7 @@ HD-3A.1 已通过两轮独立代码审查，HD-G4A 已通过独立产物审查�
 - 开发仓库为 `Kikuu2333/rikkahub-sillytavern-android`，分支为 `fix/mvu-compat`，从 Fork 的 `huadeng` 基线 `dc7d2ea2cb9eea4bf66ae110e7c7c40e3de53158` 创建。续接时读取本文件，核对 `git status --short --branch` 和 `git rev-parse HEAD`，再按任务授权继续。 [开发分支][devBranch]
 - HD-1B 本地检出位于 `/workspace/rikkahub-sillytavern-android`。HD-0 的原始报告及官方审查副本位于此前的工作区。
 - 后续任务记录工作分支、已验证的提交 SHA 和当前状态。全新检出可取得已推送的提交。未提交改动需另行交接，或保留在同一工作区继续使用。
-- 上游 PR 前由人工决定本记录的处理方式。HD-G3、HD-P1、HD-G4 已收尾。保留审查及构建分支。HD-P2、HD-U、HD-3A 与 HD-3B 已结案。HD-4A.2 修订待独立复审，正式分支未快进。
+- 上游 PR 前由人工决定本记录的处理方式。HD-G3、HD-P1、HD-G4 已收尾。保留审查及构建分支。HD-P2、HD-U、HD-3A 与 HD-3B 已结案。阶段性独立审查通过，待联合验收，正式分支未快进。
 
 [branch]: https://github.com/MiaoWuNYA/rikkahub-sillytavern-android/tree/huadeng
 [devBranch]: https://github.com/Kikuu2333/rikkahub-sillytavern-android/tree/fix/mvu-compat
