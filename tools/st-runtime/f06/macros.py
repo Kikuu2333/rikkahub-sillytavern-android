@@ -138,8 +138,11 @@ if '--f08' in sys.argv:
     if '--f10' in sys.argv:
         probe=run+['fixture.F08Kt',str(out)]
         if '--floors' in sys.argv:
-            sp.run(['node',here.parent/'mvu-browser.cjs','--f10', *(['--hd4c'] if '--hd4c' in sys.argv else [])],
-                   env=dict(os.environ, F10_CP=f'{out}/probe.jar:{cp}', F10_DIR=str(out)),check=True,timeout=90)
+            browser=['node',here.parent/'mvu-browser.cjs','--f10']
+            env=dict(os.environ, F10_CP=f'{out}/probe.jar:{cp}', F10_DIR=str(out))
+            sp.run(browser+(['--hd4c'] if '--hd4c' in sys.argv else []),env=env,check=True,timeout=90)
+            if '--hd4c' not in sys.argv:
+                sp.run(browser,env=dict(env,F10_RESTORE=str(out/'floors.json')),check=True,timeout=90)
         for phase in ['save','restart','interrupt','recover']:
             if phase=='recover':
                 assert (out/'f08.json.partial').exists()

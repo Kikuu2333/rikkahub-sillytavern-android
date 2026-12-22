@@ -28,7 +28,9 @@ object TavernBrowserFixture {
                 """{"stat_data":{"计数器":0,"好感度":50,"事件发生":false},"schema":{"type":"object","properties":{"计数器":{"type":"number"},"好感度":{"type":"number"},"事件发生":{"type":"boolean"}}},"initialized_lorebooks":{},"display_data":{},"delta_data":{}}"""
             } else """{"stat_data":{"count":0},"schema":{"type":"object","properties":{"count":{"type":"number"}}},"initialized_lorebooks":{},"display_data":{},"delta_data":{}}""",
         )
-        val chat = Conversation(assistantId = Uuid.random(), messageNodes = listOf(initial.toMessageNode()))
+        val chat = System.getenv("F10_RESTORE")?.let {
+            Json.decodeFromString<Conversation>(java.io.File(it).readText())
+        } ?: Conversation(assistantId = Uuid.random(), messageNodes = listOf(initial.toMessageNode()))
         val session = ConversationSession(chat.id, chat, this, {})
         val state = session.state
         var wake = false
@@ -109,6 +111,7 @@ object TavernBrowserFixture {
                     "ok"
                 }
                 "hostRead" -> port.rows(payload, "2")
+                "snapshot" -> Json.encodeToString(state.value)
                 "send" -> {
                     val user = UIMessage.user("next").toMessageNode()
                     session.updateConversation(state.value.copy(messageNodes = state.value.messageNodes + user))

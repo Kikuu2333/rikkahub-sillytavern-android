@@ -37,27 +37,12 @@ module.exports = async page => {
             return JSON.parse(await read('WIRE '));
         });
     }
-    const result = await page.evaluate(async () => {
+    const result = await page.evaluate(async restart => {
         const st = await import('/st-runtime/st-compat/script.js');
         const bus = SillyTavern.getContext().eventSource;
         const api = window.__rikkaMessages;
         const put = (id, data) => api.replaceVariables(data, { type: 'message', message_id: id });
         const stats = HP => ({stat_data: { HP, $hidden: 'internal' }});
-        put(0, stats(90));
-        let enter, release;
-        const started = new Promise(resolve => { enter = resolve; });
-        const blocked = new Promise(resolve => { release = resolve; });
-        const holdFirst = async () => {
-            bus.removeListener('message_sent', holdFirst);
-            enter();
-            await blocked;
-            put(1, stats(75));
-        };
-        bus.makeFirst('message_sent', holdFirst);
-        rpc('send');
-        const draining = window.__rikkaDrain();
-        await started;
-        await SillyTavern.getContext().reloadCurrentChat();
         const prompt = ['{{get_message_variable::stat_data}}', '{{format_message_variable::stat_data}}',
             '{{get_message_variable::stat_data.HP}}'];
         const run = async onRead => {
@@ -78,8 +63,28 @@ module.exports = async page => {
                 if (!window.__rikkaRunGenerationHooks('probe')) reject(Error('not ready'));
             });
         };
+        const macroLike = async data => { data.prompt = await window.expandFixture(st.chat, data); };
+        if (restart) {
+            bus.on('generate_after_data', macroLike);
+            return {restored:JSON.parse(rpc('read','{"range":"all"}')).snapshot.rows, sent:await run()};
+        }
+        put(0, stats(90));
+        let enter, release;
+        const started = new Promise(resolve => { enter = resolve; });
+        const blocked = new Promise(resolve => { release = resolve; });
+        const holdFirst = async () => {
+            bus.removeListener('message_sent', holdFirst);
+            enter();
+            await blocked;
+            put(1, stats(75));
+        };
+        bus.makeFirst('message_sent', holdFirst);
+        rpc('send');
+        const draining = window.__rikkaDrain();
+        await started;
+        await SillyTavern.getContext().reloadCurrentChat();
         const shim = await run();
-        bus.on('generate_after_data', async data => { data.prompt = await window.expandFixture(st.chat, data); });
+        bus.on('generate_after_data', macroLike);
         const pending = await run();
         const rows = () => JSON.parse(rpc('read','{"range":"all"}')).snapshot.rows;
         const before = rows();
@@ -113,6 +118,9 @@ module.exports = async page => {
         await entered;
         const joined = await run(resume);
         await second;
+        put(2, {stat_data:{HP:'{{get_message_variable::other}}'}, other:12});
+        const opaque = await run();
+        put(2, stats(37));
         // Stale generation must never refresh the old mirror from another chat.
         const read = RikkaBridge.readMessageRows;
         RikkaBridge.readMessageRows = request => {
@@ -128,12 +136,27 @@ module.exports = async page => {
             window.__rikkaRunGenerationHooks('stale');
         });
         RikkaBridge.readMessageRows = read;
-        return {shim, pending, before, committed, after, empty, cleared, alternate, panel, joined, stale};
-    });
+        return {shim, pending, before, committed, after, empty, cleared, alternate, panel, joined, opaque, stale};
+    }, Boolean(process.env.F10_RESTORE));
     console.log(JSON.stringify(result));
     const baseline = process.argv.includes('--hd4c');
     const missing = ['null','null','null'];
     const hp = n => [JSON.stringify({HP:n}), 'HP: '+n, String(n)];
+    if (process.env.F10_RESTORE) {
+        const saved = JSON.parse(fs.readFileSync(process.env.F10_RESTORE, 'utf8'));
+        for (const [index, node] of saved.messageNodes.entries()) {
+            const row = result.restored[index];
+            assert.equal(row.id, node.id);
+            assert.deepEqual(row.swipe_ids, node.messages.map(m => m.id));
+            assert.deepEqual(row.revisions, node.messages.map(m => String(m.mvuRevision ?? 0)));
+            assert.equal(row.swipe_id, node.selectIndex ?? 0);
+        }
+        assert.deepEqual(result.sent, hp(37));
+        return;
+    }
+    if (process.env.F10_DIR) {
+        fs.writeFileSync(process.env.F10_DIR + '/floors.json', await page.evaluate(() => rpc('snapshot')));
+    }
     if (baseline) assert.match(result.shim[0], /get_message_variable/);
     else assert.deepEqual(result.shim, hp(90));
     assert.equal(result.before[1].variables_present[0], false);
@@ -146,6 +169,7 @@ module.exports = async page => {
         assert.deepEqual(result.alternate, hp(55));
         assert.deepEqual(result.panel, hp(42));
         assert.deepEqual(result.joined, hp(37));
+        assert.equal(result.opaque[2], '{{get_message_variable::other}}');
         assert.equal(result.stale, 'STALE');
     }
 };

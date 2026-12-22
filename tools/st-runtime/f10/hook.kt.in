@@ -10,7 +10,7 @@
             }
             val lore=Lorebook(entries=entries)
             val reader=Assistant(lorebookIds=setOf(lore.id))
-            val input=transformMessages(listOf(UIMessage.user("next")),reader,emptyList(),listOf(lore))
+            val input=transformMessages(listOf(UIMessage.assistant("prior"), UIMessage.user("next")).limitContext(1),reader,emptyList(),listOf(lore))
             val rows=PlaceholderTransformer.transform(context(reader),input)
             while(true) {
                 val projection=GenerationHookProjection(HookRequest(rows,TextGenerationParams(Model(modelId="probe"))),emptyList())
