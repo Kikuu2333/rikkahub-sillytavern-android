@@ -95,7 +95,11 @@ class MacroEngine(
 
     /** 解析并求值整段文本。任何解析失败都会原样返回输入，绝不吞文本。 */
     fun substitute(text: String, ctx: PlaceholderCtx): String {
-        if (!text.contains("{")) return text
+        return substitute(text, ctx, null)
+    }
+
+    internal fun substitute(text: String, ctx: PlaceholderCtx, capture: ((String) -> String)?): String {
+        if (!text.contains("{")) return capture?.invoke(text) ?: text
         return try {
             // \{{ 转义：先换成哨兵，解析完再还原为字面 {{
             val escaped = text.replace("\\{{", ESCAPE_SENTINEL)
@@ -117,9 +121,9 @@ class MacroEngine(
             var out = if (preReplaced.contains("{{")) {
                 val nodes = parse(preReplaced)
                 val seedSource = preReplaced
-                evaluate(nodes, EvalState(ctx, seedSource), 0)
+                evaluate(nodes, EvalState(ctx, seedSource, capture), 0)
             } else {
-                preReplaced
+                capture?.invoke(preReplaced) ?: preReplaced
             }
             // 非作用域 {{trim}} 后处理：去除周围的换行（对齐酒馆格式宏）
             out = trimRegex.replace(out) { "" }

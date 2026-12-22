@@ -286,10 +286,38 @@ private fun resolveReplacement(replaceString: String): String {
     return replacement
 }
 
-internal fun replaceWithRegex(input: String, regex: AssistantRegex): String {
+private val namedReplacement = Regex("""\$\{([a-zA-Z][a-zA-Z0-9]*)\}""")
+private val namedSlot = Regex("\u0001([a-zA-Z][a-zA-Z0-9]*)\u0002")
+
+internal fun replaceWithRegex(
+    input: String,
+    regex: AssistantRegex,
+    storedReplacement: ((String, (String) -> String) -> String)? = null,
+    onReplace: ((Int, Int, String) -> Unit)? = null,
+): String {
     val compiled = compileRegexCached(regex.findRegex)
     val replacement = resolveReplacement(regex.replaceString)
+    // Evaluate the configured template once per accepted match. Never retry a
+    // side-effecting callback when the platform rejects JS/CSS dollar syntax.
+    // A named group at the end of a macro argument would otherwise close
+    // the macro early (three adjacent closing braces).
+    val template = if (storedReplacement != null && "{{" in replacement) {
+        namedReplacement.replace(replacement) { "\u0001${it.groupValues[1]}\u0002" }
+    } else replacement
+    val render = storedReplacement?.takeIf { onReplace != null || "{{" in template }?.let { consume ->
+        { match: MatchResult, offset: Int ->
+            val result = consume(template) { part ->
+                val tokens = if (template === replacement) part else namedSlot.replace(part) {
+                    "\${" + it.groupValues[1] + "}"
+                }
+                VariableLookbehind.applyReplacement(match, tokens)
+            }
+            onReplace?.invoke(offset, match.value.length, result)
+            result
+        }
+    }
     if (compiled != null) {
+        if (render != null) return applyReplacementManually(input, compiled, replacement, render) ?: input
         try {
             return input.replace(regex = compiled, replacement = replacement)
         } catch (e: Exception) {
@@ -298,7 +326,7 @@ internal fun replaceWithRegex(input: String, regex: AssistantRegex): String {
         }
     }
     // 编译失败：尝试变长 lookbehind 模拟（官方 JS 引擎支持
-    val simulated = VariableLookbehind.replace(input, regex.findRegex, replacement)
+    val simulated = VariableLookbehind.replace(input, regex.findRegex, replacement, render)
     return simulated ?: input
 }
 
@@ -318,13 +346,16 @@ internal fun replaceWithRegex(input: String, regex: AssistantRegex): String {
  * 官方酒馆跑在 JS 引擎上，`String.replace` 对不存在的命名组不会抛异常
  * （替换为空串），所以同一张卡在酒馆里正常。这里用同样的语义兜底。
  */
-private fun applyReplacementManually(input: String, compiled: Regex, replacement: String): String? {
+private fun applyReplacementManually(
+    input: String, compiled: Regex, replacement: String,
+    render: ((MatchResult, Int) -> String)? = null,
+): String? {
     return runCatching {
         val out = StringBuilder()
         var last = 0
         for (m in compiled.findAll(input)) {
             out.append(input, last, m.range.first)
-            out.append(VariableLookbehind.applyReplacement(m, replacement))
+            out.append(render?.invoke(m, out.length) ?: VariableLookbehind.applyReplacement(m, replacement))
             last = m.range.last + 1
         }
         // 注意：不要写成 out.append(input, last)。
@@ -346,7 +377,10 @@ private fun applyReplacementManually(input: String, compiled: Regex, replacement
  * 3. 验证通过的匹配手动应用替换字符串（支持 $N / ${name} / $& 引用）
  */
 private object VariableLookbehind {
-    fun replace(input: String, pattern: String, replacement: String): String? {
+    fun replace(
+        input: String, pattern: String, replacement: String,
+        render: ((MatchResult, Int) -> String)?,
+    ): String? {
         val leading = extractLeadingLookbehinds(pattern) ?: return null
         val (assertions, body) = leading
         if (body.isEmpty()) return null
@@ -365,10 +399,10 @@ private object VariableLookbehind {
             }
             if (!pass) continue
             out.append(input, last, m.range.first)
-            out.append(applyReplacement(m, replacement))
+            out.append(render?.invoke(m, out.length) ?: applyReplacement(m, replacement))
             last = m.range.last + 1
         }
-        out.append(input, last)
+        out.append(input, last, input.length)
         return out.toString()
     }
 

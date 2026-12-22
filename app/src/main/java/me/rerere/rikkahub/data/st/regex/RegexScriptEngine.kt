@@ -569,6 +569,7 @@ object RegexScriptEngine {
         rawString: String,
         substitute: (String) -> String = { it },
         storedReplacement: ((String, (String) -> String) -> String)? = null,
+        onReplace: ((Int, Int, String) -> Unit)? = null,
     ): String {
         if (script.disabled) return rawString
         if (script.findRegex.isEmpty()) return rawString
@@ -623,6 +624,11 @@ object RegexScriptEngine {
         val sb = StringBuilder()
         var cursor = 0
         var matched = false
+        fun appendReplacement(match: MatchResult) {
+            val value = buildReplacement(script, match, substitute, storedReplacement)
+            onReplace?.invoke(sb.length, match.value.length, value)
+            sb.append(value)
+        }
         try {
             val boundedInput = BoundedRegexCharSequence(workingInput)
             for (match in regex.findAll(boundedInput)) {
@@ -637,7 +643,7 @@ object RegexScriptEngine {
                         val subMatch = regex.find(BoundedRegexCharSequence(tailAfterShield))
                         if (subMatch != null) {
                             sb.append(mVal, 0, afterShieldIdx + subMatch.range.first)
-                            sb.append(buildReplacement(script, subMatch, substitute, storedReplacement))
+                            appendReplacement(subMatch)
                             sb.append(tailAfterShield, subMatch.range.last + 1, tailAfterShield.length)
                             cursor = match.range.last + 1
                             matched = true
@@ -656,7 +662,7 @@ object RegexScriptEngine {
                             sb.append(mVal, localCur, pm.range.first)
                             val exactPairMatch = regex.matchEntire(BoundedRegexCharSequence(pm.value))
                             if (exactPairMatch != null) {
-                                sb.append(buildReplacement(script, exactPairMatch, substitute, storedReplacement))
+                                appendReplacement(exactPairMatch)
                             } else {
                                 sb.append(pm.value)
                             }
@@ -669,7 +675,7 @@ object RegexScriptEngine {
                         continue
                     }
                 }
-                sb.append(buildReplacement(script, match, substitute, storedReplacement))
+                appendReplacement(match)
                 cursor = match.range.last + 1
                 matched = true
                 if (!global) break
@@ -732,6 +738,7 @@ object RegexScriptEngine {
         depth: Int? = null,
         substitute: (String) -> String = { it },
         storedReplacement: ((String, (String) -> String) -> String)? = null,
+        onReplace: ((Int, Int, String) -> Unit)? = null,
     ): String {
         if (rawString.isEmpty()) return rawString
         var finalString = rawString
@@ -747,10 +754,12 @@ object RegexScriptEngine {
             if (placement !in script.placement) continue
             val native = script.nativeRule
             finalString = if (native != null) {
-                val replaced = me.rerere.rikkahub.data.model.replaceWithRegex(finalString, native)
+                val replaced = me.rerere.rikkahub.data.model.replaceWithRegex(
+                    finalString, native, storedReplacement, onReplace,
+                )
                 if (stage == RegexStage.DISPLAY && replaced != finalString) substitute(replaced) else replaced
             } else {
-                runRegexScript(script, finalString, substitute, storedReplacement)
+                runRegexScript(script, finalString, substitute, storedReplacement, onReplace)
             }
         }
         return finalString

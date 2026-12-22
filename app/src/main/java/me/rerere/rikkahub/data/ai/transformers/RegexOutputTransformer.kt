@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import android.content.Context
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -24,6 +25,47 @@ internal fun List<UIMessage>.regexDepths(continuing: Boolean = false): Map<Uuid,
         if (!row.isRegexChatRow()) continue
         put(row.id, depth)
         if (!row.isHidden) depth++
+    }
+}
+
+/**
+ * Track the provenance of a single submitted part. Offsets are in the output
+ * built so far, so subsequent rules still see the exact, unescaped text.
+ * Only the final body parser gets opaque slots for replacement data.
+ */
+private class SubmittedText(original: String) {
+    private val source = StringBuilder(original)
+    private var valid = true
+
+    fun replaced(offset: Int, removed: Int, value: String) {
+        if (!valid || offset + removed > source.length) {
+            valid = false
+            return
+        }
+        source.replace(offset, offset + removed, "\u0000".repeat(value.length))
+    }
+
+    fun render(text: String, evaluate: (String, (String) -> String) -> String): String {
+        if ("{{" !in text) return text
+        // A skipped/aborted rule or a think-block shield may change offsets.
+        // In an ambiguous part retain the text without authorizing body writes.
+        if (!valid || source.length != text.length ||
+            source.indices.any { source[it] != '\u0000' && source[it] != text[it] }
+        ) return text
+        if ('\u0000' !in source) return evaluate(text) { it }
+        val prefix = "\u0001${Uuid.random()}:"
+        val values = mutableListOf<String>()
+        val template = dataRun.replace(source) {
+            values.add(text.substring(it.range))
+            "$prefix${values.lastIndex}\u0001"
+        }
+        val slot = Regex(Regex.escape(prefix) + "(\\d+)\u0001")
+        fun resolve(value: String) = slot.replace(value) { values[it.groupValues[1].toInt()] }
+        return resolve(evaluate(template, ::resolve))
+    }
+
+    companion object {
+        private val dataRun = Regex("\u0000+")
     }
 }
 
@@ -68,6 +110,28 @@ internal class MessageRegexes(
             } else null,
         )
 
+    private fun submitted(
+        text: String, placement: Int, depth: Int?, edit: Boolean,
+        greeting: Context? = null,
+    ): String {
+        fun evaluate(template: String, capture: (String) -> String) = if (greeting != null) {
+            PlaceholderTransformer.substituteGreetingMacros(greeting, settings, assistant, template, conversationId, capture)
+        } else {
+            PlaceholderTransformer.substituteStoredVariables(settings, assistant, checkNotNull(conversationId), template, capture)
+        }
+        val body = if ("{{" in text && scripts.isNotEmpty()) SubmittedText(text) else null
+        val filtered = RegexScriptEngine.getRegexedString(
+            text, scripts, placement, RegexStage.PERSIST, edit, depth, ::substitute,
+            if (greeting != null) ::evaluate else ::storedReplacement,
+            onReplace = body?.let { it::replaced },
+        )
+        if ("{{" !in text) return filtered
+        return body?.render(filtered, ::evaluate) ?: evaluate(filtered) { it }
+    }
+
+    fun greeting(context: Context, text: String, placement: Int): String =
+        submitted(text, placement, null, false, context)
+
     fun parts(
         parts: List<UIMessagePart>,
         role: MessageRole,
@@ -76,11 +140,12 @@ internal class MessageRegexes(
         edit: Boolean = false,
         slash: Boolean = false,
         previous: List<UIMessagePart> = emptyList(),
+        greetingContext: Context? = null,
     ): List<UIMessagePart> {
         // The queue reaches this point only on dispatch. Slash commands and greetings
         // have their own evaluators. Provider text is never itself an executable template.
         val consume = consumeVariables && stage == RegexStage.PERSIST && !slash && (edit || role == MessageRole.USER)
-        if (scripts.isEmpty() && !consume) return parts
+        if (scripts.isEmpty() && !consume && greetingContext == null) return parts
         val placement = when (role) {
             MessageRole.USER -> RegexPlacement.USER_INPUT
             MessageRole.ASSISTANT -> if (slash) RegexPlacement.SLASH_COMMAND else RegexPlacement.AI_OUTPUT
@@ -90,10 +155,12 @@ internal class MessageRegexes(
         // delta into the last Text, including a continuation's existing prefill.
         fun rewrite(value: String, old: String?, target: Int): String {
             if (edit && old == value) return value
+            if (greetingContext != null && target != RegexPlacement.REASONING) {
+                return greeting(greetingContext, value, target)
+            }
             if (consume && conversationId != null && target != RegexPlacement.REASONING) {
                 // ST runs input/edit rules first. Removed text has no authority to write.
-                val filtered = apply(value, target, stage, depth, edit)
-                return PlaceholderTransformer.substituteStoredVariables(settings, assistant, conversationId, filtered)
+                return submitted(value, target, depth, edit)
             }
             if (old == null || edit) return apply(value, target, stage, depth, edit)
             if (value == old || !value.startsWith(old)) return value

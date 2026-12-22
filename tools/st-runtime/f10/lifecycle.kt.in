@@ -123,10 +123,10 @@
                 PluginToolProvider(),UsageRecorder())
             val config=Settings(providers=listOf(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1:${server.address.port}",apiKey="fixture")))
             response.set("AAA")
-            fun stream()=loop.generateText(settings=config,model=Model(modelId="probe"),messages=listOf(row),
+            fun stream(source:Assistant=counter)=loop.generateText(settings=config,model=Model(modelId="probe"),messages=listOf(row),
                 inputTransformers=listOf(RegexRequestTransformer,PlaceholderTransformer),
                 outputTransformers=listOf(OutputTagCleanupTransformer,RegexOutputTransformer),
-                assistant=counter.copy(streamOutput=true),conversationId=chat)
+                assistant=source.copy(streamOutput=true),conversationId=chat)
                 .filterIsInstance<GenerationChunk.Messages>()
             stream().first { it.messages.last().toText()=="AAA" }
             bodies.remove()
@@ -135,6 +135,19 @@
             bodies.remove()
             println("D04/D09 frames=$frames")
             check(frames.any { it==("AAA" to "1") } && frames.last()==("N2N3N4" to "4"))
+            val update="<EXP_UPDATE>10</EXP_UPDATE>"
+            val native=Assistant(regexes=listOf(AssistantRegex(id=Uuid.random(),
+                findRegex="<EXP_UPDATE>([0-9]+)</EXP_UPDATE>", replaceString="{{addvar::EXP::$1}}",
+                affectingScope=setOf(AssistantAffectScope.ASSISTANT))))
+            vars.macroSet(key,"EXP","0")
+            response.set(update)
+            stream(native).first { it.messages.last().toText()==update }
+            bodies.remove()
+            check(read("EXP")=="0")
+            val nativeFrames=stream(native).map { it.messages.last().toText() to read("EXP") }.toList()
+            bodies.remove()
+            println("P01 SSE $nativeFrames")
+            check((update to "0") in nativeFrames && nativeFrames.last()==("" to "10"))
             val preset="{{setvar::temp::}}{{addvar::temp::a}}{{addvar::temp::{{.part}}}}{{getvar::temp}}"
             for (part in listOf("b","c")) {
                 vars.macroSet(key,"part",part)

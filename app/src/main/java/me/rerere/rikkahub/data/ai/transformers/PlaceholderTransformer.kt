@@ -561,14 +561,15 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
      * {{user}} / {{char}} / 变量宏等不会被替换，界面上会显示原文。
      * 在插入对话前调用本函数完成宏替换（宏引擎与生成管线完全一致）。
      */
-    suspend fun substituteGreetingMacros(
+    fun substituteGreetingMacros(
         context: Context,
         settings: Settings,
         assistant: Assistant,
         text: String,
         conversationId: Uuid?,
+        capture: ((String) -> String)? = null,
     ): String {
-        if (!text.contains("{{")) return text
+        if (!text.contains("{{")) return capture?.invoke(text) ?: text
         return try {
             val settingsStore = get<SettingsStore>()
             val ctx = PlaceholderCtx(
@@ -582,7 +583,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             val vars = TavernVars
             val engine = MacroEngine(defaultProvider.placeholders, vars)
             // 非作用域 {{trim}} 后处理与旧单花括号兼容均由引擎内部完成，与生成管线保持一致
-            engine.substitute(text, ctx)
+            engine.substitute(text, ctx, capture)
         } catch (_: Exception) {
             text
         }

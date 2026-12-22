@@ -604,22 +604,17 @@ class ChatService(
                 // 开场白不经过生成管线，插入前先替换宏（{{user}}/{{char}} 等），否则界面显示原文
                 val rules = MessageRegexes(settings, assistant, emptySet(), session.id, consumeVariables = false)
                 val presetMessages = assistant.presetMessages.map { msg ->
-                    val stored = rules.parts(msg.parts, msg.role, RegexStage.PERSIST)
-                    msg.copy(parts = stored.map { part ->
-                        if (part is UIMessagePart.Text) {
-                            part.copy(
+                    if (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) {
+                        msg.copy(parts = rules.parts(msg.parts, msg.role, RegexStage.PERSIST, greetingContext = context))
+                    } else {
+                        msg.copy(parts = msg.parts.map { part ->
+                            if (part !is UIMessagePart.Text) part else part.copy(
                                 text = PlaceholderTransformer.substituteGreetingMacros(
-                                    conversationId = session.id,
-                                    context = context,
-                                    settings = settings,
-                                    assistant = assistant,
-                                    text = part.text,
+                                    context, settings, assistant, part.text, session.id,
                                 )
                             )
-                        } else {
-                            part
-                        }
-                    })
+                        })
+                    }
                 }
                 val conversation = Conversation.ofId(
                     id = session.id,

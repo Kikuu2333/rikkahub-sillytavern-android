@@ -53,5 +53,37 @@
             check(get("counter")==if(before) "1" else "0")
             if(!before) check(payload in row.toText())
         }
+        if (!before) {
+            val look = native.copy(findRegex="(?<=(?:ab)+)X",replaceString="{{incvar::behind}}")
+            val lookRow = store(context(Assistant(regexes=listOf(look))),UIMessage.assistant("abXtail"))
+            check(lookRow.toText()=="ab1tail" && get("behind")=="1")
+            val money = "const price = '$';"
+            val named = native.copy(findRegex="<EXP_UPDATE>(?<amt>[0-9]+)</EXP_UPDATE>",
+                replaceString="{{addvar::bonus::\${amt}}}Z$money")
+            val next = native.copy(id=Uuid.random(),findRegex="Z",replaceString="{{getvar::bonus}}")
+            val c = context(Assistant(regexes=listOf(named,next)))
+            vars.macroSet(key,"bonus","0")
+            val out = store(c, UIMessage.assistant(tag+tag))
+            check(out.toText()=="20${money}20$money" && get("bonus")=="20") { out.toText() }
+            val protect = native.copy(findRegex="A(.+)",replaceString="[$1]{{setvar::copied::$1}}")
+            val exposed = store(context(Assistant(regexes=listOf(protect))),UIMessage.assistant("A$payload"))
+            check(exposed.toText()=="[$payload]" && get("copied")==payload && get("counter")=="0")
+            val mixed = context(Assistant(regexes=listOf(data)))
+            check(store(mixed,UIMessage.user("A{{incvar::mine}}")).toText()==payload+"1")
+            check(store(mixed,UIMessage.user("{{setvar::box::A}}")).toText()=="" && get("box")==payload)
+            check(mixed.messageRegexes.greeting(Context(),"A{{incvar::mine}}",2)==payload+"2")
+            check(mixed.messageRegexes.parts(listOf(UIMessagePart.Text("A")),MessageRole.ASSISTANT,
+                RegexStage.PERSIST,slash=true).isNotEmpty())
+            check(get("counter")=="0" && get("mine")=="2")
+            val prefix = UIMessage.assistant(tag)
+            val suffix = prefix.copy(parts=listOf(UIMessagePart.Text(tag+tag)))
+            val continuation = context(Assistant(regexes=listOf(named)),prev=prefix)
+            val appended = RegexOutputTransformer.onGenerationFinish(continuation,listOf(prefix,suffix))
+            check(appended.last().toText()==tag+"Z$money" && get("bonus")=="30")
+            val v = vars.mutationVersion
+            repeat(2) { RegexVisualTransformer.visualTransform(c, listOf(out)) }
+            check(vars.mutationVersion==v)
+            println("P01 native global, named, literal dollar, continuation, redraw and P04 mixed data OK")
+        }
         check(vars.flushNow())
         return@runBlocking
