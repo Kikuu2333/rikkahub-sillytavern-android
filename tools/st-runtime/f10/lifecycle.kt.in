@@ -90,6 +90,14 @@
             check(plain.messageRegexes.parts(slash.parts,slash.role,RegexStage.PERSIST,slash=true)==slash.parts)
             val unchanged=plain.messageRegexes.parts(slash.parts,slash.role,RegexStage.PERSIST,edit=true,previous=slash.parts)
             check(unchanged==slash.parts && read("bad")==null)
+            val strip = imported(rule()).copy(findRegex="/.+/g", replaceString="clean", runOnEdit=true)
+            val scrub = context(Assistant(regexes=listOf(strip)))
+            check(store(scrub, slash).toText()=="clean" && read("bad")==null)
+            check(store(scrub, UIMessage.assistant(slash.toText()), true).toText()=="clean" && read("bad")==null)
+            val inputRule = imported(rule()).copy(replaceString="{{setvar::order::2}}")
+            val ordered = store(context(Assistant(regexes=listOf(inputRule))),
+                UIMessage.user("{{setvar::order::1}}A{{getvar::order}}"))
+            check(ordered.toText()=="1" && read("order")=="1")
             val dangerous="{{.bad++}}"
             val capture=imported(rule()).copy(findRegex="/(.+)/g",replaceString="[$1]{{setvar::copy::$1}}")
             val captured=store(context(Assistant(regexes=listOf(capture))),UIMessage.assistant(dangerous))

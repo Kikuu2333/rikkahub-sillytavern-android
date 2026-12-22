@@ -91,8 +91,9 @@ internal class MessageRegexes(
         fun rewrite(value: String, old: String?, target: Int): String {
             if (edit && old == value) return value
             if (consume && conversationId != null && target != RegexPlacement.REASONING) {
-                val stored = PlaceholderTransformer.substituteStoredVariables(settings, assistant, conversationId, value)
-                return apply(stored, target, stage, depth, edit)
+                // ST runs input/edit rules first. Removed text has no authority to write.
+                val filtered = apply(value, target, stage, depth, edit)
+                return PlaceholderTransformer.substituteStoredVariables(settings, assistant, conversationId, filtered)
             }
             if (old == null || edit) return apply(value, target, stage, depth, edit)
             if (value == old || !value.startsWith(old)) return value
