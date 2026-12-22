@@ -43,6 +43,7 @@ import me.rerere.rikkahub.data.st.runtime.GenerationHooks
 import me.rerere.rikkahub.data.st.runtime.HookRequest
 import me.rerere.rikkahub.data.st.runtime.HookResult
 import me.rerere.rikkahub.data.st.runtime.HookStatus
+import me.rerere.rikkahub.data.ai.transformers.MacroSource
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
@@ -149,11 +150,16 @@ class GenerationLoop(
         dynamicPrompts: DynamicPrompts? = null,
         // 后台生成（主动消息）：没有界面等用户回答，HITL 工具不挂起而是直接判为拒绝
         headless: Boolean = false,
+        macroOriginals: Map<Uuid, MacroSource> = emptyMap(),
         onFinalReply: (UIMessage) -> Unit = {},
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
 
+        // Capture before context trimming or a tool step can remove the user anchor.
+        val anchor = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }
+            ?: messages.lastOrNull()
+        val macroTurnId = anchor?.let { macroOriginals[it.id]?.id ?: it.id } ?: Uuid.random()
         var messages: List<UIMessage> = messages
 
     fun describeTool(name: String): String = when {
@@ -457,6 +463,8 @@ class GenerationLoop(
                     cachedPluginSource = cachedPluginSource,
                     dynamicPrompts = dynamicPrompts,
                     cachedMainId = cachedMainId,
+                    macroOriginals = macroOriginals,
+                    macroTurnId = macroTurnId,
                     prebuiltSystemMessages = prebuiltSystemMessages,
                     prebuiltRecentChats = prebuiltRecentChats,
                     ragRecall = ragRecall,
@@ -721,6 +729,8 @@ class GenerationLoop(
         cachedPluginSource: Uuid?,
         dynamicPrompts: DynamicPrompts?,
         cachedMainId: Uuid?,
+        macroOriginals: Map<Uuid, MacroSource>,
+        macroTurnId: Uuid,
         prebuiltSystemMessages: List<UIMessage> = emptyList(),
         workspaceCwd: String? = null,
         conversationId: Uuid? = null,
@@ -1057,6 +1067,8 @@ class GenerationLoop(
             chatMessageCount = limitedChat.size,
             dynamicPrompts = dynamicPrompts,
             mainId = mainId,
+            macroTurnId = macroTurnId,
+            macroSources = limitedChat.associate { it.id to (macroOriginals[it.id] ?: MacroSource(it.id)) },
             chatIds = if (dynamicPrompts == null) emptyList() else limitedChat.filter {
                 it.role != MessageRole.SYSTEM && !it.isSynthetic
             }.map { it.id },

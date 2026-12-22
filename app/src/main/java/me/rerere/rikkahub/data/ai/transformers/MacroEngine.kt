@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import me.rerere.rikkahub.data.st.macro.JsNumberNormalizer
 import java.security.MessageDigest
 import java.time.Duration
 import java.time.LocalDateTime
@@ -113,6 +114,7 @@ class MacroEngine(
             val scopedContent: List<Node>? = null,
             val preserveWhitespace: Boolean = false,
             val isElse: Boolean = false,
+            val operator: String? = null,
             val isClosing: Boolean = false,
         ) : Node()
     }
@@ -181,6 +183,21 @@ class MacroEngine(
 
         // 宏名：字母数字 _ - / . $（注释宏为 //，变量简写为 .var/$var）
         val nameMatch = NAME_REGEX.find(head) ?: return null
+        // Shorthands have case-sensitive identifiers and one lazy RHS, never a :: argument list.
+        if (head.startsWith(".") || head.startsWith("$")) {
+            val identifier = nameMatch.value.trimEnd('-')
+            if (identifier.length < 2) return null
+            val tail = head.drop(identifier.length).trimStart()
+            val op = VAR_SHORTHAND_OPS.firstOrNull { tail.startsWith(it) }
+            if (tail.isNotEmpty() && op == null) return null
+            val rhs = tail.drop(op?.length ?: 0).trim()
+            return Node.Macro(
+                raw = raw,
+                name = identifier,
+                operator = op,
+                args = if (rhs.isEmpty()) emptyList() else listOf(parse(rhs, depth + 1)),
+            ) to close + 2
+        }
         val name = nameMatch.value.lowercase()
         var rest = head.substring(nameMatch.range.last + 1).trim()
         var preserveWhitespace = false
@@ -340,6 +357,11 @@ class MacroEngine(
         val ctx: PlaceholderCtx,
         seedSource: String,
     ) {
+        // One claim per substitution, including nested expressions. Avoid a second
+        // variable grammar in the cache and keep variable-free prompts out of the ledger.
+        val variables by lazy(LazyThreadSafetyMode.NONE) {
+            if (ctx.allowVarMutations && ctx.claimVariableExpansion?.invoke() != false) vars else DynamicReads(vars)
+        }
         val contentHash = seedSource.hashCode().toLong()
         var position = 0
     }
@@ -394,135 +416,55 @@ class MacroEngine(
 
         // 参数预求值（if/变量已特殊处理，其余宏参数先解析；
         // scoped 内容已在解析时追加为最后一个参数，这里不再重复求值）
-        val inlineArgs = node.args.map { evaluate(it, state, depth + 1) }
-        val content = node.scopedContent?.let { evaluate(it, state, depth + 1) }
-        val args = inlineArgs
-
-        return resolveMacroValue(name, args, content, state, depth) ?: node.raw
+        val args = node.args.map { evaluate(it, state, depth + 1) }
+        return resolveMacroValue(name, args, state, depth) ?: node.raw
     }
 
     /** 变量简写：{{.var}} {{$var}} 及运算符（官方 Variable Shorthands 全套语义）。 */
     private fun evalVarShorthand(node: Node.Macro, state: EvalState): String {
-        val global = node.name.startsWith("$")
-        var varName = node.name.drop(1)
-        val chatKey = if (global) null else state.ctx.conversationId?.toString() ?: return ""
-        var raw = node.args.map { evaluate(it, state, 1) }.firstOrNull()?.trim() ?: ""
-        // '-' 属于宏名字符集，{{.counter--}} 会被解析成名为 ".counter--" 的变量；
-        // 参数为空时把粘连在名字尾部的运算符拆出来（仅 "--" 可能发生，++ 不在名字字符集内）
-        if (raw.isEmpty() && varName.endsWith("--")) {
-            raw = "--"
-            varName = varName.removeSuffix("--")
-        }
-        if (raw.isEmpty()) return vars.get(chatKey, varName) ?: ""
-
-        for (op in VAR_SHORTHAND_OPS) {
-            if (raw == op) {
-                return when (op) {
-                    "++" -> vars.inc(chatKey, varName)
-                    "--" -> vars.dec(chatKey, varName)
-                    "=" -> {
-                        vars.set(chatKey, varName, "")
-                        ""
-                    }
-                    "+=" -> {
-                        vars.add(chatKey, varName, "")
-                        ""
-                    }
-                    "-=" -> {
-                        // 无值时保持变量不变（不能把缺失变量错误写成 0）
-                        vars.get(chatKey, varName) ?: ""
-                    }
-                    "||" -> {
-                        val cur = vars.get(chatKey, varName)
-                        if (cur != null && !isFalseValue(cur)) cur else ""
-                    }
-                    "??" -> vars.get(chatKey, varName) ?: ""
-                    "||=" -> {
-                        val cur = vars.get(chatKey, varName)
-                        if (cur == null || isFalseValue(cur)) {
-                            vars.set(chatKey, varName, "")
-                            ""
-                        } else {
-                            cur
-                        }
-                    }
-                    "??=" -> {
-                        val cur = vars.get(chatKey, varName)
-                        if (cur == null) {
-                            vars.set(chatKey, varName, "")
-                            ""
-                        } else {
-                            cur
-                        }
-                    }
-                    "==" -> (vars.get(chatKey, varName).orEmpty() == "").toString()
-                    "!=" -> (vars.get(chatKey, varName).orEmpty() != "").toString()
-                    ">=" -> (compareValues(vars.get(chatKey, varName).orEmpty(), "") >= 0).toString()
-                    "<=" -> (compareValues(vars.get(chatKey, varName).orEmpty(), "") <= 0).toString()
-                    ">" -> (compareValues(vars.get(chatKey, varName).orEmpty(), "") > 0).toString()
-                    "<" -> (compareValues(vars.get(chatKey, varName).orEmpty(), "") < 0).toString()
-                    else -> ""
+        val vars = state.variables
+        val key = if (node.name.startsWith("$")) null else state.ctx.conversationId?.toString() ?: return ""
+        val name = node.name.drop(1)
+        fun current() = vars.get(key, name).orEmpty()
+        fun rhs() = node.args.firstOrNull()?.let { evaluate(it, state, 1) }.orEmpty()
+        return when (node.operator) {
+            "++" -> vars.inc(key, name)
+            "--" -> vars.dec(key, name)
+            "=" -> {
+                vars.set(key, name, rhs())
+                ""
+            }
+            "+=" -> {
+                vars.add(key, name, rhs())
+                ""
+            }
+            "-=" -> {
+                JsNumberNormalizer.parse(rhs())?.takeIf { it.isFinite() }?.let {
+                    vars.add(key, name, JsNumberNormalizer.format(-it))
+                }
+                ""
+            }
+            "||", "||=", "??", "??=" -> {
+                val value = current()
+                val missing = if (node.operator.startsWith("??")) !vars.has(key, name) else isFalseValue(value)
+                if (!missing) value else rhs().also {
+                    if (node.operator.endsWith('=')) vars.set(key, name, it)
                 }
             }
-            if (raw.startsWith(op)) {
-                val value = raw.drop(op.length).trim()
-                return when (op) {
-                    "++" -> vars.inc(chatKey, varName)
-                    "--" -> vars.dec(chatKey, varName)
-                    "=" -> {
-                        vars.set(chatKey, varName, value)
-                        ""
-                    }
-                    "+=" -> {
-                        vars.add(chatKey, varName, value)
-                        ""
-                    }
-                    "-=" -> {
-                        val delta = value.toLongOrNull()
-                        if (delta != null) vars.add(chatKey, varName, (-delta).toString())
-                        ""
-                    }
-                    "||" -> {
-                        val cur = vars.get(chatKey, varName)
-                        if (cur != null && !isFalseValue(cur)) cur else value
-                    }
-                    "??" -> vars.get(chatKey, varName) ?: value
-                    "||=" -> {
-                        val cur = vars.get(chatKey, varName)
-                        if (cur == null || isFalseValue(cur)) {
-                            vars.set(chatKey, varName, value)
-                            value
-                        } else {
-                            cur
-                        }
-                    }
-                    "??=" -> {
-                        val cur = vars.get(chatKey, varName)
-                        if (cur == null) {
-                            vars.set(chatKey, varName, value)
-                            value
-                        } else {
-                            cur
-                        }
-                    }
-                    "==" -> (vars.get(chatKey, varName).orEmpty() == value).toString()
-                    "!=" -> (vars.get(chatKey, varName).orEmpty() != value).toString()
-                    ">=" -> (compareValues(vars.get(chatKey, varName).orEmpty(), value) >= 0).toString()
-                    "<=" -> (compareValues(vars.get(chatKey, varName).orEmpty(), value) <= 0).toString()
-                    ">" -> (compareValues(vars.get(chatKey, varName).orEmpty(), value) > 0).toString()
-                    "<" -> (compareValues(vars.get(chatKey, varName).orEmpty(), value) < 0).toString()
-                    else -> ""
-                }
-            }
+            "==" -> (current() == rhs()).toString()
+            "!=" -> (current() != rhs()).toString()
+            ">=" -> (compareValues(current(), rhs()) >= 0).toString()
+            "<=" -> (compareValues(current(), rhs()) <= 0).toString()
+            ">" -> (compareValues(current(), rhs()) > 0).toString()
+            "<" -> (compareValues(current(), rhs()) < 0).toString()
+            else -> current()
         }
-        return vars.get(chatKey, varName) ?: ""
     }
 
     /** 求值已注册宏；未知宏返回 null（调用方原样保留）。 */
     private fun resolveMacroValue(
         name: String,
         args: List<String>,
-        content: String?,
         state: EvalState,
         depth: Int,
     ): String? {
@@ -594,8 +536,8 @@ class MacroEngine(
             }
             !COMPARE_OPS.any { condition.contains(it) } &&
                 !condition.contains("&&") && !condition.contains("||") &&
-                resolveMacroValue(condition, emptyList(), null, state, depth + 1) != null ->
-                resolveMacroValue(condition, emptyList(), null, state, depth + 1) ?: ""
+                resolveMacroValue(condition, emptyList(), state, depth + 1) != null ->
+                resolveMacroValue(condition, emptyList(), state, depth + 1) ?: ""
             condition.contains("&&") || condition.contains("||") -> evalLogical(condition, state)
             else -> resolveCompare(condition, state)
         }
@@ -787,24 +729,13 @@ class MacroEngine(
     // ---------- 变量宏 ----------
 
     private fun evalVariableMacro(node: Node.Macro, state: EvalState): String {
-        val args = node.args.map { evaluate(it, state, 1) }
+        val vars = state.variables
         val name = node.name
-        val global = name.contains("global")
-        val varName = args.getOrNull(0) ?: ""
-        val value = args.getOrNull(1) ?: ""
-        val chatKey = if (global) null else state.ctx.conversationId?.toString() ?: return ""
-        // 按用户轮冻结：复用冻结快照的后续 agentic 步骤不再执行变量副作用，
-        // 否则 incvar/addvar 每步重复累加，{{getvar}} 渲染值逐步变化会改写前缀打断缓存
-        if (state.ctx.turnFrozen != null && !state.ctx.allowVarMutations) {
-            return when (name) {
-                "getvar", "getglobalvar" -> vars.get(chatKey, varName) ?: ""
-                "hasvar", "varexists", "hasglobalvar", "globalvarexists" ->
-                    vars.has(chatKey, varName).toString()
-                // inc/dec 首步已执行过，直接回读当前值（与首步渲染结果一致）
-                "incvar", "incglobalvar", "decvar", "decglobalvar" -> vars.get(chatKey, varName) ?: ""
-                else -> ""
-            }
-        }
+        val chatKey = if ("global" in name) null else state.ctx.conversationId?.toString() ?: return ""
+        val arity = if (name.startsWith("set") || name.startsWith("add")) 2 else 1
+        if (node.args.size != arity) return node.raw
+        val varName = evaluate(node.args[0], state, 1)
+        val value = node.args.getOrNull(1)?.let { evaluate(it, state, 1) }.orEmpty()
         return when (name) {
             "setvar", "setglobalvar" -> {
                 vars.set(chatKey, varName, value)
@@ -1089,4 +1020,15 @@ interface MacroVars {
     fun add(chatKey: String?, name: String, value: String)
     fun has(chatKey: String?, name: String): Boolean
     fun delete(chatKey: String?, name: String)
+}
+
+// Both syntaxes and nested operands see the same read-only backend.
+internal class DynamicReads(private val source: MacroVars) : MacroVars {
+    override fun get(chatKey: String?, name: String) = source.get(chatKey, name)
+    override fun has(chatKey: String?, name: String) = source.has(chatKey, name)
+    override fun inc(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
+    override fun dec(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
+    override fun set(chatKey: String?, name: String, value: String) = Unit
+    override fun add(chatKey: String?, name: String, value: String) = Unit
+    override fun delete(chatKey: String?, name: String) = Unit
 }

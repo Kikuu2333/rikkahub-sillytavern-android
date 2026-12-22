@@ -369,6 +369,25 @@ class MacroEngineTest {
     // ---------- 官方变量简写（Variable Shorthands） ----------
 
     @Test
+    fun readOnlyDoesNotRequireTimeSnapshot() {
+        val e = engine()
+        val c = ctx(conversationId = Uuid.random())
+        e.substitute("{{setvar::A::4}}{{\$A=9}}", c)
+        val readOnly = c.copy(allowVarMutations = false)
+        assertEquals("4/9", e.substitute("{{incvar::A}}/{{\$A--}}", readOnly))
+        e.substitute("{{.A+=7}}{{setglobalvar::A::{{.A++}}}}{{.x??=1}}{{flushvar::A}}", readOnly)
+        assertEquals("4/9/false", e.substitute("{{.A}}/{{getglobalvar::A}}/{{hasvar::x}}", c))
+    }
+
+    @Test
+    fun shorthandLazyOperandsAndScopedArgumentsRunOnce() {
+        val e = engine()
+        val c = ctx(conversationId = Uuid.random())
+        assertEquals("1/1", e.substitute("{{reverse}}{{incvar::n}}{{/reverse}}/{{.n}}", c))
+        assertEquals("2/2/2", e.substitute("{{.A??={{.n++}}}}/{{.A||={{.n++}}}}/{{.n}}", c))
+    }
+
+    @Test
     fun shorthandGetSet() {
         val e = engine()
         val c = ctx(conversationId = Uuid.random())

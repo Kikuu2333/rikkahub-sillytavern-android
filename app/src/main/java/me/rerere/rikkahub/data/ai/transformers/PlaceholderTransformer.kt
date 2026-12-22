@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.GenerationType
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
+import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -52,9 +53,9 @@ data class PlaceholderCtx(
     /** 本轮快照（按用户轮冻结）：agentic 工具循环每步重跑 transformer 时，
      *  时间族/位置族宏若每步重新取值会改写前缀、打断供应商缓存。为 null 表示不冻结。 */
     val turnFrozen: TurnMacroSnapshot? = null,
-    /** 变量宏（setvar/incvar 等）是否允许执行副作用：本轮首步为 true，
-     *  复用冻结快照的后续步骤为 false（避免每步重复 inc/add 导致 {{getvar}} 逐步漂移） */
+    /** 本段文本是否可执行变量写入。与时间快照是否复用无关。 */
     val allowVarMutations: Boolean = true,
+    val claimVariableExpansion: (() -> Boolean)? = null,
 )
 
 /**
@@ -411,13 +412,16 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
     private val frozenTurnMacros =
         java.util.concurrent.ConcurrentHashMap<String, Pair<String, TurnMacroSnapshot>>()
 
-    /**
-     * 按消息冻结的宏渲染结果：key = assistantId:messageId，
-     * value = (Text 部件内容哈希, 渲染后的 Text 文本列表，非 Text 部件为 null)。
-     * 只缓存含花括号的消息（见 transform 内注释），上限超出整体清空。
-     */
-    private val frozenMessageRenders =
-        java.util.concurrent.ConcurrentHashMap<String, Pair<Int, List<String?>>>()
+    // Text parts are independent: appending a tool result must not replay earlier parts.
+    private data class Source(val scope: String, val owner: String, val occurrence: Int)
+    private data class Render(val digest: String, val text: String)
+    private val frozenMessageRenders = java.util.concurrent.ConcurrentHashMap<Source, Render>()
+
+    // Process-local receipts, independent of both evictable caches. Retain only digests,
+    // never the original prompt. A different revision of a chat part can write again.
+    private val expandedVariables = java.util.concurrent.ConcurrentHashMap<Source, String>()
+    private fun digest(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).toHexString()
 
     /** 冻结缓存上限：超出时淘汰最早写入的会话（防长期驻留内存） */
     private const val MAX_FROZEN_TURNS = 64
@@ -441,20 +445,8 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty(),
         )
         operation.renderOnce { text ->
-            replacePlaceholders(text, ctx, engine, store, chat, frozen, reusedFrozen = false)
+            replacePlaceholders(text, ctx, engine, store, chat, frozen, allowVarMutations = false)
         }
-    }
-
-    // Shorthand operators also write through MacroVars, independently of
-    // allowVarMutations. Dynamic text (including scan-only) is read-only.
-    private class DynamicReads(private val source: MacroVars) : MacroVars {
-        override fun get(chatKey: String?, name: String) = source.get(chatKey, name)
-        override fun has(chatKey: String?, name: String) = source.has(chatKey, name)
-        override fun inc(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
-        override fun dec(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
-        override fun set(chatKey: String?, name: String, value: String) = Unit
-        override fun add(chatKey: String?, name: String, value: String) = Unit
-        override fun delete(chatKey: String?, name: String) = Unit
     }
 
     override suspend fun transform(
@@ -467,9 +459,10 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
 
         // 按用户轮冻结：首步建快照，后续步骤复用（见 frozenTurnMacros 注释）
         val turnKey = "${ctx.assistant.id}:${ctx.conversationId ?: "no-conversation"}"
-        val lastUserMsgId = messages.lastOrNull { it.role == MessageRole.USER }?.id?.toString()
+        val lastUserMsgId = (ctx.macroTurnId ?: messages.lastOrNull {
+            it.role == MessageRole.USER && !it.isSynthetic && !it.isInjectedBlock()
+        }?.id)?.toString()
         val cached = frozenTurnMacros[turnKey]?.takeIf { it.first == lastUserMsgId }?.second
-        val reusedFrozen = cached != null
         val frozen = cached ?: run {
                 val now = java.time.LocalDateTime.now()
                 val aligned = if (ctx.assistant.cacheFriendlyTimeMacros) {
@@ -493,53 +486,61 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 snapshot
             }
 
+        // Rebuilt system/persona/injection rows have disposable UUIDs. Count equal
+        // texts per role within the real user turn, independent of unrelated rows.
+        val occurrences = mutableMapOf<String, Int>()
         val result = messages.map { msg ->
-            // 按消息冻结宏渲染：存储的历史消息 id 稳定、内容不可变，但其文本里的宏
-            // （最典型是把含 {{time}}/{{idleDuration}} 示例的文档/README 粘进对话）
-            // 每轮请求都重新渲染 → 该消息每次请求内容都变，其后的缓存全部失效。
-            // 首次渲染后按 (assistant, messageId, 内容哈希) 冻结，消息被编辑才重渲染。
-            // 注入块每轮生成新 id，天然不命中此缓存（其稳定性由注入侧冻结保证）。
-            val textParts = msg.parts.map { (it as? UIMessagePart.Text)?.text }
-            val renderKey = "${ctx.assistant.id}:${msg.id}"
-            val contentHash = textParts.hashCode()
-            val cachedRender = frozenMessageRenders[renderKey]?.takeIf { it.first == contentHash }?.second
-            if (cachedRender != null) {
-                msg.copy(
-                    parts = msg.parts.mapIndexed { i, part ->
-                        val t = cachedRender.getOrNull(i)
-                        if (part is UIMessagePart.Text && t != null) part.copy(text = t) else part
-                    }
-                )
-            } else {
-                val rendered = msg.parts.map { part ->
-                    if (part is UIMessagePart.Text) {
-                        stripInjectedMarker(
-                            replacePlaceholders(
-                                text = part.text,
-                                ctx = ctx,
-                                engine = engine,
-                                settingsStore = settingsStore,
-                                messages = messages,
-                                frozen = frozen,
-                                reusedFrozen = reusedFrozen,
-                            )
-                        )
-                    } else {
-                        null
-                    }
-                }
-                // 只缓存含宏候选（花括号）的消息，避免纯文本消息白白占内存
-                if (textParts.any { it?.contains('{') == true }) {
-                    if (frozenMessageRenders.size >= MAX_FROZEN_MESSAGES) frozenMessageRenders.clear()
-                    frozenMessageRenders[renderKey] = contentHash to rendered
-                }
-                msg.copy(
-                    parts = msg.parts.mapIndexed { i, part ->
-                        val t = rendered.getOrNull(i)
-                        if (part is UIMessagePart.Text && t != null) part.copy(text = t) else part
-                    }
-                )
+            val original = if (ctx.macroSources != null) ctx.macroSources[msg.id] else {
+                MacroSource(msg.id).takeUnless { msg.role == MessageRole.SYSTEM || msg.isSynthetic || msg.isInjectedBlock() }
             }
+            fun render(text: String, index: Int): String {
+                val chatSource = original?.let { Source(turnKey, it.id.toString(), index) }
+                if ('{' !in text) {
+                    // Editing a macro away and then restoring it is a fresh revision.
+                    if (chatSource != null) {
+                        frozenMessageRenders.remove(chatSource)
+                        expandedVariables.remove(chatSource)
+                    }
+                    return stripInjectedMarker(text)
+                }
+                val hash = digest(text)
+                val source = chatSource ?: run {
+                    val owner = "${lastUserMsgId ?: msg.id}:${msg.role}:$hash"
+                    val nth = occurrences.getOrDefault(owner, 0)
+                    occurrences[owner] = nth + 1
+                    Source(turnKey, owner, nth)
+                }
+                val cachedText = frozenMessageRenders[source]?.takeIf { it.digest == hash }?.text
+                return cachedText ?: run {
+                    val rendered = stripInjectedMarker(
+                        replacePlaceholders(text, ctx, engine, settingsStore, messages, frozen, allowVarMutations = true) {
+                            expandedVariables.put(source, hash) != hash
+                        }
+                    )
+                    if (frozenMessageRenders.size >= MAX_FROZEN_MESSAGES) frozenMessageRenders.clear()
+                    frozenMessageRenders[source] = Render(hash, rendered)
+                    rendered
+                }
+            }
+
+            var textIndex = 0
+            msg.copy(parts = msg.parts.map parts@{ part ->
+                if (part !is UIMessagePart.Text) return@parts part
+                val projection = original?.projection
+                if (textIndex == 0 && projection != null) {
+                    val prefix = projection.joinToString("\n") { it.orEmpty() }
+                    if (part.text == prefix || part.text.startsWith("$prefix\n")) {
+                        // Preserve toText separators, including empty slots for non-text
+                        // parts. A new extraPrompt has its own slot, never replay the prefix.
+                        val history = projection.joinToString("\n") { text ->
+                            text?.let { render(it, textIndex++) }.orEmpty()
+                        }
+                        val extra = part.text.drop(prefix.length)
+                        return@parts part.copy(text = history + if (extra.isEmpty()) "" else render(extra, -1))
+                    }
+                }
+                part.copy(text = render(part.text, textIndex++))
+            })
         }
         // Preserve author-note anchors, real message selectors and turn keys.
         // Dynamic rows are already expanded and must not re-enter MacroEngine.
@@ -585,7 +586,8 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         settingsStore: SettingsStore,
         messages: List<UIMessage>,
         frozen: TurnMacroSnapshot,
-        reusedFrozen: Boolean,
+        allowVarMutations: Boolean,
+        claimVariableExpansion: (() -> Boolean)? = null,
     ): String {
         var result = text
 
@@ -599,8 +601,8 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             conversationId = ctx.conversationId,
             generationType = ctx.generationType,
             turnFrozen = frozen,
-            // Existing frozen-turn gate. F07 changes only the backing store.
-            allowVarMutations = reusedFrozen,
+            allowVarMutations = allowVarMutations,
+            claimVariableExpansion = claimVariableExpansion,
         )
         result = engine.substitute(result, placeholderCtx)
 

@@ -1,0 +1,160 @@
+package fixture
+
+import android.content.Context
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.util.concurrent.LinkedBlockingQueue
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import me.rerere.ai.provider.*
+import me.rerere.ai.provider.providers.openai.ChatCompletionsAPI
+import me.rerere.ai.ui.*
+import me.rerere.ai.util.KeyRoulette
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore as vars
+import okhttp3.OkHttpClient
+
+fun main(args: Array<String>) = runBlocking {
+    vars.initialize(File(args[0],"f09.json"), emptyMap(), emptyMap())
+    val config = Settings()
+    SettingsStore.fixture = SettingsStore(config)
+    val actor = Assistant(name="M")
+    val chat = Uuid.random()
+    val key = chat.toString()
+    fun read(name: String) = vars.macroGet(key, name)
+    val ctx = TransformerContext(Context(), Model(), actor, config, chat)
+    suspend fun expand(text: String) =
+        PlaceholderTransformer.substituteGreetingMacros(Context(), config, actor, text, chat)
+    suspend fun expect(source: String, expected: String) {
+        val result = expand(source)
+        check(result == expected) { "$source -> '$result', expected '$expected'" }
+    }
+    expect("{{reverse}}{{incvar::rev}}{{/reverse}}/{{.rev}}", "1/1")
+    expect("{{.A=1}}{{getvar::A}}/{{getvar::a}}", "1/")
+    expect("{{.n=5}}{{.n-=2}}{{.n}}", "3")
+    expect("{{.n??={{incvar::unused}}}}/{{getvar::unused}}", "3/")
+    expect("{{.n||={{incvar::unused}}}}/{{getvar::unused}}", "3/")
+    expect("{{setvar::q::a::b}}{{getvar::q}}", "{{setvar::q::a::b}}")
+    expect("{{.v=a::b}}{{.v}}", "a::b")
+    expect("{{.n -= 0.5}}{{.n}}", "2.5")
+    expect("{{SETVAR::a::2}}{{setglobalvar::A::9}}{{.A}}/{{.a}}/{{\$A}}", "1/2/9")
+    expect("{{setvar::空::}}{{hasvar::空}}/{{getvar::空}}/{{hasvar::missing}}", "true//false")
+    expect("{{setvar::quote:: \"a b\" }}{{getvar::quote}}", "\"a b\"")
+    expect("{{setvar::k::Name}}{{setvar::{{.k}}::{{.v}}}}{{getvar::Name}}", "a::b")
+    expect("{{.empty=}}{{.empty??=no}}/{{.empty||=yes}}/{{.empty}}", "/yes/yes")
+    expect("{{.B??={{incvar::once}}}}/{{.B}}/{{.once}}", "1/1/1")
+    expect("{{if false}}{{.unused++}}{{else}}OK{{/if}}{{if true::!{{else}}{{incvar::unused}}}}", "OK!")
+    check(read("unused") == null)
+    expect("{{incglobalvar::A}}/{{decglobalvar::A}}/{{addglobalvar::A::2}}{{\$A}}", "10/9/11")
+    expect("{{\$A--}}/{{\$A+=2}}{{\$A-=1}}{{\$A}}/{{hasglobalvar::A}}", "10/11/true")
+    expect("{{flushglobalvar::A}}{{hasglobalvar::A}}/{{flushvar::a}}{{hasvar::a}}", "false/false")
+    val isolated = UIMessage.user("{{.A++}}/{{.A}}")
+    val other = Uuid.random()
+    check(PlaceholderTransformer.transform(ctx,listOf(isolated)).single().toText()=="2/2")
+    check(PlaceholderTransformer.transform(TransformerContext(Context(),Model(),actor,config,other),
+        listOf(isolated)).single().toText()=="1/1")
+    check(read("A")=="2" && vars.macroGet(other.toString(),"A")=="1")
+    val version = vars.mutationVersion
+    val orphan = UIMessage.user("{{setvar::A::bad}}{{.A++}}{{incvar::A}}")
+    check(PlaceholderTransformer.transform(TransformerContext(Context(),Model(),actor,config),
+        listOf(orphan)).single().toText().isEmpty())
+    check(vars.mutationVersion==version && vars.macroGet(null,"A")==null)
+
+    // Both dynamic channels resolve nested operands without any local or global write.
+    val nested = "{{setvar::A::{{\$G++}}}}{{.A={{incglobalvar::G}}}}{{.A}}/{{hasglobalvar::G}}"
+    for (pos in listOf("none","chat")) {
+        InjectedPromptStore.command(key,pos,InjectedPromptStore.InjectedPrompt(
+            pos,pos,0,"user","$pos-$nested",pos=="none",false))
+    }
+    val op = checkNotNull(DynamicPrompts.start(key,actor.id.toString(),null,"normal"))
+    val dynamic = TransformerContext(Context(),Model(),actor,config,chat,dynamicPrompts=op,chatIds=listOf(orphan.id))
+    val anchor = orphan.copy(parts=listOf(UIMessagePart.Text("anchor")))
+    PlaceholderTransformer.prepareDynamic(dynamic,listOf(anchor))
+    check(op.scan=="none-2/false" && vars.mutationVersion==version)
+    val sent = PlaceholderTransformer.transform(dynamic,listOf(anchor)).map { it.toText() }
+    check("chat-2/false" in sent && "none-2/false" !in sent && vars.mutationVersion==version)
+    op.close()
+    InjectedPromptStore.clearCommands(key)
+    val bodies=LinkedBlockingQueue<String>()
+    val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+    server.createContext("/chat/completions") { exchange ->
+        bodies.add(exchange.requestBody.bufferedReader().readText())
+        val bytes="""{"choices":[{"message":{"role":"assistant","content":"ok"}}]}""".toByteArray()
+        exchange.responseHeaders.add("Content-Type","application/json")
+        exchange.sendResponseHeaders(200,bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+    server.start()
+    val client=OkHttpClient.Builder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
+    try {
+        val api = ChatCompletionsAPI(client, KeyRoulette.default())
+        suspend fun send(context: TransformerContext, rows: List<UIMessage>): List<String> {
+            val messages = PlaceholderTransformer.transform(context, rows)
+            api.generateText(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1:${server.address.port}",apiKey="fixture"),
+                messages,TextGenerationParams(Model(modelId="probe")))
+            val body = Json.parseToJsonElement(bodies.remove()).jsonObject.getValue("messages").jsonArray
+            println("${context.generationType} $body count=${read("count")} sys=${read("sys")} v=${vars.mutationVersion}")
+            return body.map { it.jsonObject.getValue("content").jsonPrimitive.content }
+        }
+        fun system() = UIMessage.system("S{{incvar::sys}}/{{.short++}}")
+        val user = UIMessage.user("U{{setvar::Name::ok}}{{getvar::Name}}/{{incvar::count}}/{{.count++}}")
+        fun request(type: GenerationType, rows: List<UIMessage>, originals: List<UIMessage> = rows) =
+            TransformerContext(Context(),Model(),actor,config,chat,generationType=type,
+                macroSources=rows.map { it.id }.zip(originals.map { if (type == GenerationType.CONTINUE) MacroSource.projected(it) else MacroSource(it.id) }).toMap(),
+                macroTurnId=originals.last { it.role == me.rerere.ai.core.MessageRole.USER }.id)
+        val normal = request(GenerationType.NORMAL,listOf(user))
+        val first = send(normal, listOf(system(), user))
+        check(first == listOf("S1/1", "Uok/1/2"))
+        check(read("Name")=="ok" && read("count")=="2" && read("sys")=="1")
+        val tool = UIMessage.assistant("T{{incvar::new}}").let {
+            it.copy(parts=it.parts + UIMessagePart.Tool("call","calc","{}",listOf(UIMessagePart.Text("42"))))
+        }
+        val step = request(GenerationType.NORMAL,listOf(user,tool))
+        val second = send(step, listOf(system(), user, tool))
+        check(second.take(2)==first && "T1" in second && "42" in second)
+        val afterTool = vars.mutationVersion
+        check(send(step,listOf(system(),user,tool))==second)
+        check(send(request(GenerationType.REGENERATE,listOf(user)), listOf(system(),user))==first)
+        val rebuilt = listOf(user.copy(id=Uuid.random()), UIMessage.assistant(tool.toText()))
+        val continuation = request(GenerationType.CONTINUE,rebuilt,listOf(user,tool))
+        check(send(continuation,listOf(system())+rebuilt)==first+"T1\n")
+        check(vars.mutationVersion==afterTool)
+        val extra = rebuilt.last().copy(parts=listOf(UIMessagePart.Text(tool.toText()+"\nX{{.extra++}}")))
+        val extended = rebuilt.dropLast(1) + extra
+        check(send(continuation,extended).last()=="T1\n\nX1")
+        check(read("new")=="1" && read("extra")=="1")
+        val next = UIMessage.user("N{{.count++}}/{{getvar::count}}")
+        check(send(ctx,listOf(system(),user,next))==listOf("S2/2","Uok/1/2","N3/3"))
+        val edit = next.copy(parts=listOf(UIMessagePart.Text("E{{decvar::count}}/{{.count--}}")))
+        check(send(ctx,listOf(system(),user,edit))==listOf("S2/2","Uok/1/2","E2/1"))
+        val appended = edit.copy(parts=edit.parts+UIMessagePart.Text("{{.count+=4}}{{.count}}"))
+        val history = listOf(user,appended)
+        check(PlaceholderTransformer.transform(ctx,history).last().parts.last()==UIMessagePart.Text("5"))
+        check(read("count")=="5")
+        val stable = UIMessage.user("{{time}}/{{random}}/{{allchatrange}}/{{.count}}")
+        val frozen = PlaceholderTransformer.transform(ctx,listOf(stable)).single().toText()
+        check(PlaceholderTransformer.transform(ctx,listOf(stable,user)).first().toText()==frozen)
+        val mixed = UIMessage.user("{{.m=3}}{{incvar::m}}/{{.m--}}/{{addvar::m::2}}{{.m-=1}}{{.m}}/" +
+            "{{.cond??=first}}/{{.cond||=second}}/{{.m+=2}}{{decvar::m}}")
+        check(PlaceholderTransformer.transform(ctx,listOf(mixed)).single().toText()=="4/3/4/first/first/5")
+        val beforeEviction = vars.mutationVersion
+        // Force both production eviction thresholds. Replay must be read-only even on cache miss.
+        repeat(130) {
+            PlaceholderTransformer.transform(TransformerContext(Context(),Model(),actor,config,Uuid.random()),
+                listOf(UIMessage.user("{{time}}")))
+        }
+        check(PlaceholderTransformer.transform(ctx,history).first().toText()=="Uok/5/5")
+        check(PlaceholderTransformer.transform(ctx,listOf(mixed)).single().toText()=="5/5/5/first/first/5")
+        check(read("m")=="5" && read("count")=="5" && vars.mutationVersion==beforeEviction)
+        println("M01-M08 OK")
+    } finally {
+        server.stop(0)
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+}

@@ -121,6 +121,8 @@ if not old:
     if '--f07' in sys.argv:
         import runpy
         runpy.run_path(str(here.parent/'f07/fixtures.py'),init_globals=globals())
+        if "--f09" in sys.argv:
+            put("F09.kt",read(here.parent/"f09/requests.kt.in"))
 put('Probe.kt',probe)
 jar=Path(os.environ['F05_OUT'])
 cp=':'.join([str(jar),*map(str,Path(os.environ['F05_LIB']).glob('*.jar'))])
@@ -138,3 +140,5 @@ if '--f07' in sys.argv:
     sp.run(run+['org.junit.runner.JUnitCore','me.rerere.rikkahub.MacroVarSlashOpsTest','me.rerere.rikkahub.VariableStorageTest',
                 'me.rerere.rikkahub.data.st.macro.MacroSubstitutionTest','me.rerere.rikkahub.data.st.script.StSlashParserTest'],check=True)
     sp.run(run+['fixture.CrossKt',str(out),str(here.parent/'f07/cross.mjs')],check=True)
+    if '--f09' in sys.argv:
+        sp.run(run+['fixture.F09Kt',str(out)],check=True)

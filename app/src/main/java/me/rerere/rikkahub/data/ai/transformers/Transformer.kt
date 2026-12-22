@@ -5,11 +5,22 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.withoutCustomThoughtForRequest
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.GenerationType
 import kotlin.uuid.Uuid
+
+/** Continuation projects parts through UIMessage.toText(). Keep their boundaries
+ * for macro identity only, without exposing the archived message to request hooks. */
+class MacroSource(val id: Uuid, val projection: List<String?>? = null) {
+    companion object {
+        fun projected(message: UIMessage) = MacroSource(
+            message.id, message.parts.map { (it as? UIMessagePart.Text)?.text }
+        )
+    }
+}
 
 class TransformerContext(
     val context: Context,
@@ -30,6 +41,9 @@ class TransformerContext(
     val dynamicPrompts: DynamicPrompts? = null,
     val mainId: Uuid? = null,
     val chatIds: List<Uuid> = emptyList(),
+    /** Request UUID -> original chat source, before template/injection rows are assembled. */
+    val macroSources: Map<Uuid, MacroSource>? = null,
+    val macroTurnId: Uuid? = null,
 )
 
 interface MessageTransformer {
@@ -91,6 +105,8 @@ suspend fun List<UIMessage>.transforms(
     dynamicPrompts: DynamicPrompts? = null,
     mainId: Uuid? = null,
     chatIds: List<Uuid> = emptyList(),
+    macroSources: Map<Uuid, MacroSource>? = null,
+    macroTurnId: Uuid? = null,
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -108,6 +124,8 @@ suspend fun List<UIMessage>.transforms(
         dynamicPrompts = dynamicPrompts,
         mainId = mainId,
         chatIds = chatIds,
+        macroSources = macroSources,
+        macroTurnId = macroTurnId,
     )
     // 只过滤发送用副本。输出转换和存档不经过此分支，TTTF 行为保持不变。
     val input = if (transformers.any { it is InputMessageTransformer }) {

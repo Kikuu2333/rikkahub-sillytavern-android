@@ -120,6 +120,7 @@ import me.rerere.rikkahub.data.ai.tools.createCoupleSpaceTools
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkahub.data.ai.transformers.OcrTransformer
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
+import me.rerere.rikkahub.data.ai.transformers.MacroSource
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
 import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
@@ -1373,6 +1374,9 @@ class ChatService(
                         settings = settings,
                         prompt = prompt,
                         promptRole = MessageRole.ASSISTANT,
+                        // Continuation rebuilds text-only rows with fresh request UUIDs.
+                        // Preserve the original identities only for placeholder expansion.
+                        macroProjections = nodes.take(lastAssistantIndex + 1).map { MacroSource.projected(it.currentMessage) },
                         history = nodes.take(lastAssistantIndex).map { node ->
                             UIMessage(
                                 role = node.role,
@@ -2429,6 +2433,7 @@ class ChatService(
         maxTokensOverride: Int? = null,
         generationHooks: GenerationHooks? = null,
         dynamicPrompts: DynamicPrompts? = null,
+        macroProjections: List<MacroSource>? = null,
         onChunk: ((String, List<UIMessagePart>?) -> Unit)? = null,
     ): String {
         val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
@@ -2469,6 +2474,7 @@ class ChatService(
         // 会话级绑定：只有传了会话 id 才按会话读取，否则留空走角色卡
         val boundConversation = conversationId?.let { conversationRepo.getConversationById(it) }
         generationLoop.generateText(
+            macroOriginals = macroProjections?.let { sources -> messages.map { it.id }.zip(sources).toMap() }.orEmpty(),
             generationHooks = generationHooks,
             dynamicPrompts = dynamicPrompts,
             settings = settings,
