@@ -64,12 +64,18 @@ module.exports = async page => {
             });
         };
         const macroLike = async data => { data.prompt = await window.expandFixture(st.chat, data); };
+        // Match the reference extension's src/function/index.ts install boundary.
+        const installHelper = () => {
+            window.TavernHelper = {...window.TavernHelper};
+            bus.on('generate_after_data', macroLike);
+        };
         if (draft) {
             put(0, stats(90));
             await SillyTavern.getContext().reloadCurrentChat();
             for (const name of ['generate_after_data','chat_completion_settings_ready','chat_completion_prompt_ready']) {
                 for (const fn of [...(bus.events[name] || [])]) bus.removeListener(name, fn);
             }
+            if (window.hooks.active) throw Error('still listening');
             const none = await run();
             let called = 0;
             const unrelated = () => { called++; };
@@ -87,14 +93,12 @@ module.exports = async page => {
             const conflict = await run();
             const mirror = st.chat[0].variables[0].stat_data.HP;
             const current = read().snapshot.rows[0];
-            const original = window.TavernHelper;
-            window.TavernHelper = {...original};
-            bus.on('generate_after_data', macroLike);
+            installHelper();
             const live = await run();
             return {none,other,called,local,conflict,mirror,live,current,initial:row.revisions[0]};
         }
         if (restart) {
-            bus.on('generate_after_data', macroLike);
+            installHelper();
             return {restored:JSON.parse(rpc('read','{"range":"all"}')).snapshot.rows, sent:await run()};
         }
         put(0, stats(90));
@@ -113,7 +117,7 @@ module.exports = async page => {
         await started;
         await SillyTavern.getContext().reloadCurrentChat();
         const shim = await run();
-        bus.on('generate_after_data', macroLike);
+        installHelper();
         const pending = await run();
         const rows = () => JSON.parse(rpc('read','{"range":"all"}')).snapshot.rows;
         const before = rows();

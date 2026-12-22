@@ -69,7 +69,7 @@ export function installGenerationHooks(bus, types, bridge, getRun, current, prep
         const abort = () => { if (valid()) finish('ABORTED'); };
         try {
             if (!valid()) return finish('STALE');
-            if (!listening()) return finish('NO_LISTENERS');
+            if (!listening() && !prepareMessageVariables) return finish('NO_LISTENERS');
             const input = JSON.parse(bridge('readGenerationHook', key, id));
             if (!input || !valid()) return finish('STALE');
             // Spread keeps this request-local identity. Nested JSON requests never serialize it.

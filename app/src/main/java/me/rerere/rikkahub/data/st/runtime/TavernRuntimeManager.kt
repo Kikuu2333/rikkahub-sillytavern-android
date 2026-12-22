@@ -3140,6 +3140,7 @@ object TavernRuntimeManager {
             val key = inbox.open()
             if (key.isEmpty()) return ""
             val endpoint = GenerationHooks(
+                messageMacros = true,
                 key = key,
                 owner = snapshot,
                 current = { snapshot.accepts(binding, view, webView) && inbox === TavernEvents.host },

@@ -1013,7 +1013,7 @@ function invalidateChatCache() {
     lastPullChatAt = 0;
 }
 
-function pullChat(force, owner) {
+function pullChat(force, owner, readCommitted) {
     const now = Date.now();
     if (!force && state.chat?.length && now - lastPullChatAt < 1500) return;
     let reply;
@@ -1025,6 +1025,9 @@ function pullChat(force, owner) {
     rawSource = reply && { chat: reply.snapshot.chat, token: reply.token };
     lastPullChatAt = now;
     chat.forEach(rememberVariables);
+    // mergeFreshRow preserves local edits, including conflicting variable drafts.
+    // Give built-in reads the committed selection before applying those edits.
+    readCommitted?.(chat);
     const same = previous && previous.chat === rawSource?.chat && previous.token === rawSource.token;
     const prior = same ? new Map(state.chat.map(raw => [raw.id, raw])) : null;
     const fingerprints = chat.map(fresh => {
@@ -2882,13 +2885,15 @@ async function prepareMessageVariables(run, messages, valid) {
     }
     // Panel edits can come from another document. Refresh the live ST import as
     // well as the context, without replacing the F07 variable port or drafts.
-    if (!valid() || !pullChat(true, run)) return false;
+    if (!valid() || !pullChat(true, run, rows => {
+        // JS-Slash-Runner installs its own global helper and owns MacroLike,
+        // including its disabled setting. Other AFTER listeners are independent.
+        if (window.TavernHelper === TavernHelper) {
+            expandMessageVariables(messages, rows, window._, window.YAML);
+        }
+    })) return false;
     window.dispatchEvent(new Event('rikka-st-refresh'));
-    if (!valid()) return false;
-    if (window.TavernHelper === TavernHelper && !eventSource.events[event_types.GENERATE_AFTER_DATA]?.length) {
-        expandMessageVariables(messages, state.chat, window._, window.YAML);
-    }
-    return true;
+    return valid();
 }
 
 const generationHooks = installGenerationHooks(

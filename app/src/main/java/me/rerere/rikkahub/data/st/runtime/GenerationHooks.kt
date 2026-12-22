@@ -7,6 +7,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
@@ -26,6 +27,7 @@ class GenerationHooks internal constructor(
     private val current: () -> Boolean,
     private val dispatch: (String) -> Boolean,
     private val timeoutMs: Long = 5_000,
+    private val messageMacros: Boolean = false,
 ) {
     private class Pending(val payload: String) {
         val started = TimeSource.Monotonic.markNow()
@@ -75,7 +77,15 @@ class GenerationHooks internal constructor(
         ) return fallback(HookStatus.STALE)
         when (listening) {
             null -> return fallback(HookStatus.UNAVAILABLE)
-            false -> return fallback(HookStatus.NO_LISTENERS)
+            // Only the main, ready ST document offers built-in floor macros.
+            // Keep unrelated requests on the no-projection/no-dispatch fast path.
+            false -> if (!messageMacros || original.messages.none { row ->
+                row.id !in protectedIds && row.parts.any { part ->
+                    part is UIMessagePart.Text && ("{{" in part.text) &&
+                        (part.text.contains("{{get_message_variable::", ignoreCase = true) ||
+                            part.text.contains("{{format_message_variable::", ignoreCase = true))
+                }
+            }) return fallback(HookStatus.NO_LISTENERS)
             true -> Unit
         }
         val id = Uuid.random().toString()

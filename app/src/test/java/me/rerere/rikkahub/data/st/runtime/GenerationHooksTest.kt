@@ -48,6 +48,26 @@ class GenerationHooksTest {
         assertTrue(ids.isEmpty())
     }
 
+    @Test fun readyMainDocumentCanHandleFloorMacrosWithoutListeners() = runBlocking {
+        val hooks = GenerationHooks("key", owner, { owner.accepts(binding, host, view) },
+            { ids.add(it) }, messageMacros = true)
+        val row = UIMessage.user("{{get_message_variable::stat_data}}")
+        val input = request.copy(messages = listOf(row))
+        assertEquals(HookStatus.UNAVAILABLE, hooks.run(input).status)
+        hooks.listening = false
+        assertEquals(HookStatus.NO_LISTENERS, hooks.run().status)
+        assertEquals(HookStatus.NO_LISTENERS, hooks.runGenerationHooks(
+            input, "assistant", false, "normal", emptyList(), setOf(row.id),
+        ).status)
+        assertTrue(ids.isEmpty())
+        val step = async(start = CoroutineStart.UNDISPATCHED) { hooks.run(input) }
+        hooks.reply(ids.single())
+        assertEquals(HookStatus.UNCHANGED, step.await().status)
+        view = null
+        assertEquals(HookStatus.STALE, hooks.run(input).status)
+        assertEquals(1, ids.size)
+    }
+
     @Test fun timeoutCancelAndLateResultAreIsolated() = runBlocking {
         val hooks = endpoint(50)
         assertEquals(HookStatus.TIMEOUT, hooks.run().status)
