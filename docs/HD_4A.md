@@ -1,5 +1,7 @@
 # HD-4A · F07 变量作用域与同源存储
 
+F07 完整 cross 已补验。HD-4B 用同版本源码重编后，原版 cross 无跳过通过，含缺键、超限管道与 V02 回环。见 [同版本补验](HD_4B.md#同版本补验)。
+
 **阶段性独立审查通过。** review/hd-4a 的 `ee52b5b21066449371e66dcea097fcb9a5a418b6` 完成 F07 单项开发，联合 Android 正式验收仍待进行。以下为各次提交时的记录。
 
 **HD-4A.2 修订完成，等待独立复审。** 正式基线 `1b214b1e2c05ecb26d0f7808e1125d62dc495af2`，修订起点 `7cb25efd8ae45273886e3b8b9acf3f0abab17e8f`，业务与测试 [d6d35a2a9589c3c250a52440fca8efc5ad6bf30e](https://github.com/Kikuu2333/rikkahub-sillytavern-android/commit/d6d35a2a9589c3c250a52440fca8efc5ad6bf30e)。[本轮差异](https://github.com/Kikuu2333/rikkahub-sillytavern-android/compare/7cb25efd8ae45273886e3b8b9acf3f0abab17e8f...review/hd-4a)。未正式接受 F07。
