@@ -32,6 +32,7 @@ internal class MessageRegexes(
     private val assistant: Assistant,
     modeIds: Set<Uuid>,
     private val conversationId: Uuid?,
+    private val consumeVariables: Boolean = true,
 ) {
     private val scripts = mergeActiveRegexScripts(settings, assistant, modeIds)
     val requestFingerprint = scripts.filter { it.promptOnly }.hashCode()
@@ -62,7 +63,9 @@ internal class MessageRegexes(
     fun apply(text: String, placement: Int, stage: RegexStage, depth: Int? = null, edit: Boolean = false) =
         RegexScriptEngine.getRegexedString(
             text, scripts, placement, stage, edit, depth, ::substitute,
-            storedReplacement = if (stage == RegexStage.PERSIST && conversationId != null) ::storedReplacement else null,
+            storedReplacement = if (consumeVariables && stage == RegexStage.PERSIST && conversationId != null) {
+                ::storedReplacement
+            } else null,
         )
 
     fun parts(
@@ -76,7 +79,7 @@ internal class MessageRegexes(
     ): List<UIMessagePart> {
         // The queue reaches this point only on dispatch. Slash commands and greetings
         // have their own evaluators. Provider text is never itself an executable template.
-        val consume = stage == RegexStage.PERSIST && !slash && (edit || role == MessageRole.USER)
+        val consume = consumeVariables && stage == RegexStage.PERSIST && !slash && (edit || role == MessageRole.USER)
         if (scripts.isEmpty() && !consume) return parts
         val placement = when (role) {
             MessageRole.USER -> RegexPlacement.USER_INPUT
@@ -132,6 +135,16 @@ internal fun UIMessage.continuationDelta(prefill: UIMessage): String {
 }
 
 object RegexOutputTransformer : OutputMessageTransformer {
+    // Quiet generation and impersonation return text to a caller or the input box.
+    // Preserve their regex output without granting a draft the ability to write.
+    internal val draft = object : OutputMessageTransformer {
+        override suspend fun onGenerationFinish(ctx: TransformerContext, messages: List<UIMessage>) =
+            MessageRegexes(
+                ctx.settings, ctx.assistant, ctx.conversationModeInjectionIds, ctx.conversationId,
+                consumeVariables = false,
+            ).finishTail(messages, ctx.previousOutput)
+    }
+
     // Previews are published to ConversationSession too. Never feed a preview into the next step.
     override suspend fun onGenerationFinish(ctx: TransformerContext, messages: List<UIMessage>) =
         ctx.messageRegexes.finishTail(messages, ctx.previousOutput)

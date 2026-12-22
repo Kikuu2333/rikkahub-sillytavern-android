@@ -84,6 +84,8 @@
             val deferred="{{if {{lastMessage}}}}{{setvar::bad::1}}{{/if}}"
             val edit=store(plain,UIMessage.assistant("$nested|$deferred|{{model_id}}"),true)
             check(edit.toText()=="80|$deferred|{{model_id}}" && read("bad")==null)
+            val bare="{{if lastMessage}}{{incvar::bad}}{{/if}}"
+            check(store(plain,UIMessage.user(bare)).toText()==bare)
             val slash=UIMessage.user("{{incvar::bad}}")
             check(plain.messageRegexes.parts(slash.parts,slash.role,RegexStage.PERSIST,slash=true)==slash.parts)
             val unchanged=plain.messageRegexes.parts(slash.parts,slash.role,RegexStage.PERSIST,edit=true,previous=slash.parts)
@@ -96,6 +98,13 @@
             val projected=context(Assistant(regexes=listOf(capture.copy(promptOnly=true,replaceString="X{{incvar::bad}}"))))
             check(request(projected,listOf(UIMessage.user("old")))==listOf("X") && read("bad")==null)
             val counter=Assistant(tavernData=card(rule().replace("AA","N{{incvar::delta}}")))
+            val draft=RegexOutputTransformer.draft.onGenerationFinish(context(counter),raw)
+            check(draft.single().toText()=="N{{incvar::delta}}" && read("delta")==null)
+            val greeting=MessageRegexes(Settings(),counter,emptySet(),chat,consumeVariables=false)
+                .apply("A",2,RegexStage.PERSIST)
+            check(read("delta")==null && greeting=="N{{incvar::delta}}")
+            check(PlaceholderTransformer.substituteGreetingMacros(Context(),Settings(),counter,greeting,chat)=="N1")
+            vars.macroDelete(key,"delta")
             val prefix=UIMessage.assistant("A")
             val continued=prefix.copy(parts=listOf(UIMessagePart.Text("AA")))
             val finish=context(counter,prev=prefix)

@@ -322,8 +322,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 scope.launch {
                     // 开场白里的宏（{{user}} 等）在此替换，避免界面显示原文
                     val processed = assistant?.let {
-                        val stored = MessageRegexes(setting, it, conversation.modeInjectionIds, conversation.id)
-                            .apply(greeting, RegexPlacement.AI_OUTPUT, RegexStage.PERSIST)
+                        val stored = MessageRegexes(
+                            setting, it, conversation.modeInjectionIds, conversation.id, consumeVariables = false,
+                        ).apply(greeting, RegexPlacement.AI_OUTPUT, RegexStage.PERSIST)
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
                             .substituteGreetingMacros(context, setting, it, stored, conversation.id)
                     } ?: greeting

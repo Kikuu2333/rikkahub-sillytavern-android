@@ -81,8 +81,17 @@ class MacroEngine(
 
     private fun Node.Macro.containsVariable(): Boolean = variable() || children().any { it.containsVariable() }
 
-    private fun Node.Macro.canStore(): Boolean =
-        (variable() || name in STORED_OPERATORS) && children().all { it.canStore() }
+    private fun Node.Macro.canStore(): Boolean {
+        // evalIf also resolves a bare placeholder name without nested braces.
+        if (name == "if") {
+            val condition = (args.firstOrNull()?.singleOrNull() as? Node.Text)?.text
+            if (condition != null) {
+                val key = parseInversion(condition).second
+                if (legacy.keys.any { it.equals(key, true) } || key.lowercase() in DEFERRED_CONDITIONS) return false
+            }
+        }
+        return (variable() || name in STORED_OPERATORS) && children().all { it.canStore() }
+    }
 
     /** 解析并求值整段文本。任何解析失败都会原样返回输入，绝不吞文本。 */
     fun substitute(text: String, ctx: PlaceholderCtx): String {
@@ -1055,6 +1064,7 @@ class MacroEngine(
         private val VAR_SHORTHAND_OPS = listOf(
             "||=", "??=", "++", "--", "+=", "-=", "==", "!=", ">=", "<=", "||", "??", ">", "<", "=",
         )
+        private val DEFERRED_CONDITIONS = setOf("allchatrange", "lastgenerationtype", "maxresponse", "maxresponsetokens")
         private val STORED_OPERATORS = setOf(
             "if", "else", "trim", "reverse", "space", "newline", "noop", "user", "char", "match", "//", "comment",
         )

@@ -602,7 +602,7 @@ class ChatService(
                 val settings = settingsStore.awaitLoaded()
                 val assistant = settings.getCurrentAssistant()
                 // 开场白不经过生成管线，插入前先替换宏（{{user}}/{{char}} 等），否则界面显示原文
-                val rules = MessageRegexes(settings, assistant, emptySet(), session.id)
+                val rules = MessageRegexes(settings, assistant, emptySet(), session.id, consumeVariables = false)
                 val presetMessages = assistant.presetMessages.map { msg ->
                     val stored = rules.parts(msg.parts, msg.role, RegexStage.PERSIST)
                     msg.copy(parts = stored.map { part ->
@@ -2498,7 +2498,12 @@ class ChatService(
                     removeAll { it === TimeReminderTransformer }
                 }
             },
-            outputTransformers = outputTransformers,
+            outputTransformers = when (generationType) {
+                GenerationType.QUIET, GenerationType.IMPERSONATE -> outputTransformers.map {
+                    if (it === RegexOutputTransformer) RegexOutputTransformer.draft else it
+                }
+                else -> outputTransformers
+            },
             // 官方 /gen length=：临时覆盖响应长度（TempResponseLength 语义），用完即弃
             maxTokensOverride = maxTokensOverride,
         ).collect { chunk ->
