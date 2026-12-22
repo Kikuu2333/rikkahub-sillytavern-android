@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -9,8 +10,6 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -20,7 +19,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsPatcher
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.utils.JsonInstant
 
 /**
  * 设置控制工具：一个工具覆盖全部应用内设置，按 groups → fields → get/set 逐级懒加载。
@@ -214,6 +212,35 @@ private suspend fun handleSettingsAction(
     recorder: me.rerere.rikkahub.plugin.settings.PluginSettingsService?,
 ): SettingsResult {
     val current = store.awaitLoaded()
+    if (action in setOf("set", "add", "remove")) {
+        val path = args.requireStr("path")
+        val tokens = SettingsPatcher.tokens(path)
+        if (tokens.first() in setOf("macroChatVariables", "macroGlobalVariables")) {
+            val local = tokens.first() == "macroChatVariables"
+            val chat = if (local) kotlin.uuid.Uuid.parse(tokens[1]).toString() else null
+            val tail = tokens.drop(if (local) 2 else 1)
+            var applied: JsonElement = JsonNull
+            TavernVariableStore.edit(chat) { tree ->
+                val old = SettingsPatcher.readTokens(tree, tail)
+                applied = when (action) {
+                    "set" -> SettingsPatcher.coerce(old, args.requireStr("value"))
+                    "add" -> JsonArray((old as JsonArray) + SettingsPatcher.coerce(null, args.requireStr("value")))
+                    else -> {
+                        val array = old as JsonArray
+                        val i = args.int("index") ?: SettingsPatcher.indexOf(array, args.requireStr("value"))
+                        require(i in array.indices)
+                        JsonArray(array.filterIndexed { index, _ -> i != index })
+                    }
+                }
+                SettingsPatcher.writeTokens(tree, tail, applied).jsonObject
+            }
+            return SettingsResult(buildJsonObject {
+                put("ok", true)
+                put("path", path)
+                put("applied", deepPreview(applied, GET_CHARS))
+            }.toString())
+        }
+    }
     return when (action) {
         "groups" -> SettingsResult(groupsJson(current))
         "fields" -> SettingsResult(fieldsJson(current, args.str("group")))
@@ -302,7 +329,7 @@ private suspend fun setJson(
     val tokens = SettingsPatcher.tokens(path)
     var applied: JsonElement = JsonNull
     store.update { current ->
-        val tree = encode(current)
+        val tree = SettingsPatcher.encode(current)
         val next = SettingsPatcher.write(
             tree,
             path,
@@ -333,7 +360,7 @@ private suspend fun addJson(
     var size = 0
     var next: JsonArray = JsonArray(emptyList())
     store.update { current ->
-        val tree = encode(current)
+        val tree = SettingsPatcher.encode(current)
         val array = SettingsPatcher.read(tree, path) as? JsonArray ?: error("$path is not an array")
         next = JsonArray(array + element)
         size = next.size
@@ -361,7 +388,7 @@ private suspend fun removeJson(
     var removed: JsonElement = JsonNull
     var next: JsonArray = JsonArray(emptyList())
     store.update { current ->
-        val tree = encode(current)
+        val tree = SettingsPatcher.encode(current)
         val array = SettingsPatcher.read(tree, path) as? JsonArray ?: error("$path is not an array")
         val idx = when {
             index != null -> index
@@ -412,11 +439,13 @@ private fun searchJson(settings: Settings, query: String): String {
     }.toString()
 }
 
-private fun encode(settings: Settings): JsonObject =
-    JsonInstant.encodeToJsonElement(Settings.serializer(), settings).jsonObject
-
-private fun decode(tree: JsonObject): Settings =
-    JsonInstant.decodeFromJsonElement(Settings.serializer(), tree)
+private fun encode(settings: Settings): JsonObject {
+    val variables = TavernVariableStore.backup()
+    return JsonObject(SettingsPatcher.encode(settings) + mapOf(
+        "macroGlobalVariables" to variables.getValue("global"),
+        "macroChatVariables" to variables.getValue("chats"),
+    ))
+}
 
 private fun typeName(element: JsonElement): String = when (element) {
     is JsonNull -> "null"

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.net.Uri
 import me.rerere.ai.provider.ModelAbility
 import androidx.activity.ComponentActivity
@@ -147,7 +148,6 @@ import me.rerere.rikkahub.ui.components.richtext.splitCardSegments
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.SearchMode
-import me.rerere.rikkahub.ui.components.ai.SlashVarOp
 import me.rerere.rikkahub.ui.components.ui.toComposeColor
 import me.rerere.rikkahub.ui.components.ai.applyMacroVarSlash
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
@@ -319,7 +319,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     // 开场白里的宏（{{user}} 等）在此替换，避免界面显示原文
                     val processed = assistant?.let {
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
-                            .substituteGreetingMacros(context, setting, it, greeting)
+                            .substituteGreetingMacros(context, setting, it, greeting, conversation.id)
                     } ?: greeting
                     if (node != null && swipe != null) {
                         vm.selectGreeting(node.id, swipe.id, processed)
@@ -463,13 +463,14 @@ private fun ChatPageContent(
     }
     DisposableEffect(vm) {
         StSlashExecutor.debugLogger = { msg -> TavernRuntimeManager.appendLog("info", msg) }
-        TavernRuntimeManager.slashRunner = { script ->
+        TavernRuntimeManager.slashRunner = { script, variables ->
             StSlashExecutor.execute(
                 script,
-                // This legacy JS runner has no frame/epoch credential. Use injectPrompts from JS.
+                // The variable credential does not grant native injection authority.
                 buildChatSlashHost(
                     currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation,
                     nativeInjections = false,
+                    variableAccess = variables,
                 ),
             )
         }
@@ -888,20 +889,10 @@ private fun ChatPageContent(
                     },
                     onSlashRerollPick = { seedArg ->
                         val chatKey = conversation.id.toString()
-                        val current = setting.macroChatVariables[chatKey]?.get("__pick_reroll_seed")?.toLongOrNull() ?: 0L
-                        val next = seedArg.toLongOrNull() ?: (current + 1)
-                        val (newSettings, _) = applyMacroVarSlash(
-                            context = context,
-                            settings = setting,
-                            op = SlashVarOp.SET,
-                            name = "__pick_reroll_seed",
-                            value = next.toString(),
-                            chatKey = chatKey,
-                        )
-                        if (newSettings !== setting) {
-                            vm.updateSettings { newSettings }
-                        }
-                        toaster.show(context.getString(R.string.slash_toast_reroll_done, next))
+                        runCatching {
+                            val next = TavernVariableStore.reroll(chatKey, seedArg.toLongOrNull())
+                            toaster.show(context.getString(R.string.slash_toast_reroll_done, next))
+                        }.onFailure { toaster.show("变量写入失败", type = ToastType.Error) }
                     },
                     onSlashSysgen = { prompt, name, at, trim ->
                         if (currentChatModel == null) {
@@ -918,18 +909,9 @@ private fun ChatPageContent(
                         }
                     },
                     onSlashVar = { op, name, value ->
-                        val (newSettings, result) = applyMacroVarSlash(
-                            context = context,
-                            settings = setting,
-                            op = op,
-                            name = name,
-                            value = value,
-                            chatKey = conversation.id.toString(),
-                        )
-                        if (newSettings !== setting) {
-                            vm.updateSettings { newSettings }
-                        }
-                        result
+                        runCatching {
+                            applyMacroVarSlash(context, op, name, value, conversation.id.toString())
+                        }.getOrDefault("(slash error: 变量操作失败)")
                     },
                     onUpdateChatModel = vm::setChatModel,
                     onUpdateAssistant = vm::updateAssistant,
@@ -1079,7 +1061,12 @@ private fun ChatPageContent(
                     variablesJson = buildVariablesJson(setting),
                     onSaveVariables = { json ->
                         val parsed = parseVariablesJson(json)
-                        vm.updateSettings { it.copy(huadengSettings = it.huadengSettings.copy(webviewVariables = parsed)) }
+                        vm.updateSettings {
+                            val history = it.huadengSettings.webviewVariables.filterKeys(::isLegacyVariableScope)
+                            it.copy(huadengSettings = it.huadengSettings.copy(
+                                webviewVariables = history + parsed.filterKeys { name -> !isLegacyVariableScope(name) },
+                            ))
+                        }
                     },
                     frontendScriptsJson = frontendScriptsJson,
                     onSetVariables = { payload ->
@@ -1088,6 +1075,7 @@ private fun ChatPageContent(
                                 as? kotlinx.serialization.json.JsonObject ?: return@runCatching
                             val scope = obj["scope"]?.toString()?.trim('"')?.takeIf { it.isNotBlank() } ?: "local"
                             val vars = obj["vars"] as? kotlinx.serialization.json.JsonObject ?: return@runCatching
+                            if (isLegacyVariableScope(scope)) return@runCatching
                             val stored = vars.toMap()
                             vm.updateSettings { s ->
                                 val current = s.huadengSettings.webviewVariables
@@ -1098,7 +1086,7 @@ private fun ChatPageContent(
                     // 宏一律走后端引擎（与开场白同一入口），页面与卡片都不自己实现宏语义
                     onSubstituteMacros = { text ->
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
-                            .substituteGreetingMacros(context, setting, chatAssistant, text)
+                            .substituteGreetingMacros(context, setting, chatAssistant, text, conversation.id)
                     },
                     // 卡片里的本地路由请求走 App 的网络栈（代理/证书与 App 一致）
                     onHttpRequest = { payload, done ->
@@ -2066,10 +2054,13 @@ private val WEB_ACTIONS = setOf("copy", "delete", "regenerate", "translate", "fa
 private fun resolveFrontendCardMode(setting: Settings, conversation: Conversation): Boolean =
     setting.getAssistantOf(conversation).frontendCardMode == FrontendCardMode.CONVERSATION
 
+// The former local bucket has no conversation identity. Retain it only as evidence.
+internal fun isLegacyVariableScope(scope: String) = scope.lowercase() in setOf("chat", "local", "global")
+
 // WebView 变量域：从设置里取出各个作用域
 private fun buildVariablesJson(settings: Settings): String =
     kotlinx.serialization.json.buildJsonObject {
-        settings.huadengSettings.webviewVariables.forEach { (scope, vars) ->
+        settings.huadengSettings.webviewVariables.filterKeys { !isLegacyVariableScope(it) }.forEach { (scope, vars) ->
             put(scope, kotlinx.serialization.json.JsonObject(vars))
         }
     }.toString()

@@ -1,4 +1,5 @@
 import { createTavernDrain } from '../st-runtime/shims/native-events.js';
+import { createVariablePort } from '../st-runtime/shims/variable-port.js';
 import { createMessageApi } from '../st-runtime/shims/message-data.js';
 
 /**
@@ -111,10 +112,12 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     speaking: false,
     ttsAvailable: true,
   };
-  var variables = loadVariables();
   // 除 local/global/message 外的变量域（character/preset/script/extension…），按名字独立存放
   var extraVariables = {};
-  var globalVariables = {};
+  const pageVars = createVariablePort({
+    variableRequest: (key, type, request) =>
+      window.rikkaNative.syncCall('variableRequest', JSON.stringify({ key, type, request })),
+  }, window.rikkaNative?.syncCall('openTavernEvents', ''), () => true);
   const messageBridge = {
     readMessageRows: request => window.rikkaNative.syncCall('readMessageRows', request),
     messageDefaults: () => syncCall('getMessageDefaults', ''),
@@ -516,21 +519,9 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   }, false);
 
   // —— 变量域 ——
-  function loadVariables() {
-    try {
-      var raw = localStorage.getItem('rikka.card.vars.local');
-      return raw ? JSON.parse(raw) : {};
-    } catch (e) { return {}; }
-  }
-
-  function saveVariables() {
-    try { localStorage.setItem('rikka.card.vars.local', JSON.stringify(variables)); } catch (e) { /* 忽略 */ }
-    requestNative('setVariables', JSON.stringify({ scope: 'local', vars: variables }));
-  }
-
   function pushVarsToCards() {
     var frames = document.querySelectorAll('iframe');
-    var scopes = { local: variables, global: globalVariables };
+    var scopes = {};
     Object.keys(extraVariables).forEach(function (k) { scopes[k] = extraVariables[k]; });
     Object.keys(scopes).forEach(function (scope) {
       var json = JSON.stringify(scopes[scope] || {});
@@ -2200,25 +2191,20 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
 
   function scopeStore(scope) {
     var s = normScope(scope);
-    if (s === 'global') return globalVariables;
+    if (s === 'global') return pageVars.read('global');
     if (s === 'message') {
       try { return pageMessages.getVariables({ type: 'message' }); } catch (_) { return {}; }
     }
-    if (s === 'local') return variables;
+    if (s === 'local') return pageVars.read('chat');
     return extraVariables[s] || {};
   }
 
   function applyScope(scope, obj) {
     var s = normScope(scope);
     var next = obj && typeof obj === 'object' ? obj : {};
-    if (s === 'global') globalVariables = next;
-    else if (s === 'message') return pageMessages.replaceVariables(next, { type: 'message' });
-    else if (s === 'local') {
-      variables = next;
-      try { localStorage.setItem('rikka.card.vars.local', JSON.stringify(variables)); } catch (e) { /* 忽略 */ }
-    } else {
-      extraVariables[s] = next;
-    }
+    if (s === 'local' || s === 'global') return pageVars.replace(s === 'local' ? 'chat' : s, obj);
+    if (s === 'message') return pageMessages.replaceVariables(next, { type: 'message' });
+    extraVariables[s] = next;
     pushVarsToCards();
     requestNative('setVariables', JSON.stringify({ scope: s, vars: next }));
   }
@@ -2341,7 +2327,9 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
 
   var tavernApi = {
     getVariables: function (option) {
-      var store = scopeStore(optionScope(option)) || {};
+      var scope = optionScope(option);
+      var store = scopeStore(scope) || {};
+      if (scope === 'local' || scope === 'global') return store;
       return JSON.parse(JSON.stringify(store));
     },
     replaceVariables: function (vars, option) {
@@ -2350,6 +2338,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     },
     updateVariablesWith: function (updater, option) {
       var scope = optionScope(option);
+      if (scope === 'local' || scope === 'global') return pageVars.update(scope === 'local' ? 'chat' : scope, updater);
       var current = scopeStore(scope) || {};
       var result = typeof updater === 'function' ? updater(JSON.parse(JSON.stringify(current))) : current;
       if (result && typeof result.then === 'function') {
@@ -2364,7 +2353,8 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       var next = {};
       Object.keys(store).forEach(function (k) { next[k] = store[k]; });
       Object.keys(vars || {}).forEach(function (k) { next[k] = vars[k]; });
-      applyScope(scope, next);
+      if (scope === 'local' || scope === 'global') pageVars.commit(scope === 'local' ? 'chat' : scope, next, store);
+      else applyScope(scope, next);
       return JSON.parse(JSON.stringify(next));
     },
     insertVariables: function (vars, option) {
@@ -2375,7 +2365,8 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       Object.keys(vars || {}).forEach(function (k) {
         if (!Object.prototype.hasOwnProperty.call(next, k)) next[k] = vars[k];
       });
-      applyScope(scope, next);
+      if (scope === 'local' || scope === 'global') pageVars.commit(scope === 'local' ? 'chat' : scope, next, store);
+      else applyScope(scope, next);
       return JSON.parse(JSON.stringify(next));
     },
     // 卡片桥沿用 setVariables 这个叫法，语义与 replaceVariables 相同
@@ -2386,16 +2377,20 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     },
     setVariable: function (key, value, option) {
       var scope = optionScope(option);
-      var next = JSON.parse(JSON.stringify(scopeStore(scope) || {}));
+      var base = scopeStore(scope) || {};
+      var next = JSON.parse(JSON.stringify(base));
       deepSet(next, key, value);
-      applyScope(scope, next);
+      if (scope === 'local' || scope === 'global') pageVars.commit(scope === 'local' ? 'chat' : scope, next, base);
+      else applyScope(scope, next);
       return true;
     },
     deleteVariable: function (path, option) {
       var scope = optionScope(option);
-      var next = JSON.parse(JSON.stringify(scopeStore(scope) || {}));
+      var base = scopeStore(scope) || {};
+      var next = JSON.parse(JSON.stringify(base));
       var occurred = deepUnset(next, path);
-      applyScope(scope, next);
+      if (scope === 'local' || scope === 'global') pageVars.commit(scope === 'local' ? 'chat' : scope, next, base);
+      else applyScope(scope, next);
       return { variables: next, delete_occurred: occurred };
     },
     registerVariableSchema: function (schema, option) {
@@ -2758,6 +2753,10 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   window.__messageMethods = function (mid, valid) {
     const access = mid ? createMessageApi(messageBridge, valid, () => mid, undefined, () => messageBridge.eventTarget) : pageMessages;
     const methods = {
+      substituteMacros: text => {
+        if (valid && !valid()) throw Error('Expired card');
+        return original.substituteMacros(text);
+      },
       getChatMessages: access.getChatMessages, setChatMessages: access.setChatMessages,
       createChatMessages: access.createChatMessages,
       getLastMessageId: access.getLastMessageId,
@@ -2781,7 +2780,14 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       },
     };
     for (const [key, fn] of Object.entries(messageOps)) {
-      methods[key] = (...args) => optionScope(args[fn.length - 1]) === 'message' ? fn(...args) : original[key](...args);
+      methods[key] = (...args) => {
+        if (optionScope(args[fn.length - 1]) === 'message') return fn(...args);
+        if (valid && !valid()) throw Error('Expired card');
+        const previous = window.__rikkaVariableGuard;
+        window.__rikkaVariableGuard = valid;
+        try { return original[key](...args); }
+        finally { window.__rikkaVariableGuard = previous; }
+      };
     }
     return methods;
   };
@@ -2845,6 +2851,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
         hostPending[rid] = resolve;
         try {
           if (window.rikkaNative && typeof window.rikkaNative.request === 'function') {
+            if (method === 'substituteMacros') payload = JSON.stringify({ key:pageVars.key, text:String(payload ?? '') });
             window.rikkaNative.request(method, rid, payload == null ? '' : String(payload));
           } else { resolve(null); }
         } catch (e) { resolve(null); }
@@ -2908,9 +2915,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       Object.keys(payload).forEach(function (scope) {
         var s = normScope(scope);
         var vars = payload[scope] || {};
-        if (s === 'local') variables = vars;
-        else if (s === 'global') globalVariables = vars;
-        else if (s === 'message') return;
+        if (s === 'local' || s === 'global' || s === 'message') return;
         else extraVariables[s] = vars;
       });
       pushVarsToCards();
@@ -3022,7 +3027,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
       });
     },
 
-    getVariables: function () { return JSON.stringify(variables); }
+    getVariables: function () { return JSON.stringify(pageVars.read('chat')); }
   };
 
   function upsertMessage(msg) {
@@ -3081,12 +3086,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
     var payload = typeof data.payload === 'string' ? data.payload : JSON.stringify(data.payload == null ? '' : data.payload);
     if (data.__rikka === 'send') native('send', payload);
     else if (data.__rikka === 'slash') native('slash', payload);
-    else if (data.__rikka === 'vars') {
-      try {
-        var parsed = JSON.parse(payload);
-        if (parsed && typeof parsed === 'object') { applyScope('local', parsed); }
-      } catch (e) { /* 忽略坏数据 */ }
-    }
+    else if (data.__rikka === 'vars') console.warn('Unbound variable message rejected. Use TavernHelper.');
   }, false);
 
   // 页内链接一律交给原生（系统浏览器/内置浏览器），页面自己不做跳转
@@ -3152,7 +3152,7 @@ import { createMessageApi } from '../st-runtime/shims/message-data.js';
   window.TavernHelper = window.TavernHelper || window.webui;
   window.SillyTavern = window.SillyTavern || window.webui;
   let pluginsReady = false;
-  const eventKey = window.rikkaNative?.syncCall('openTavernEvents', '');
+  const eventKey = pageVars.key;
   if (eventKey) {
     window.__rikkaDrain = createTavernDrain({
       valid: () => pluginsReady,

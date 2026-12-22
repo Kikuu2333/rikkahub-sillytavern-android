@@ -8,6 +8,7 @@
  *   type:'global'  → extension_settings.variables.global
  */
 
+import { variablePort } from './variable-port.js';
 import { deepClone } from './clone-util.js';
 import { messages } from './message-data.js';
 
@@ -77,12 +78,9 @@ function get_variables_without_clone(option) {
 
     switch (option.type) {
         case 'message': return messages().getVariables(option);
-        case 'chat': {
-            return _.get(ctx.chatMetadata, 'variables', {});
-        }
-        case 'global': {
-            return _.get(ctx.extensionSettings, 'variables.global', {});
-        }
+        case 'chat':
+        case 'global':
+            return variablePort().read(option.type);
         case 'character':
         case 'preset':
         case 'script': {
@@ -98,6 +96,7 @@ function get_variables_without_clone(option) {
 
 export function getVariables(option = { type: 'chat' }) {
     if (option?.type === 'message') return messages().getVariables(option);
+    if (option.type === 'chat' || option.type === 'global') return variablePort().read(option.type);
     return deepClone(get_variables_without_clone(option));
 }
 
@@ -115,19 +114,9 @@ export function replaceVariables(variables, option = { type: 'chat' }) {
     const ctx = getCtx();
 
     switch (option.type) {
-        case 'chat': {
-            _.set(ctx.chatMetadata, 'variables', variables);
-            if (ctx.saveMetadataDebounced) ctx.saveMetadataDebounced();
-            break;
-        }
-        case 'global': {
-            if (!ctx.extensionSettings.variables) {
-                ctx.extensionSettings.variables = {};
-            }
-            _.set(ctx.extensionSettings.variables, 'global', variables);
-            if (ctx.saveSettingsDebounced) ctx.saveSettingsDebounced();
-            break;
-        }
+        case 'chat':
+        case 'global':
+            return variablePort().replace(option.type, variables);
         case 'character':
         case 'preset':
         case 'script': {
@@ -144,6 +133,7 @@ export function replaceVariables(variables, option = { type: 'chat' }) {
 
 export function updateVariablesWith(updater, option = { type: 'chat' }) {
     if (option?.type === 'message') return messages().updateVariablesWith(updater, option);
+    if (option.type === 'chat' || option.type === 'global') return variablePort().update(option.type, updater);
     const variables = getVariables(option);
     const result = updater(variables);
     if (result && typeof result.then === 'function') {

@@ -158,8 +158,16 @@ export function registerMacroLike(_name, _fn) {
  * 两次都失败才返回 ''。
  */
 export function triggerSlash(command) {
+    const port = window.__rikkaVariables;
+    const valid = window.__rikkaVariableGuard;
     return Promise.resolve().then(() => {
         const cmd = String(command ?? '');
+        if (valid && !valid()) throw Error('Expired slash frame');
+        if (port) {
+            const result = window.RikkaBridge.triggerBoundSlash(port.key, cmd);
+            if (result == null || result === '(slash runner not ready)' || /^(\(slash error:|命令执行失败)/.test(String(result))) throw Error(result || 'Slash rejected');
+            return String(result);
+        }
         const bridges = [];
         try { if (window.RikkaBridge) bridges.push(window.RikkaBridge); } catch (_e) { /* noop */ }
         try {

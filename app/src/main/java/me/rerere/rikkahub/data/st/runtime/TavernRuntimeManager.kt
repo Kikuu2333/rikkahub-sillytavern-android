@@ -733,7 +733,7 @@ object TavernRuntimeManager {
     @Volatile var onJsEvent: ((name: String, payloadJson: String) -> Unit)? = null
 
     /** 由 UI 层注入：STscript 执行入口（JS `triggerSlash` / 快速回复共用；返回管道值）。 */
-    @Volatile var slashRunner: ((String) -> String)? = null
+    @Volatile var slashRunner: ((String, (String) -> Boolean) -> String)? = null
 
     /** 由 UI 层注入：静默生成直连通道（prompt, raw, systemPrompt -> 生成文本），不受管道符 `|` 切分干扰。 */
     @Volatile var quietGenerator: ((String, Boolean, String) -> String)? = null
@@ -2426,7 +2426,7 @@ object TavernRuntimeManager {
      * 面板命令总线（问题 2）：所有命令都带 requestId，宿主处理完广播 ack；
      * JS 侧 4 秒超时并显示明确错误，绝不允许「只变颜色、没有动作」。
      */
-    private fun dispatchPanelCommand(payloadJson: String): Boolean {
+    private fun dispatchPanelCommand(payloadJson: String, variables: (String) -> Boolean): Boolean {
         val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
         val requestId = obj.optString("requestId", "").ifBlank { return false }
         val kind = obj.optString("kind", "").trim()
@@ -2522,7 +2522,7 @@ object TavernRuntimeManager {
                         ack(false, "slash runner 未接线（当前不在聊天页）")
                         return@launch
                     }
-                    val result = runCatching { runner(script) }.getOrElse { e ->
+                    val result = runCatching { runner(script, variables) }.getOrElse { e ->
                         ack(false, "slash 执行失败: ${e.message}")
                         return@launch
                     }
@@ -3039,7 +3039,11 @@ object TavernRuntimeManager {
      * 对内存态变量存储进行同步读写。
      */
     @Keep
-    class TavernJsBridge(private val host: WebView? = null, private val panel: Boolean = false) {
+    class TavernJsBridge(
+        private val host: WebView? = null,
+        private val panel: Boolean = false,
+        variableChat: String? = null,
+    ) {
         private var panelBinding: RuntimeBinding? = null
 
         private fun accepts(source: RuntimeBinding, port: TavernMessagePort): Boolean {
@@ -3083,7 +3087,7 @@ object TavernRuntimeManager {
         /** ST `chat_metadata`（含 variables）。 */
         @JavascriptInterface
         fun getChatMetadataJson(): String {
-            val id = activeConversationId ?: return "{}"
+            val id = readableChat() ?: return "{}"
             return buildJsonObject {
                 put("variables", TavernVariableStore.getChat(id))
             }.toString()
@@ -3194,33 +3198,48 @@ object TavernRuntimeManager {
             return port.write(request, source.generation.toString()) { accepts(source, port) }
         }
 
-        /** JSR `replaceVariables(..., {type:'chat'})` 的持久化落点。 */
-        @JavascriptInterface
-        fun replaceChatVariables(data: String): Boolean {
-            val id = activeConversationId ?: return false
-            return runCatching {
-                val obj = json.decodeFromString(JsonObject.serializer(), data)
-                TavernVariableStore.replaceChat(id, obj)
-                true
-            }.getOrDefault(false)
+        // A panel must already belong to this binding at construction. Never
+        // acquire a replacement chat on a late first call from a pooled view.
+        private val panelOwner = binding.takeIf { panel && !variableChat.isNullOrBlank() && it.chatId == variableChat }
+        @Volatile private var panelKey = java.util.UUID.randomUUID().toString()
+
+        internal fun invalidatePanelVariables() {
+            panelKey = java.util.UUID.randomUUID().toString()
         }
 
-        /** JSR `replaceVariables(..., {type:'global'})` 的持久化落点。 */
         @JavascriptInterface
-        fun replaceGlobalVariables(data: String): Boolean {
-            return runCatching {
-                val obj = json.decodeFromString(JsonObject.serializer(), data)
-                TavernVariableStore.replaceGlobal(obj)
-                true
-            }.getOrDefault(false)
+        fun panelVariableKey(): String {
+            val source = panelOwner ?: return ""
+            val port = messagePort ?: return ""
+            return if (accepts(source, port)) panelKey else ""
         }
+
+        private fun variableAccess(key: String): (String) -> Boolean {
+            val source = binding
+            return { chat ->
+                source === binding && chat.isNotBlank() && source.chatId == chat && key.isNotEmpty() &&
+                    if (panel) key == panelVariableKey() else hooks(key)?.injections?.chat == chat
+            }
+        }
+
+        @JavascriptInterface
+        fun variableRequest(key: String, type: String, request: String): String = runCatching {
+            val chat = checkNotNull(binding.chatId)
+            val valid = variableAccess(key)
+            TavernVariableStore.request(chat, type, request) { valid(chat) }
+        }.getOrDefault("")
 
         /**
          * JSR `triggerSlash` 语义：在宿主执行一行 STscript，返回管道值。
          * 同步桥（JS 侧自行包装为 Promise）；宿主未接线时返回提示文本。
          */
         @JavascriptInterface
-        fun triggerSlash(script: String): String {
+        fun triggerSlash(script: String): String = triggerBoundSlash("", script)
+
+        @JavascriptInterface
+        fun triggerBoundSlash(key: String, script: String): String {
+            val access = variableAccess(key)
+            if (key.isNotEmpty() && !access(activeConversationId.orEmpty())) return "(slash error: expired document)"
             // [v244 BUGFIX D2] 旧实现用 `slashRunner?.invoke(script) ?: "(slash runner not ready)"`，
             // slashRunner 为空时**静默**返回一个字符串。而 JS 侧 st-compat/slash-commands.js 的
             // toExecutionResult 把 "(slash runner not ready)" 判成 isError=true →
@@ -3232,8 +3251,7 @@ object TavernRuntimeManager {
                     "error",
                     // [v245] 措辞订正：ChatPage 的 onDispose 已经**不再**置空 slashRunner（见 ChatPage.kt 的 E1），
                     // 所以这里的可能原因只剩「本次进程里还没有任何 ChatPage 绑定过」。
-                    "[slash] triggerSlash: slashRunner 未接线（本进程内还没有 ChatPage 绑定过 / 从未接线）script='" +
-                        script.take(80) + "'",
+                    "[slash] triggerSlash: slashRunner 未接线",
                 )
                 return "(slash runner not ready)"
             }
@@ -3241,7 +3259,7 @@ object TavernRuntimeManager {
             inJavaBridgeCall.set(true)
             activeJavaBridgeBlockingCalls.incrementAndGet()
             return try {
-                runner.invoke(script)
+                runner.invoke(script, access)
             } catch (e: Exception) {
                 appendLog("error", "[slash] triggerSlash failed: ${e.message}")
                 "(slash error: ${e.message})"
@@ -3365,9 +3383,7 @@ object TavernRuntimeManager {
             hooks(key)?.injections?.complete(id, result) == true
 
         @JavascriptInterface
-        fun saveChat() {
-            // 变量写入已自带去抖持久化；此处为 JSR 语义兼容。
-        }
+        fun saveChat(): Boolean = TavernVariableStore.flushNow()
 
         @JavascriptInterface
         fun closeFloatingWindow(target: String, hideForChat: Boolean): Boolean {
@@ -3383,7 +3399,8 @@ object TavernRuntimeManager {
         /** 面板 → 宿主命令的统一入口（发送 / slash / 事件 / 停止生成等），结果经广播回 panel。 */
         @JavascriptInterface
         fun panelCommand(payloadJson: String): Boolean {
-            return dispatchPanelCommand(payloadJson)
+            val key = runCatching { JSONObject(payloadJson).optString("variableKey") }.getOrDefault("")
+            return dispatchPanelCommand(payloadJson, variableAccess(key))
         }
 
         /** 面板事件转发到主运行时（避免 panel 独立 eventSource realm 丢失事件）。 */
@@ -3433,9 +3450,7 @@ object TavernRuntimeManager {
         fun saveMetadataDebounced() = saveChat()
 
         @JavascriptInterface
-        fun saveSettingsDebounced() {
-            TavernVariableStore.flushNow()
-        }
+        fun saveSettingsDebounced(): Boolean = TavernVariableStore.flushNow()
 
                 /** 第三方扩展装载列表（runtime 启动时注入 script/link 用；supplier 未挂载时直接扫描磁盘目录兜底）。 */
         @JavascriptInterface
@@ -3464,13 +3479,11 @@ object TavernRuntimeManager {
 
         /** 第三方扩展设置回写（JS 侧 saveSettingsDebounced 调用时携带全量 JSON）。 */
         @JavascriptInterface
-        fun saveThirdPartySettings(jsonText: String) {
-            try {
-                thirdPartySettingsSaver?.invoke(jsonText)
-            } catch (e: Exception) {
-                appendLog("error", "[ext] saveThirdPartySettings failed: ${e.message}")
-            }
-        }
+        fun saveThirdPartySettings(jsonText: String): Boolean = runCatching {
+            val saver = checkNotNull(thirdPartySettingsSaver)
+            saver(jsonText)
+            true
+        }.getOrDefault(false)
 
         @JavascriptInterface
         fun log(level: String, message: String) {
@@ -3538,9 +3551,15 @@ object TavernRuntimeManager {
         }
 
         /** 轻量变量宏（getvar/getglobalvar/setvar）——第一版在 JS 侧做，Kotlin 提供数据。 */
+        private fun readableChat(): String? = when {
+            panel -> panelOwner?.chatId?.takeIf { panelVariableKey().isNotEmpty() }
+            host != null && host === webView -> binding.chatId
+            else -> null
+        }
+
         @JavascriptInterface
         fun getLocalVariableJson(): String {
-            val id = activeConversationId ?: return "{}"
+            val id = readableChat() ?: return "{}"
             return TavernVariableStore.getChat(id).toString()
         }
 
@@ -3802,7 +3821,8 @@ object TavernRuntimeManager {
          */
         @JavascriptInterface
         fun substituteParams(text: String, contextJson: String = "{}"): String {
-            return evaluateMacrosFromJs(text, contextJson)
+            val key = runCatching { JSONObject(contextJson).optString("variableKey") }.getOrDefault("")
+            return evaluateMacrosFromJs(text, contextJson, variableAccess(key))
         }
 
         /**
@@ -3845,7 +3865,7 @@ object TavernRuntimeManager {
     /**
      * 供 JS 桥与单元测试直接调用的同步宏展开实现。
      */
-    internal fun evaluateMacrosFromJs(text: String, contextJson: String = "{}"): String {
+    internal fun evaluateMacrosFromJs(text: String, contextJson: String = "{}", access: (String) -> Boolean = { true }): String {
         if (text.isEmpty() || (!text.contains("{{") && !text.contains("<USER>", ignoreCase = true) && !text.contains("<CHAR>", ignoreCase = true) && !text.contains("<BOT>", ignoreCase = true))) {
             return text
         }
@@ -3862,37 +3882,9 @@ object TavernRuntimeManager {
             val groupName = ctxObj?.optString("group", "")?.takeIf { it.isNotEmpty() } ?: ""
             val originalText = ctxObj?.optString("original", "")
             val convId = activeConversationId
-            val localStore = object : me.rerere.rikkahub.data.st.macro.MacroVariableStore {
-                private val key = convId ?: "__st_js_local__"
-                override fun get(name: String): String? = TavernVariableStore.macroGet(key, name)
-                override fun has(name: String): Boolean = TavernVariableStore.macroHas(key, name)
-                override fun set(name: String, value: String) = TavernVariableStore.macroSet(key, name, value)
-                override fun del(name: String) = TavernVariableStore.macroDelete(key, name)
-                override fun inc(name: String): String = TavernVariableStore.macroInc(key, name)
-                override fun dec(name: String): String = TavernVariableStore.macroDec(key, name)
-                override fun add(name: String, value: String) { TavernVariableStore.macroAdd(key, name, value) }
-                override fun getAtKey(name: String, key: String): String? =
-                    me.rerere.rikkahub.data.st.macro.MacroVarKeyOps.getAtKey(TavernVariableStore.macroGet(this.key, name), key)
-                override fun setAtKey(name: String, key: String, value: String) {
-                    val next = me.rerere.rikkahub.data.st.macro.MacroVarKeyOps.setAtKey(TavernVariableStore.macroGet(this.key, name), key, value)
-                    TavernVariableStore.macroSet(this.key, name, next)
-                }
-            }
-            val globalStore = object : me.rerere.rikkahub.data.st.macro.MacroVariableStore {
-                override fun get(name: String): String? = TavernVariableStore.macroGet(null, name)
-                override fun has(name: String): Boolean = TavernVariableStore.macroHas(null, name)
-                override fun set(name: String, value: String) = TavernVariableStore.macroSet(null, name, value)
-                override fun del(name: String) = TavernVariableStore.macroDelete(null, name)
-                override fun inc(name: String): String = TavernVariableStore.macroInc(null, name)
-                override fun dec(name: String): String = TavernVariableStore.macroDec(null, name)
-                override fun add(name: String, value: String) { TavernVariableStore.macroAdd(null, name, value) }
-                override fun getAtKey(name: String, key: String): String? =
-                    me.rerere.rikkahub.data.st.macro.MacroVarKeyOps.getAtKey(TavernVariableStore.macroGet(null, name), key)
-                override fun setAtKey(name: String, key: String, value: String) {
-                    val next = me.rerere.rikkahub.data.st.macro.MacroVarKeyOps.setAtKey(TavernVariableStore.macroGet(null, name), key, value)
-                    TavernVariableStore.macroSet(null, name, next)
-                }
-            }
+            val valid = { access(convId.orEmpty()) }
+            val localStore = TavernVariableStore.local(convId, valid)
+            val globalStore = TavernVariableStore.globals(valid)
             val dynMacros = LinkedHashMap<String, me.rerere.rikkahub.data.st.macro.DynamicMacro>()
             for ((mName, entry) in macrosRegistry.get()) {
                 val lower = mName.lowercase()

@@ -105,9 +105,9 @@ export const getCharacterCardFields = fwd('getCharacterCardFields', () => ({
 }));
 export const reloadCurrentChat = fwd('reloadCurrentChat', () => Promise.resolve());
 export const reloadMarkdownProcessor = fwd('reloadMarkdownProcessor', () => {});
-export const saveSettingsDebounced = fwd('saveSettingsDebounced', () => {});
+export const saveSettingsDebounced = () => st().saveSettingsDebounced();
 export const saveSettings = saveSettingsDebounced;
-export const saveMetadataDebounced = fwd('saveMetadataDebounced', () => {});
+export const saveMetadataDebounced = () => st().saveMetadataDebounced();
 export const saveMetadata = saveMetadataDebounced;
 export const saveChat = fwd('saveChat', () => {});
 export const saveChatConditional = () => {
@@ -358,16 +358,14 @@ export function getNextMessageId() {
  * 对齐 ST 语义：只做浅合并（调用方传什么字段就覆盖什么字段）。
  */
 export function updateChatMetadata(metadata, save = true) {
-    try {
-        if (metadata && typeof metadata === 'object') {
-            Object.assign(chat_metadata, metadata);
-            const c = st();
-            if (c.chatMetadata && typeof c.chatMetadata === 'object') {
-                Object.assign(c.chatMetadata, metadata);
-            }
+    if (metadata && typeof metadata === 'object') {
+        Object.assign(chat_metadata, metadata);
+        const c = st();
+        if (c.chatMetadata && typeof c.chatMetadata === 'object') {
+            Object.assign(c.chatMetadata, metadata);
         }
-        if (save) saveMetadataDebounced();
-    } catch (_e) { /* noop */ }
+    }
+    if (save) saveMetadataDebounced();
 }
 
 /** ST `getCurrentChatDetails()`：当前会话的标识信息（rikkaST 用 conversationId 作为 id/file_name）。 */
@@ -497,7 +495,7 @@ export async function processCommands(commandText) {
             return await c.executeSlashCommandsWithOptions(cmd);
         }
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.triggerSlash === 'function') {
-            return window.RikkaBridge.triggerSlash(cmd);
+            return window.RikkaBridge.triggerBoundSlash(window.__rikkaVariables?.key || '', cmd);
         }
     } catch (_e) { /* noop */ }
     return '';

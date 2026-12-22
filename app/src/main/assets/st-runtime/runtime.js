@@ -17,6 +17,7 @@ import { eventSource, event_types } from './vendor/st/events.js';
 // ---------------------------------------------------------------- shims 装载
 import * as shimConstants from './shims/constants.js';
 import * as shimEvent from './shims/event-shims.js';
+import { createVariablePort, variablePort } from './shims/variable-port.js';
 import * as shimVariable from './shims/variable-shims.js';
 import * as shimChat from './shims/chat-shims.js';
 import { createTavernDrain } from './shims/native-events.js';
@@ -1030,25 +1031,32 @@ function pullChat(force) {
     state.chat = chat;
 }
 
-function pullMetadata() {
-    let obj = null;
-    try { obj = JSON.parse(callBridge('getChatMetadataJson') || '{}'); } catch (_e) { obj = null; }
-    if (!obj || typeof obj !== 'object') obj = {};
-    if (!obj.variables || typeof obj.variables !== 'object' || Array.isArray(obj.variables)) obj.variables = {};
-    state.chatMetadata = obj;
+function bindVariables(key, current) {
+    const port = createVariablePort(window.RikkaBridge, key, current);
+    window.__rikkaVariables = port;
+    if (typeof guardVariableContext === 'function') port.context = guardVariableContext(current).context;
+    state.chatMetadata = {};
+    const previous = state.extensionSettings?.variables || {};
+    const siblings = Object.keys(previous).filter(name => name !== 'global');
+    state.extensionSettings = { variables: Object.fromEntries(siblings.map(name => [name, previous[name]])) };
+    state.thirdPartySettings = { ...state.thirdPartySettings, variables: state.extensionSettings.variables };
+    port.saveChat = port.mirror('chat', state.chatMetadata, 'variables');
+    port.saveGlobal = port.mirror('global', state.extensionSettings.variables, 'global');
+    window.dispatchEvent(new Event('rikka-st-refresh'));
 }
 
+function pullMetadata() {
+    if (window.__rikkaVariables) return; // live accessor, preserve unsaved context edits
+    state.chatMetadata = JSON.parse(callBridge('getChatMetadataJson') || '{}');
+    state.chatMetadata.variables ??= {};
+}
+
+let unboundGlobal;
 function pullSettings() {
-    let obj = null;
-    try { obj = JSON.parse(callBridge('getSettingsJson') || '{}'); } catch (_e) { obj = null; }
-    if (!obj || typeof obj !== 'object') obj = {};
-    if (!obj.variables || typeof obj.variables !== 'object' || Array.isArray(obj.variables)) obj.variables = {};
-    if (!obj.variables.global || typeof obj.variables.global !== 'object' || Array.isArray(obj.variables.global)) obj.variables.global = {};
-    state.extensionSettings = obj;
-    if (!state.thirdPartySettings || typeof state.thirdPartySettings !== 'object' || Array.isArray(state.thirdPartySettings)) {
-        state.thirdPartySettings = {};
-    }
-    // 绑定 state.thirdPartySettings.variables 与 state.extensionSettings.variables 为同一引用，消除全局变量双轨分裂
+    if (window.__rikkaVariables) return;
+    state.extensionSettings = JSON.parse(callBridge('getSettingsJson') || '{}');
+    state.extensionSettings.variables ??= { global: {} };
+    unboundGlobal = JSON.stringify(state.extensionSettings.variables.global);
     state.thirdPartySettings.variables = state.extensionSettings.variables;
 }
 
@@ -1061,31 +1069,7 @@ let thirdPartySettingsDirty = false;
  * 且 `state.thirdPartySettings.variables` 与 `state.extensionSettings.variables` 始终指向同一容器对象。
  */
 function ensureStStateShapes() {
-    try {
-        if (!state.extensionSettings || typeof state.extensionSettings !== 'object' || Array.isArray(state.extensionSettings)) {
-            state.extensionSettings = { variables: { global: {} } };
-        }
-        if (!state.extensionSettings.variables || typeof state.extensionSettings.variables !== 'object' || Array.isArray(state.extensionSettings.variables)) {
-            state.extensionSettings.variables = { global: {} };
-        }
-        if (!state.extensionSettings.variables.global || typeof state.extensionSettings.variables.global !== 'object' || Array.isArray(state.extensionSettings.variables.global)) {
-            state.extensionSettings.variables.global = {};
-        }
-        if (!state.thirdPartySettings || typeof state.thirdPartySettings !== 'object' || Array.isArray(state.thirdPartySettings)) {
-            state.thirdPartySettings = {};
-        }
-        const es = state.thirdPartySettings;
-        if (es.variables && es.variables !== state.extensionSettings.variables && typeof es.variables === 'object' && !Array.isArray(es.variables)) {
-            if (es.variables.global && typeof es.variables.global === 'object' && !Array.isArray(es.variables.global)) {
-                state.extensionSettings.variables.global = es.variables.global;
-            }
-        }
-        es.variables = state.extensionSettings.variables;
-        if (!state.chatMetadata || typeof state.chatMetadata !== 'object' || Array.isArray(state.chatMetadata)) state.chatMetadata = { variables: {} };
-        if (!state.chatMetadata.variables || typeof state.chatMetadata.variables !== 'object' || Array.isArray(state.chatMetadata.variables)) {
-            state.chatMetadata.variables = {};
-        }
-    } catch (_e) { /* noop */ }
+    state.thirdPartySettings.variables = state.extensionSettings.variables;
 }
 
 function pullThirdPartySettings(force) {
@@ -1099,10 +1083,10 @@ function pullThirdPartySettings(force) {
     if (!Array.isArray(obj.character_allowed_regex)) obj.character_allowed_regex = [];
     if (!obj.preset_allowed_regex || typeof obj.preset_allowed_regex !== 'object' || Array.isArray(obj.preset_allowed_regex)) obj.preset_allowed_regex = {};
     ensureStStateShapes();
-    if (obj.variables && obj.variables.global && typeof obj.variables.global === 'object' && !Array.isArray(obj.variables.global)) {
-        Object.assign(state.extensionSettings.variables.global, obj.variables.global);
-    }
-    obj.variables = state.extensionSettings.variables;
+    // An old settings blob may still contain a variables.global mirror.
+    if (obj.variables && typeof obj.variables === 'object' && !Array.isArray(obj.variables)) {
+        delete obj.variables.global;
+    } else delete obj.variables;
     if (!obj.note || typeof obj.note !== 'object' || Array.isArray(obj.note)) {
         obj.note = {
             default: '',
@@ -1205,24 +1189,16 @@ function refreshAll() {
     try { window.dispatchEvent(new Event('rikka-st-refresh')); } catch (_e) { /* noop */ }
 }
 
-// ---------------------------------------------------------------- 写回（JS → Kotlin，去抖）
-let tMeta = null, tGlobal = null;
-
+// ---------------------------------------------------------------- 变量同步提交，第三方设置单独去抖
+let tGlobal = null;
 function pushChatVars() {
-    try { callBridge('replaceChatVariables', JSON.stringify(state.chatMetadata.variables || {})); }
-    catch (e) { safeWarn('pushChatVars failed', e); }
+    variablePort().saveChat();
 }
-
 function pushGlobalVars() {
-    try {
-        ensureStStateShapes();
-        const globalObj = (state.thirdPartySettings && state.thirdPartySettings.variables && state.thirdPartySettings.variables.global)
-            || (state.extensionSettings && state.extensionSettings.variables && state.extensionSettings.variables.global)
-            || {};
-        state.extensionSettings.variables.global = globalObj;
-        state.thirdPartySettings.variables = state.extensionSettings.variables;
-        callBridge('replaceGlobalVariables', JSON.stringify(globalObj));
-    } catch (e) { safeWarn('pushGlobalVars failed', e); }
+    if (window.__rikkaVariables) return variablePort().saveGlobal();
+    if (unboundGlobal !== undefined && JSON.stringify(state.extensionSettings.variables.global) !== unboundGlobal) {
+        throw Error('No active variable document');
+    }
 }
 
 function pushThirdPartySettingsNow() {
@@ -1230,9 +1206,12 @@ function pushThirdPartySettingsNow() {
         if (typeof window.__rikkaSyncPowerUserToExt === 'function') {
             window.__rikkaSyncPowerUserToExt();
         }
-        callBridge('saveThirdPartySettings', JSON.stringify(state.thirdPartySettings || {}));
+        const { variables, ...settings } = state.thirdPartySettings;
+        const siblings = Object.keys(variables).filter(name => name !== 'global');
+        if (siblings.length) settings.variables = Object.fromEntries(siblings.map(name => [name, variables[name]]));
+        if (!callBridge('saveThirdPartySettings', JSON.stringify(settings))) throw Error('Extension settings rejected');
         thirdPartySettingsDirty = false;
-    } catch (e) { safeWarn('pushThirdPartySettings failed', e); }
+    } catch (e) { thirdPartySettingsDirty = true; throw e; }
 }
 
 function saveChat() {
@@ -1284,8 +1263,9 @@ function pushChatContent() {
     if (callBridge('commitMessageRows', JSON.stringify({ ...rawSource, patches, owner: panelKey() || undefined }))) reflectMessageWrites(patches);
     else safeWarn('Rejected stale chat snapshot');
 }
-function saveMetadataDebounced() { clearTimeout(tMeta); tMeta = setTimeout(pushChatVars, 800); }
+function saveMetadataDebounced() { pushChatVars(); }
 function saveSettingsDebounced() {
+    pushGlobalVars();
     thirdPartySettingsDirty = true;
     try {
         if (typeof window.__rikkaSyncPowerUserToExt === 'function') {
@@ -1294,11 +1274,14 @@ function saveSettingsDebounced() {
     } catch (_e) { /* noop */ }
     clearTimeout(tGlobal);
     const delayMs = window.__RIKKA_EXT_SETTINGS_MODE__ ? 40 : 400;
-    tGlobal = setTimeout(() => { pushGlobalVars(); pushThirdPartySettingsNow(); }, delayMs);
+    tGlobal = setTimeout(() => {
+        try { pushThirdPartySettingsNow(); } catch (e) { safeWarn('Extension settings not saved', e); }
+    }, delayMs);
 }
 function flushAll() {
-    clearTimeout(tMeta); clearTimeout(tGlobal);
-    pushChatContent(); pushChatVars(); pushGlobalVars(); pushThirdPartySettingsNow();
+    clearTimeout(tGlobal);
+    pushChatContent(); window.__rikkaVariables?.saveChat(); pushGlobalVars(); pushThirdPartySettingsNow();
+    if (window.__rikkaVariables && !callBridge('saveSettingsDebounced')) throw Error('Variable flush failed');
 }
 
 // ---------------------------------------------------------------- ST 常量（对齐 popup.js）
@@ -1484,6 +1467,7 @@ function substituteParamsWithMacros(text, name1, name2, original, group) {
                 name2: name2 ?? state.name2 ?? '',
                 original: original ?? '',
                 group: group ?? '',
+                variableKey: window.__rikkaVariables?.key,
             });
             out = String(window.RikkaBridge.substituteParams(out, ctxPayload) ?? out);
         }
@@ -1529,24 +1513,17 @@ function substituteParamsWithMacros(text, name1, name2, original, group) {
 
 /** ST ctx.variables.local / global（st-context.js:288-303），增量合并写回，严禁抹掉其它已有键。 */
 function makeStVariableScope(type) {
-    const readAll = () => {
-        try { return shimVariable.getVariables({ type }) || {}; } catch (_e) { return {}; }
-    };
-    const write = (name, value) => {
-        try {
-            const current = readAll();
-            current[String(name)] = value;
-            shimVariable.replaceVariables(current, { type });
-        } catch (_e) { /* noop */ }
-    };
+    const read = () => variablePort().read(type);
+    const update = fn => variablePort().update(type, fn);
+    const add = (name, value) => variablePort().add(type, name, value);
     return {
-        get: (name) => { const v = readAll(); return name == null ? v : v[name]; },
-        set: (name, value) => write(name, value),
-        del: (name) => { try { shimVariable.deleteVariable(String(name), { type }); } catch (_e) { /* noop */ } },
-        add: (name, value) => { const v = Number(readAll()[name] || 0) + Number(value || 0); write(name, v); return v; },
-        inc: (name) => { const v = Number(readAll()[name] || 0) + 1; write(name, v); return v; },
-        dec: (name) => { const v = Number(readAll()[name] || 0) - 1; write(name, v); return v; },
-        has: (name) => Object.prototype.hasOwnProperty.call(readAll(), String(name)),
+        get: name => name == null ? read() : read()[name],
+        set: (name, value) => { update(vars => ({ ...vars, [name]: value })); },
+        del: name => { update(vars => { delete vars[name]; return vars; }); },
+        add,
+        inc: name => add(name, 1),
+        dec: name => add(name, -1),
+        has: name => Object.prototype.hasOwnProperty.call(read(), name),
     };
 }
 const stVariablesFacade = { local: makeStVariableScope('chat'), global: makeStVariableScope('global') };
@@ -1770,9 +1747,9 @@ const stCtx = {
     get extension_prompts() { return stCtx.extensionPrompts; },
     executeSlashCommandsWithOptions: async (text, _options) => {
         try {
-            const raw = callBridge('triggerSlash', String(text == null ? '' : text));
+            const raw = callBridge('triggerBoundSlash', window.__rikkaVariables?.key || '', String(text ?? ''));
             const pipe = raw == null ? '' : String(raw);
-            const isErr = pipe.startsWith('(slash error:') || pipe === '(slash runner not ready)';
+            const isErr = pipe.startsWith('命令执行失败：') || pipe.startsWith('(slash error:') || pipe === '(slash runner not ready)';
             return {
                 pipe: isErr ? '' : pipe,
                 isError: isErr,
@@ -1856,6 +1833,7 @@ const stCtx = {
         text: String(text == null ? '' : text),
     }, options && options.timeout),
     triggerSlashAsync: (script, options) => panelCommand('trigger_slash', {
+        variableKey: window.__rikkaVariables?.key,
         script: String(script == null ? '' : script),
     }, options && options.timeout),
     emitHostEvent: (name, payload, options) => panelCommand('emit_event', {
@@ -1927,10 +1905,8 @@ const stCtx = {
         } catch (_e) { /* noop */ }
     },
     updateChatMetadata: (patch) => {
-        try {
-            if (patch && typeof patch === 'object') Object.assign(state.chatMetadata, patch);
-            saveMetadataDebounced();
-        } catch (_e) { /* noop */ }
+        if (patch && typeof patch === 'object') Object.assign(state.chatMetadata, patch);
+        saveMetadataDebounced();
     },
     // ST 真源 extensions.js:2070：`writeExtensionField(characterId, key, value)`。
     // 宿主端卡数据在 Kotlin 侧，这里做“可读回、可持久化”的最小落点（thirdPartySettings 命名空间）。
@@ -2121,7 +2097,7 @@ const SillyTavern = {
     name: 'SillyTavern',
     version: '1.19.0',
     libs: {},
-    getContext: () => stCtx,
+    getContext: () => window.__rikkaVariables?.context || stCtx,
     callGenericPopup: callGenericPopupStub,
     saveChat,
     saveSettingsDebounced,
@@ -2160,6 +2136,54 @@ Object.defineProperties(SillyTavern, {
 });
 window.SillyTavern = SillyTavern;
 
+// The bundled frame proxies otherwise expose the live parent context even
+// after pagehide. Guard captured methods as well as future property reads.
+function guardVariableContext(valid) {
+    const check = () => { if (!valid()) throw Error('Expired variable frame'); };
+    const guard = obj => new Proxy(obj, {
+        get(target, name) {
+            if (name === 'getContext') return () => { check(); return context; };
+            if (name === 'variables') { check(); return facade; }
+            if (name === 'chatMetadata' || name === 'extensionSettings') {
+                check();
+                return new Proxy(target[name], {
+                    get(obj, prop) { check(); return obj[prop]; },
+                    set(obj, prop, value) { check(); obj[prop] = value; return true; },
+                });
+            }
+            const value = target[name];
+            if (typeof value !== 'function' || !/^(save(Metadata|Settings)|updateChatMetadata|substituteParams|executeSlash|triggerSlash)/.test(String(name))) return value;
+            return (...args) => { check(); return value.apply(target, args); };
+        },
+    });
+    const facade = { local: guardScope(stVariablesFacade.local), global: guardScope(stVariablesFacade.global) };
+    function guardScope(scope) {
+        return Object.fromEntries(Object.entries(scope).map(([name, fn]) => [name, (...args) => { check(); return fn(...args); }]));
+    }
+    const context = guard(stCtx);
+    return { context, guard };
+}
+window.__rikkaGuardContext = (w, valid) => {
+    const original = w.SillyTavern || window.SillyTavern;
+    const { guard } = guardVariableContext(valid);
+    Object.defineProperty(w, 'SillyTavern', { configurable: true, value: guard(original) });
+    // st-compat modules imported directly by a frame also use this guarded port.
+    const port = variablePort();
+    w.__rikkaVariables = new Proxy(port, {
+        get(target, prop) {
+            check();
+            const member = target[prop];
+            if (typeof member !== 'function') return member;
+            return (...args) => {
+                check();
+                const previous = window.__rikkaVariableGuard;
+                window.__rikkaVariableGuard = valid;
+                try { return member(...args); } finally { window.__rikkaVariableGuard = previous; }
+            };
+        },
+    });
+};
+
 // [v214] 卡脚本第二分支 `window.top.context` / `window.context`（千纱卡 a() 函数）：
 // WebView 里 window.top === window.self，挂在 window 上即同时满足 top 访问。
 try {
@@ -2193,7 +2217,7 @@ try {
         appendMediaToMessage: stCtx.appendMediaToMessage,
         substituteParams: stCtx.substituteParams,
         substituteParamsExtended: stCtx.substituteParamsExtended,
-        getContext: () => stCtx,
+        getContext: () => window.__rikkaVariables?.context || stCtx,
     };
     for (const k of Object.keys(mounts)) {
         try { if (!(k in window)) window[k] = mounts[k]; } catch (_e) { /* noop */ }
@@ -2383,15 +2407,18 @@ window.__rikkaFrameMessages = (valid, owner, frame) => {
         return scoped.get(target);
     }
     const owned = {};
-    for (const name of ['getChatMessages', 'setChatMessages', 'setChatMessage', 'getVariables',
+    for (const name of ['getChatMessages', 'setChatMessages', 'setChatMessage', 'getVariables', 'getAllVariables',
+        'triggerSlash', 'triggerSlashAsync', 'triggerSlashWithResult', 'substitudeMacros',
         'replaceVariables', 'updateVariablesWith', 'insertVariables', 'insertOrAssignVariables', 'deleteVariable',
         'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getLastMessageId', 'saveChat']) {
         owned[name] = (...args) => {
             if (!valid()) throw Error('Expired message iframe');
             const previous = window.__rikkaMessages;
+            const guard = window.__rikkaVariableGuard;
+            window.__rikkaVariableGuard = valid;
             window.__rikkaMessages = currentApi();
             try { return TavernHelper[name](...args); }
-            finally { window.__rikkaMessages = previous; }
+            finally { window.__rikkaMessages = previous; window.__rikkaVariableGuard = guard; }
         };
     }
     return owned;
@@ -2809,6 +2836,10 @@ window.__rikkaOpenEvents = run => {
     clearInjectionMirror();
     run.controller.signal.addEventListener('abort', clearInjectionMirror, { once: true });
     run.hookKey = key;
+    bindVariables(key, () => isCurrent(run));
+    run.controller.signal.addEventListener('abort', () => {
+        if (window.__rikkaVariables?.key === key) delete window.__rikkaVariables;
+    }, { once: true });
     const bound = injections.bind(run, window, () => true);
     for (const [name, fn] of Object.entries(bound)) {
         TavernHelper[name] = fn;
@@ -3957,6 +3988,9 @@ window.__rikkaInstallFrameApi = w => {
     };
     const owned = window.__rikkaFrameMessages?.(() =>
         !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed, run, frame);
+    if (owned && run?.hookKey && window.__rikkaGuardContext) {
+        window.__rikkaGuardContext(w, () => !released && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed);
+    }
     if (owned && run?.hookKey && window.__rikkaRunInjection) {
         Object.assign(owned, injections.bind(run, w, () => !!frame?.isConnected && !frame.__rikkaDisposed));
     }
@@ -6042,29 +6076,32 @@ function installUniversalFloatingAndTtsBridge() {
             wbRoot.appendChild(card);
             const editor = card.querySelector('#rikka-jsr-vars-editor');
             const statusBox = card.querySelector('#rikka-jsr-status');
+            let editorBase;
             const loadVarsToEditor = () => {
                 try {
                     refreshAll();
-                    const vars = (state.chatMetadata && state.chatMetadata.variables) || {};
-                    editor.value = JSON.stringify(vars, null, 2);
-                } catch (_e) { editor.value = '{}'; }
+                    editorBase = variablePort().read('chat');
+                    editor.value = JSON.stringify(editorBase, null, 2);
+                } catch (_e) {
+                    editorBase = null;
+                    editor.value = '';
+                    statusBox.style.display = 'block';
+                    statusBox.textContent = '无法读取会话变量，请在有效会话中刷新';
+                }
             };
             loadVarsToEditor();
             card.querySelector('#rikka-jsr-refresh-vars').addEventListener('click', loadVarsToEditor);
             card.querySelector('#rikka-jsr-save-vars').addEventListener('click', () => {
                 try {
                     const parsed = JSON.parse(editor.value || '{}');
-                    if (window.TavernHelper && typeof window.TavernHelper.replaceVariables === 'function') {
-                        window.TavernHelper.replaceVariables(parsed, { type: 'chat' });
-                    } else {
-                        state.chatMetadata.variables = parsed;
-                        flushAll();
-                    }
+                    variablePort().commit('chat', parsed, editorBase, true);
+                    editorBase = variablePort().read('chat');
+                    editor.value = JSON.stringify(editorBase, null, 2);
                     statusBox.style.display = 'block';
                     statusBox.textContent = '✅ 会话变量已保存并同步至宿主';
                 } catch (err) {
                     statusBox.style.display = 'block';
-                    statusBox.textContent = '❌ JSON 格式错误：' + String((err && err.message) || err);
+                    statusBox.textContent = '❌ 保存失败，请刷新检查：' + String((err && err.message) || err);
                 }
             });
         }
@@ -6751,6 +6788,8 @@ function installUniversalFloatingAndTtsBridge() {
     if (window.__RIKKA_PANEL_MODE__) {
         console.log(`${LOG_PREFIX} booting in PANEL mode ...`);
         if (typeof $ === 'undefined') safeWarn('jQuery missing! shims may break.');
+        const key = callBridge('panelVariableKey');
+        if (key) bindVariables(key, () => callBridge('panelVariableKey') === key);
         refreshForPanelMode();
         emitToHost('panel_ready', { version: '1.1.0' });
         installPanelMode();

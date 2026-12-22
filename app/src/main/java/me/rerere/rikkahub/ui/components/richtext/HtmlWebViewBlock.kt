@@ -137,6 +137,7 @@ private fun BoundPanel(
         String.format(Locale.US, "#%06X", 0xFFFFFF and colorScheme.onSurface.toArgb())
     }
 
+    val variableChat = LocalPanelRoute.current?.chat
     val lease = remember(panelKey) { PanelLease(session, panelKey) }
     val mountState = remember(panelKey) {
         DetachedPanelWebViewCache.getMountState(lease.key) ?: PanelMountState()
@@ -241,6 +242,7 @@ private fun BoundPanel(
                     AndroidView(
                         factory = { ctx ->
                             createPanelContainer(
+                                variableChat = variableChat,
                                 ctx = ctx,
                                 key = panelKey,
                                 lease = lease,
@@ -329,6 +331,7 @@ private fun BoundPanel(
                 AndroidView(
                     factory = { ctx ->
                         createPanelContainer(
+                            variableChat = variableChat,
                             ctx = ctx,
                             key = "$panelKey#fullscreen",
                             lease = lease,
@@ -543,6 +546,7 @@ private class PanelContainer(
 
 @SuppressLint("SetJavaScriptEnabled")
 private fun createPanelContainer(
+    variableChat: String?,
     ctx: Context,
     key: String,
     lease: PanelLease,
@@ -617,7 +621,13 @@ private fun createPanelContainer(
             sourceTag = "panel:" + key,
             onConsoleError = { message -> mountState.lastError = message },
         )
+        val tavernBridge = TavernRuntimeManager.TavernJsBridge(this, panel = true, variableChat = variableChat)
         webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                tavernBridge.invalidatePanelVariables()
+                super.onPageStarted(view, url, favicon)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
@@ -697,7 +707,7 @@ private fun createPanelContainer(
             },
             "RikkaPanel",
         )
-        addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(this, panel = true), "RikkaBridge")
+        addJavascriptInterface(tavernBridge, "RikkaBridge")
         mountState.attach(this)
         mountState.onPanelMount = {
             container.event("mount")

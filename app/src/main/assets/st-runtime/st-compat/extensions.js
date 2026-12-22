@@ -177,10 +177,7 @@ export function renderTemplate(pathOrTemplateId, nameOrData, data) {
 }
 
 export function saveMetadataDebounced() {
-    try {
-        const f = st().saveMetadataDebounced;
-        if (typeof f === 'function') f();
-    } catch (_e) { /* noop */ }
+    return st().saveMetadataDebounced();
 }
 
 // ---------------------------------------------------------------- 兼容测试钩子（部分扩展/工具链 import）

@@ -17,8 +17,6 @@ import me.rerere.rikkahub.data.st.macro.MacroDefinitions
 import me.rerere.rikkahub.data.st.macro.MacroEngine
 import me.rerere.rikkahub.data.st.macro.MacroEnv
 import me.rerere.rikkahub.data.st.macro.MacroRegistry
-import me.rerere.rikkahub.data.st.macro.MacroVarKeyOps
-import me.rerere.rikkahub.data.st.macro.MacroVariableStore
 import me.rerere.rikkahub.data.st.macro.VariableStores
 import me.rerere.rikkahub.data.st.regex.RegexScript
 import me.rerere.rikkahub.data.st.regex.RegexScriptEngine
@@ -345,49 +343,6 @@ private val macroDefsInitialized: Boolean by lazy {
     true
 }
 
-private class TavernVarMacroStoreAdapter(
-    private val conversationId: String?,
-) : MacroVariableStore {
-    override fun get(name: String): String? = TavernVariableStore.macroGet(conversationId, name)
-    override fun has(name: String): Boolean = TavernVariableStore.macroGet(conversationId, name) != null
-    override fun set(name: String, value: String) {
-        TavernVariableStore.macroSet(conversationId, name, value)
-    }
-    override fun del(name: String) {
-        TavernVariableStore.macroDelete(conversationId, name)
-    }
-    override fun inc(name: String): String {
-        val next = (TavernVariableStore.macroGet(conversationId, name)?.toDoubleOrNull() ?: 0.0) + 1.0
-        val formatted = if (next % 1.0 == 0.0) next.toLong().toString() else next.toString()
-        TavernVariableStore.macroSet(conversationId, name, formatted)
-        return formatted
-    }
-    override fun dec(name: String): String {
-        val next = (TavernVariableStore.macroGet(conversationId, name)?.toDoubleOrNull() ?: 0.0) - 1.0
-        val formatted = if (next % 1.0 == 0.0) next.toLong().toString() else next.toString()
-        TavernVariableStore.macroSet(conversationId, name, formatted)
-        return formatted
-    }
-    override fun add(name: String, value: String) {
-        val cur = TavernVariableStore.macroGet(conversationId, name)
-        val curNum = cur?.toDoubleOrNull()
-        val addNum = value.toDoubleOrNull()
-        val next = if (curNum != null && addNum != null) {
-            val s = curNum + addNum
-            if (s % 1.0 == 0.0) s.toLong().toString() else s.toString()
-        } else {
-            (cur ?: "") + value
-        }
-        TavernVariableStore.macroSet(conversationId, name, next)
-    }
-    override fun getAtKey(name: String, key: String): String? =
-        MacroVarKeyOps.getAtKey(TavernVariableStore.macroGet(conversationId, name), key)
-    override fun setAtKey(name: String, key: String, value: String) {
-        val updated = MacroVarKeyOps.setAtKey(TavernVariableStore.macroGet(conversationId, name), key, value)
-        TavernVariableStore.macroSet(conversationId, name, updated)
-    }
-}
-
 private fun buildMacroSubstitutor(
     charName: String,
     effectiveUser: String,
@@ -404,7 +359,7 @@ private fun buildMacroSubstitutor(
         out = USER_MACRO_REGEX.replace(out, effectiveUser)
         out = GETVAR_MACRO_REGEX.replace(out) { m ->
             val varKey = m.groupValues[1].trim()
-            TavernVariableStore.macroGet(conversationId, varKey).orEmpty()
+            conversationId?.let { TavernVariableStore.macroGet(it, varKey) }.orEmpty()
         }
         out = GETGLOBALVAR_MACRO_REGEX.replace(out) { m ->
             val varKey = m.groupValues[1].trim()
@@ -443,8 +398,8 @@ private fun buildMacroSubstitutor(
                         alternateGreetings = tav?.alternateGreetings.orEmpty(),
                     ),
                     variables = VariableStores(
-                        local = TavernVarMacroStoreAdapter(conversationId),
-                        global = TavernVarMacroStoreAdapter(null),
+                        local = TavernVariableStore.local(conversationId),
+                        global = TavernVariableStore.globals(),
                     ),
                     dynamicMacros = dyn,
                     outlets = StWorldInfoOutlets.snapshot(conversationId),

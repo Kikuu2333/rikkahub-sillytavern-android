@@ -36,6 +36,9 @@ internal class TavernInbox(
     }
 
     @Synchronized
+    fun ownsDocument(key: String) = !closed && key == token
+
+    @Synchronized
     fun reset() {
         hooks?.close()
         hooks = null

@@ -38,7 +38,7 @@ const registryMap = new Map();
 function evalViaBridge(expr) {
     try {
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.substituteParams === 'function') {
-            return String(window.RikkaBridge.substituteParams(expr, '{}') ?? '');
+            return String(window.RikkaBridge.substituteParams(expr, JSON.stringify({ variableKey: window.__rikkaVariables?.key })) ?? '');
         }
     } catch (_e) { /* noop */ }
     return '';

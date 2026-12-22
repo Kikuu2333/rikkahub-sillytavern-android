@@ -606,6 +606,7 @@ class ChatService(
                         if (part is UIMessagePart.Text) {
                             part.copy(
                                 text = PlaceholderTransformer.substituteGreetingMacros(
+                                    conversationId = session.id,
                                     context = context,
                                     settings = settings,
                                     assistant = assistant,

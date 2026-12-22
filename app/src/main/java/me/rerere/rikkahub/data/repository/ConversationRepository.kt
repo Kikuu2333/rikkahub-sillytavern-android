@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.repository
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -600,6 +601,7 @@ class ConversationRepository(
                 conversationToConversationEntity(conversation)
             )
         }
+        TavernVariableStore.removeChat(conversationId)
         filesManager.deleteChatFiles(fullConversation.files)
     }
 

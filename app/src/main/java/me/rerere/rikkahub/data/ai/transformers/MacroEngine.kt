@@ -405,7 +405,7 @@ class MacroEngine(
     private fun evalVarShorthand(node: Node.Macro, state: EvalState): String {
         val global = node.name.startsWith("$")
         var varName = node.name.drop(1)
-        val chatKey = if (global) null else state.ctx.conversationId?.toString()
+        val chatKey = if (global) null else state.ctx.conversationId?.toString() ?: return ""
         var raw = node.args.map { evaluate(it, state, 1) }.firstOrNull()?.trim() ?: ""
         // '-' 属于宏名字符集，{{.counter--}} 会被解析成名为 ".counter--" 的变量；
         // 参数为空时把粘连在名字尾部的运算符拆出来（仅 "--" 可能发生，++ 不在名字字符集内）
@@ -587,7 +587,7 @@ class MacroEngine(
                 val prefix = condition[0]
                 val varName = condition.drop(1)
                 if (prefix == '.') {
-                    vars.get(state.ctx.conversationId?.toString(), varName) ?: ""
+                    state.ctx.conversationId?.let { vars.get(it.toString(), varName) } ?: ""
                 } else {
                     vars.get(null, varName) ?: ""
                 }
@@ -792,7 +792,7 @@ class MacroEngine(
         val global = name.contains("global")
         val varName = args.getOrNull(0) ?: ""
         val value = args.getOrNull(1) ?: ""
-        val chatKey = if (global) null else state.ctx.conversationId?.toString()
+        val chatKey = if (global) null else state.ctx.conversationId?.toString() ?: return ""
         // 按用户轮冻结：复用冻结快照的后续 agentic 步骤不再执行变量副作用，
         // 否则 incvar/addvar 每步重复累加，{{getvar}} 渲染值逐步变化会改写前缀打断缓存
         if (state.ctx.turnFrozen != null && !state.ctx.allowVarMutations) {
@@ -865,7 +865,7 @@ class MacroEngine(
      * /reroll-pick 修改本对话保留变量 __pick_reroll_seed，从而让所有随机宏换一批结果。
      */
     private fun stableSeed(state: EvalState, macro: String): Long {
-        val rerollSeed = vars.get(state.ctx.conversationId?.toString(), "__pick_reroll_seed")?.toLongOrNull() ?: 0L
+        val rerollSeed = state.ctx.conversationId?.let { vars.get(it.toString(), "__pick_reroll_seed") }?.toLongOrNull() ?: 0L
         val turn = state.ctx.turnFrozen?.frozenLastIndex ?: -1
         val seed = "${state.ctx.conversationId ?: "global"}|$rerollSeed|${state.contentHash}|${state.position}|$turn|$macro"
         state.position++
@@ -889,7 +889,7 @@ class MacroEngine(
      * 同一条消息每步/每轮渲染结果一致，不打断前缀缓存。
      */
     private fun legacyStableRandom(ctx: PlaceholderCtx, text: String, occurrence: Int): String {
-        val rerollSeed = vars.get(ctx.conversationId?.toString(), "__pick_reroll_seed")?.toLongOrNull() ?: 0L
+        val rerollSeed = ctx.conversationId?.let { vars.get(it.toString(), "__pick_reroll_seed") }?.toLongOrNull() ?: 0L
         val turn = ctx.turnFrozen?.frozenLastIndex ?: -1
         val seed = "${ctx.conversationId ?: "global"}|$rerollSeed|${text.hashCode()}|$occurrence|$turn|legacy_random"
         val hash = MessageDigest.getInstance("MD5").digest(seed.toByteArray())

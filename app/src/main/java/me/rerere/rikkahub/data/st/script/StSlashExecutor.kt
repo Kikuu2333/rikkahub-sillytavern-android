@@ -175,6 +175,10 @@ interface StSlashHost {
 object StSlashExecutor {
     private const val UNKNOWN_CMD = "未知命令：/%s"
     private const val UNAVAILABLE_CMD = "命令不可用：/%s"
+    private val variableCommands = setOf(
+        "setvar", "getvar", "addvar", "incvar", "decvar", "flushvar", "listvar",
+        "setglobalvar", "getglobalvar", "addglobalvar", "incglobalvar", "decglobalvar", "flushglobalvar", "listglobalvar",
+    )
     internal val UNSUPPORTED_MEDIA_COMMANDS = setOf(
         "speak",
         "narrate",
@@ -289,9 +293,11 @@ object StSlashExecutor {
             val output = try {
                 runCommand(seg, rawArgs, host, pipe, isFirst, scope)
             } catch (e: Exception) {
+                // A later pipe segment must never turn a rejected edit into success.
+                if (seg.command in variableCommands) return "(slash error: 变量操作失败)"
                 "命令执行失败：/${seg.command}（${e.message ?: e.javaClass.simpleName}）"
             }
-            debugLogger?.invoke("[slash] /${seg.command} -> ${output.take(180)}")
+            debugLogger?.invoke("[slash] /${seg.command} resultLength=${output.length}")
             pipe = output
             cmdIndex++
         }
@@ -416,8 +422,7 @@ object StSlashExecutor {
         }
 
         // ———— 变量族（会话级 + 全局级）————
-        "setvar", "getvar", "addvar", "incvar", "decvar", "flushvar", "listvar",
-        "setglobalvar", "getglobalvar", "addglobalvar", "incglobalvar", "decglobalvar", "flushglobalvar", "listglobalvar" -> {
+        in variableCommands -> {
             // [W4] 闭包作为值：/setvar fn={: ... :}（官方 scope 变量可存闭包；现有变量只存字符串，
             val closureAssignment = if (seg.command == "setvar") parseClosureAssignment(rawArgs) else null
             if (closureAssignment != null) {
@@ -451,7 +456,11 @@ object StSlashExecutor {
                     scope.localClosures.remove(key)
                     StClosureStore.remove(host?.chatKey, key)
                 }
-                host?.varOp(seg.command, key, value) ?: unavailable(seg.command)
+                // The localized placeholder belongs only to direct command output.
+                // Operands must distinguish a missing local key from an explicit empty value.
+                host?.varOp(seg.command, key, value) ?: if (host != null &&
+                    (seg.command == "getvar" || seg.command == "getglobalvar")
+                ) "（未设置）" else unavailable(seg.command)
             }
         }
 
@@ -1053,8 +1062,8 @@ object StSlashExecutor {
         if (unquoted.toDoubleOrNull() != null) return unquoted
         scope.currentArgs()[unquoted]?.let { return it }
         scope.scopedVars[unquoted]?.let { return it }
-        host?.varOp("getvar", unquoted, "")?.takeIf { it.isNotEmpty() }?.let { return it }
-        host?.varOp("getglobalvar", unquoted, "")?.takeIf { it.isNotEmpty() }?.let { return it }
+        host?.varOp("getvar", unquoted, "")?.let { return it }
+        host?.varOp("getglobalvar", unquoted, "")?.let { return it }
         return unquoted
     }
 

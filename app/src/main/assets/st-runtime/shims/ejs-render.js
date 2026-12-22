@@ -69,9 +69,7 @@ export function getVar(key, opts = {}) {
 }
 
 export function setVar(key, value, opts = {}) {
-    try {
-        shimVariable.updateVariablesWith(v => _setByPath(v, key, value), _scopeOption(opts.scope || 'local', opts.message_id));
-    } catch (_e) { /* noop */ }
+    shimVariable.updateVariablesWith(v => _setByPath(v, key, value), _scopeOption(opts.scope || 'local', opts.message_id));
     return value;
 }
 

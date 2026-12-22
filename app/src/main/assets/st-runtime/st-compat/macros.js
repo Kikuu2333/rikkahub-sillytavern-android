@@ -104,7 +104,7 @@ export function evaluateMacros(text, env = {}) {
     const s = String(text ?? '');
     try {
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.substituteParams === 'function') {
-            return String(window.RikkaBridge.substituteParams(s, JSON.stringify(env || {})) ?? s);
+            return String(window.RikkaBridge.substituteParams(s, JSON.stringify({ ...env, variableKey: window.__rikkaVariables?.key })) ?? s);
         }
         const c = st();
         if (c && typeof c.substituteParams === 'function') {

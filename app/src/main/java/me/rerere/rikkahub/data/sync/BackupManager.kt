@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.sync
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.content.Context
 import android.util.Log
 import androidx.core.net.toUri
@@ -11,6 +12,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -57,7 +59,17 @@ class BackupManager(
             val settings = settingsStore.awaitLoaded()
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
                 zip.putNextEntry(ZipEntry("settings.json"))
-                val settingsJson = json.encodeSettings(settings, settingsStore.launchCountFlow.first())
+                val variables = TavernVariableStore.backup()
+                fun strings(tree: JsonObject) = tree.mapValues { (_, value) ->
+                    (value as? JsonPrimitive)?.content ?: value.toString()
+                }
+                // Project for older readers only. Never write this copy to DataStore.
+                val compatible = settings.copy(
+                    macroGlobalVariables = strings(variables.getValue("global").jsonObject),
+                    macroChatVariables = variables.getValue("chats").jsonObject.mapValues { strings(it.value.jsonObject) },
+                )
+                val settingsJson = json.encodeSettings(compatible, settingsStore.launchCountFlow.first(),
+                    if (upstreamCompatible) null else variables)
                 val payload =
                     if (upstreamCompatible) UpstreamCompat.settingsJson(settingsJson, json) else settingsJson
                 zip.write(payload.toByteArray(Charsets.UTF_8))
@@ -171,6 +183,21 @@ class BackupManager(
                             File(payload, "files"),
                         )
                         require(!settings.init) { "Backup contains uninitialized settings" }
+                        val variables = json.parseToJsonElement(settingsFile.readText()).jsonObject["tavernVariables"]
+                            ?.jsonObject?.also {
+                                require(it.getValue("snapshot").jsonObject["version"] == JsonPrimitive(1))
+                                it.getValue("global").jsonObject
+                                it.getValue("chats").jsonObject.values.forEach { chat -> chat.jsonObject }
+                            } ?: buildJsonObject {
+                                put("global", json.encodeToJsonElement(settings.macroGlobalVariables))
+                                put("chats", json.encodeToJsonElement(settings.macroChatVariables))
+                            }
+                        val pending = File(payload, "files/st_runtime/variable-restore.json")
+                        pending.parentFile!!.mkdirs()
+                        PendingRestore.writeDurably(pending, buildJsonObject {
+                            put("id", JsonPrimitive(java.util.UUID.randomUUID().toString()))
+                            put("data", variables)
+                        }.toString())
                         // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(
                             settingsFile,
@@ -267,9 +294,9 @@ class BackupManager(
         // 启动次数不在 Settings 里，备份文件里仍放在 settings.json 的这个字段，和旧备份保持一致
         private const val LAUNCH_COUNT_KEY = "launchCount"
 
-        private fun Json.encodeSettings(settings: Settings, launchCount: Int): String {
+        private fun Json.encodeSettings(settings: Settings, launchCount: Int, variables: JsonObject? = null): String {
             val fields = encodeToJsonElement(settings).jsonObject + (LAUNCH_COUNT_KEY to JsonPrimitive(launchCount))
-            return encodeToString(JsonObject(fields))
+            return encodeToString(JsonObject(if (variables == null) fields else fields + ("tavernVariables" to variables)))
         }
 
         // 更早的备份没有这个字段，按 0 恢复，和它还在 Settings 里时的默认值一致

@@ -164,7 +164,6 @@ class RikkaHubApp : Application() {
         // Resume media generations interrupted by the last process death
         resumeMediaCreations()
         resumeMemoryConsolidation()
-        initTavernRuntime()
 
         // Increment launch count
         incrementLaunchCount()
@@ -195,21 +194,6 @@ class RikkaHubApp : Application() {
                 get<MemoryConsolidationScheduler>().resumePending()
             }.onFailure {
                 Log.e(TAG, "resumeMemoryConsolidation failed", it)
-            }
-        }
-    }
-
-    private fun initTavernRuntime() {
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching {
-                me.rerere.rikkahub.data.st.runtime.TavernVariableStore.ensureInitialized(this@RikkaHubApp)
-                val settings = get<SettingsStore>().settingsFlowRaw.first()
-                me.rerere.rikkahub.data.st.runtime.TavernVariableStore.importLegacy(
-                    legacyGlobal = settings.macroGlobalVariables,
-                    legacyChats = settings.macroChatVariables,
-                )
-            }.onFailure {
-                Log.e(TAG, "initTavernRuntime failed", it)
             }
         }
     }

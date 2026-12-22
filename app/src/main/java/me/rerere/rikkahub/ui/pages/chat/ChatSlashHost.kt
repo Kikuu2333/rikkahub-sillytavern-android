@@ -59,6 +59,7 @@ internal fun buildChatSlashHost(
     inputState: ChatInputState? = null,
     onOpenConversation: ((Uuid) -> Unit)? = null,
     nativeInjections: Boolean = true,
+    variableAccess: (String) -> Boolean = { true },
 ): StSlashHost {
     fun conversationKey(): String = vm.conversation.value.id.toString()
     var workingSettings: Settings = vm.latestSettingsSnapshot()
@@ -128,32 +129,8 @@ internal fun buildChatSlashHost(
             get() = conversationKey()
 
         override fun varOp(cmd: String, name: String, value: String): String? {
-            // 全局族命令 chatKey 传 null，与宏引擎 Variables.global 同源
-            val scope = if (cmd.contains("global")) null else conversationKey()
-            return when (cmd) {
-                "setvar", "setglobalvar" -> {
-                    TavernVariableStore.macroSet(scope, name, value)
-                    "$name = $value"
-                }
-                "getvar", "getglobalvar" -> TavernVariableStore.macroGet(scope, name) ?: "（未设置）"
-                "addvar", "addglobalvar" -> TavernVariableStore.macroAdd(scope, name, value)
-                "incvar", "incglobalvar" -> TavernVariableStore.macroInc(scope, name)
-                "decvar", "decglobalvar" -> TavernVariableStore.macroDec(scope, name)
-                "flushvar", "flushglobalvar" -> {
-                    TavernVariableStore.macroDelete(scope, name)
-                    "已删除 $name"
-                }
-                "listvar", "listglobalvar" -> {
-                    val vars = if (scope == null) TavernVariableStore.getGlobal() else TavernVariableStore.getChat(scope)
-                    if (vars.isEmpty()) {
-                        "（暂无变量）"
-                    } else {
-                        val prefix = if (scope == null) "全局: " else "本对话: "
-                        prefix + vars.entries.joinToString("、") { (k, v) -> k + "=" + ((v as? JsonPrimitive)?.content ?: v.toString()) }
-                    }
-                }
-                else -> null
-            }
+            val chat = conversationKey()
+            return TavernVariableStore.slash(chat, cmd, name, value) { variableAccess(chat) }
         }
 
         override fun insertMessage(role: MessageRole, text: String, name: String?, at: Int?): String? {
@@ -949,7 +926,8 @@ internal fun buildChatSlashHost(
 
         override fun quickReplyArg(name: String, value: String): String? {
             if (name.isNotBlank()) {
-                TavernVariableStore.macroSet(conversationKey(), name.trim(), value)
+                val chat = conversationKey()
+                TavernVariableStore.local(chat) { variableAccess(chat) }.set(name.trim(), value)
             }
             return value
         }
@@ -968,8 +946,8 @@ internal fun buildChatSlashHost(
             val summary = gen(prompt = actualPrompt, asRole = "system", lock = false, length = 0, name = null, trim = true).orEmpty()
             if (summary.isNotBlank()) {
                 val ck = conversationKey()
-                TavernVariableStore.macroSet(ck, "summary", summary)
-                TavernVariableStore.macroSet(ck, "__st_memory_summary", summary)
+                TavernVariableStore.local(ck) { variableAccess(ck) }.set("summary", summary)
+                TavernVariableStore.local(ck) { variableAccess(ck) }.set("__st_memory_summary", summary)
             }
             return summary
         }
@@ -1030,38 +1008,19 @@ internal fun buildChatSlashHost(
             var out = text
             out = SLASH_GETVAR_REGEX.replace(out) { m ->
                 val key = m.groupValues[1].trim()
-                (TavernVariableStore.macroGet(ck, key)
-                    ?: if (TavernVariableStore.isChatInitialized(ck) || TavernVariableStore.isDeleted(ck, key)) null else s.macroChatVariables[ck]?.get(key))
-                    .orEmpty()
+                TavernVariableStore.local(ck) { variableAccess(ck) }.get(key).orEmpty()
             }
             out = SLASH_GETGLOBALVAR_REGEX.replace(out) { m ->
                 val key = m.groupValues[1].trim()
-                (TavernVariableStore.macroGet(null, key)
-                    ?: if (TavernVariableStore.isGlobalInitialized() || TavernVariableStore.isDeleted(null, key)) null else s.macroGlobalVariables[key])
-                    .orEmpty()
+                TavernVariableStore.globals { variableAccess(ck) }.get(key).orEmpty()
             }
             out = SLASH_CHAR_REGEX.replace(out, charName)
             out = SLASH_USER_REGEX.replace(out, userName)
             if (out.contains("{{")) {
                 out = runCatching {
                     me.rerere.rikkahub.data.st.macro.MacroDefinitions.registerAll()
-                    val localStore = me.rerere.rikkahub.data.st.macro.InMemoryMacroVariableStore()
-                    if (!TavernVariableStore.isChatInitialized(ck)) {
-                        s.macroChatVariables[ck]?.forEach { (k, v) ->
-                            if (!TavernVariableStore.isDeleted(ck, k)) localStore.set(k, v)
-                        }
-                    }
-                    TavernVariableStore.getChatAsStringMap(ck).forEach { (k, v) -> localStore.set(k, v) }
-                    val globalStore = me.rerere.rikkahub.data.st.macro.InMemoryMacroVariableStore()
-                    if (!TavernVariableStore.isGlobalInitialized()) {
-                        s.macroGlobalVariables.forEach { (k, v) ->
-                            if (!TavernVariableStore.isDeleted(null, k)) globalStore.set(k, v)
-                        }
-                    }
-                    TavernVariableStore.getGlobal().forEach { (k, v) ->
-                        val strVal = (v as? kotlinx.serialization.json.JsonPrimitive)?.content ?: v.toString()
-                        globalStore.set(k, strVal)
-                    }
+                    val localStore = TavernVariableStore.local(ck) { variableAccess(ck) }
+                    val globalStore = TavernVariableStore.globals { variableAccess(ck) }
                     val dyn = LinkedHashMap<String, me.rerere.rikkahub.data.st.macro.DynamicMacro>()
                     for ((mName, entry) in TavernRuntimeManager.macrosRegistry.get()) {
                         val lower = mName.lowercase()
@@ -1099,28 +1058,7 @@ internal fun buildChatSlashHost(
                         dynamicMacros = dyn,
                         outlets = me.rerere.rikkahub.data.st.runtime.StWorldInfoOutlets.snapshot(ck),
                     )
-                    val localBefore = localStore.snapshot()
-                    val globalBefore = globalStore.snapshot()
-                    val evaluated = me.rerere.rikkahub.data.st.macro.MacroEngine.evaluate(out, env)
-                    val localAfter = localStore.snapshot()
-                    val globalAfter = globalStore.snapshot()
-                    for (k in localBefore.keys - localAfter.keys) {
-                        varOp("flushvar", k, "")
-                    }
-                    for ((k, v) in localAfter) {
-                        if (localBefore[k] != v) {
-                            varOp("setvar", k, v)
-                        }
-                    }
-                    for (k in globalBefore.keys - globalAfter.keys) {
-                        varOp("flushglobalvar", k, "")
-                    }
-                    for ((k, v) in globalAfter) {
-                        if (globalBefore[k] != v) {
-                            varOp("setglobalvar", k, v)
-                        }
-                    }
-                    evaluated
+                    me.rerere.rikkahub.data.st.macro.MacroEngine.evaluate(out, env)
                 }.getOrDefault(out)
             }
             return out
@@ -1676,7 +1614,7 @@ internal fun buildChatSlashHost(
                 }
                 "expression-folder-override" -> {
                     val folder = unnamed.trim()
-                    TavernVariableStore.macroSet(ck, "__expression_folder_override__", folder)
+                    TavernVariableStore.local(ck) { variableAccess(ck) }.set("__expression_folder_override__", folder)
                     folder
                 }
                 "expression-upload" -> unnamed
@@ -1710,7 +1648,7 @@ internal fun buildChatSlashHost(
                     tag
                 }
                 "reroll-pick" -> {
-                    TavernVariableStore.macroSet(ck, "__pick_reroll_seed__", java.util.UUID.randomUUID().toString())
+                    TavernVariableStore.local(ck) { variableAccess(ck) }.set("__pick_reroll_seed__", java.util.UUID.randomUUID().toString())
                     ""
                 }
                 "newchat", "tempchat", "closechat" -> {
@@ -1788,8 +1726,7 @@ internal fun buildChatSlashHost(
                     }
                 }
                 "forcesave" -> {
-                    TavernVariableStore.flushNow()
-                    ""
+                    if (TavernVariableStore.flushNow()) "" else slashError("变量保存失败")
                 }
                 else -> null
             }

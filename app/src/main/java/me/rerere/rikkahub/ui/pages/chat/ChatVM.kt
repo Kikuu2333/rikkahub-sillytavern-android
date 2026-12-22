@@ -128,7 +128,7 @@ class ChatVM(
                 return@launch
             }
             withContext(Dispatchers.IO) {
-                TavernVariableStore.ensureInitialized(context)
+                settingsStore.awaitLoaded()
                 val old = TavernVariableStore.getMessageVars(_conversationId.toString()) as? JsonArray
                 if (!old.isNullOrEmpty()) {
                     runCatching {

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.content.Context
 import android.os.BatteryManager
 import android.os.Build
@@ -432,7 +433,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         val ids = ctx.chatIds.toHashSet()
         val chat = messages.filter { it.id in ids }
         val store = get<SettingsStore>()
-        val engine = MacroEngine(defaultProvider.placeholders, DynamicReads(SettingsMacroVars(store, ctx.settings)))
+        val engine = MacroEngine(defaultProvider.placeholders, DynamicReads(TavernVars))
         val frozen = TurnMacroSnapshot(
             frozenTime = LocalDateTime.now(),
             frozenLastIndex = chat.lastIndex,
@@ -461,7 +462,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         messages: List<UIMessage>,
     ): List<UIMessage> {
         val settingsStore = get<SettingsStore>()
-        val vars = SettingsMacroVars(settingsStore, ctx.settings)
+        val vars = TavernVars
         val engine = MacroEngine(defaultProvider.placeholders, vars)
 
         // 按用户轮冻结：首步建快照，后续步骤复用（见 frozenTurnMacros 注释）
@@ -540,7 +541,6 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 )
             }
         }
-        vars.flush()
         // Preserve author-note anchors, real message selectors and turn keys.
         // Dynamic rows are already expanded and must not re-enter MacroEngine.
         return ctx.dynamicPrompts?.insert(result, ctx.chatIds, ctx.mainId) ?: result
@@ -556,6 +556,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         settings: Settings,
         assistant: Assistant,
         text: String,
+        conversationId: Uuid?,
     ): String {
         if (!text.contains("{{")) return text
         return try {
@@ -566,11 +567,12 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 settings = settings,
                 model = Model(),
                 assistant = assistant,
+                conversationId = conversationId,
             )
-            val vars = SettingsMacroVars(settingsStore, settings)
+            val vars = TavernVars
             val engine = MacroEngine(defaultProvider.placeholders, vars)
             // 非作用域 {{trim}} 后处理与旧单花括号兼容均由引擎内部完成，与生成管线保持一致
-            engine.substitute(text, ctx).also { vars.flush() }
+            engine.substitute(text, ctx)
         } catch (_: Exception) {
             text
         }
@@ -597,7 +599,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             conversationId = ctx.conversationId,
             generationType = ctx.generationType,
             turnFrozen = frozen,
-            // 复用冻结快照的后续步骤不允许再执行变量副作用（首步已执行并 flush）
+            // Existing frozen-turn gate. F07 changes only the backing store.
             allowVarMutations = reusedFrozen,
         )
         result = engine.substitute(result, placeholderCtx)
@@ -610,113 +612,15 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         return result
     }
 
-    /**
-     * 变量存储：会话变量（chatKey=conversationId）与全局变量，写入 DataStore 持久化。
-     * 所有修改先落在内存 dirty 表，flush() 时一次性合并写回，避免频繁磁盘写入。
-     */
-    private class SettingsMacroVars(
-        private val settingsStore: SettingsStore,
-        private val snapshot: Settings,
-    ) : MacroVars {
-        private val globalDirty = mutableMapOf<String, String>()
-        private val chatDirty = mutableMapOf<String, MutableMap<String, String>>()
-        private val globalDeleted = mutableSetOf<String>()
-        private val chatDeleted = mutableMapOf<String, MutableSet<String>>()
-
-        override fun get(chatKey: String?, name: String): String? {
-            if (chatKey == null) {
-                if (name in globalDeleted) return null
-                globalDirty[name]?.let { return it }
-            } else {
-                if (chatKey in chatDeleted && name in chatDeleted.getValue(chatKey)) return null
-                chatDirty[chatKey]?.get(name)?.let { return it }
-            }
-            // ctx.settings 是生成开始时的快照，看不到本轮前序步骤 flush 进 DataStore 的值；
-            // agentic 循环后续步骤必须读到首步已写入的变量（否则 {{getvar}} 渲染与前一步不一致，
-            // 前缀分叉打断缓存），故回退到实时 flow
-            val live = settingsStore.settingsFlow.value
-            return if (chatKey == null) {
-                live.macroGlobalVariables[name] ?: snapshot.macroGlobalVariables[name]
-            } else {
-                live.macroChatVariables[chatKey]?.get(name)
-                    ?: snapshot.macroChatVariables[chatKey]?.get(name)
-            }
-        }
-
-        override fun set(chatKey: String?, name: String, value: String) {
-            if (chatKey == null) {
-                globalDirty[name] = value
-                globalDeleted.remove(name)
-            } else {
-                chatDirty.getOrPut(chatKey) { mutableMapOf() }[name] = value
-                chatDeleted[chatKey]?.remove(name)
-            }
-        }
-
-        override fun inc(chatKey: String?, name: String): String {
-            val current = get(chatKey, name)?.toLongOrNull() ?: 0L
-            val next = current + 1
-            set(chatKey, name, next.toString())
-            return next.toString()
-        }
-
-        override fun dec(chatKey: String?, name: String): String {
-            val current = get(chatKey, name)?.toLongOrNull() ?: 0L
-            val next = current - 1
-            set(chatKey, name, next.toString())
-            return next.toString()
-        }
-
+    private object TavernVars : MacroVars {
+        override fun get(chatKey: String?, name: String) = TavernVariableStore.macroGet(chatKey, name)
+        override fun has(chatKey: String?, name: String) = TavernVariableStore.macroHas(chatKey, name)
+        override fun set(chatKey: String?, name: String, value: String) = TavernVariableStore.macroSet(chatKey, name, value)
+        override fun inc(chatKey: String?, name: String) = TavernVariableStore.macroInc(chatKey, name)
+        override fun dec(chatKey: String?, name: String) = TavernVariableStore.macroDec(chatKey, name)
         override fun add(chatKey: String?, name: String, value: String) {
-            val current = get(chatKey, name)
-            val left = current?.toLongOrNull()
-            val right = value.toLongOrNull()
-            val next = when {
-                left != null && right != null -> (left + right).toString()
-                current == null -> value
-                else -> current + value
-            }
-            set(chatKey, name, next)
+            TavernVariableStore.macroAdd(chatKey, name, value)
         }
-
-        override fun has(chatKey: String?, name: String): Boolean = get(chatKey, name) != null
-
-        override fun delete(chatKey: String?, name: String) {
-            if (chatKey == null) {
-                globalDirty.remove(name)
-                globalDeleted.add(name)
-            } else {
-                chatDirty[chatKey]?.remove(name)
-                chatDeleted.getOrPut(chatKey) { mutableSetOf() }.add(name)
-            }
-        }
-
-        suspend fun flush() {
-            if (globalDirty.isEmpty() && chatDirty.isEmpty() && globalDeleted.isEmpty() && chatDeleted.isEmpty()) {
-                return
-            }
-            val latest = settingsStore.settingsFlow.value
-            val newGlobal = latest.macroGlobalVariables.toMutableMap()
-            globalDeleted.forEach { newGlobal.remove(it) }
-            newGlobal.putAll(globalDirty)
-
-            val newChat = latest.macroChatVariables.toMutableMap()
-            chatDeleted.forEach { (chat, names) ->
-                val m = newChat[chat]?.toMutableMap() ?: mutableMapOf()
-                names.forEach { m.remove(it) }
-                newChat[chat] = m
-            }
-            chatDirty.forEach { (chat, map) ->
-                val m = newChat[chat]?.toMutableMap() ?: mutableMapOf()
-                m.putAll(map)
-                newChat[chat] = m
-            }
-            settingsStore.update(
-                latest.copy(
-                    macroGlobalVariables = newGlobal,
-                    macroChatVariables = newChat,
-                )
-            )
-        }
+        override fun delete(chatKey: String?, name: String) = TavernVariableStore.macroDelete(chatKey, name)
     }
 }

@@ -33,7 +33,7 @@ export const MacroEngine = {
         }
         try {
             if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.substituteParams === 'function') {
-                out = String(window.RikkaBridge.substituteParams(out, JSON.stringify(env || {})) ?? out);
+                out = String(window.RikkaBridge.substituteParams(out, JSON.stringify({ ...env, variableKey: window.__rikkaVariables?.key })) ?? out);
             } else if (typeof window !== 'undefined' && window.SillyTavern && window.SillyTavern.getContext) {
                 const st = window.SillyTavern.getContext();
                 if (st && typeof st.substituteParams === 'function') {

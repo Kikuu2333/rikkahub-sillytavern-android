@@ -139,8 +139,8 @@ data class Settings(
     // null = 尚未物化的新格式，继续兼容旧 authorNote + 全局参数
     val authorNoteEntries: List<AuthorNoteEntry>? = null,
     val groupChats: List<GroupChat> = emptyList(),   // 群聊列表
-    val macroGlobalVariables: Map<String, String> = emptyMap(),        // 宏引擎全局变量（跨对话持久）
-    val macroChatVariables: Map<String, Map<String, String>> = emptyMap(), // 宏引擎会话变量（conversationId → 变量）
+    val macroGlobalVariables: Map<String, String> = emptyMap(),        // 旧字符串，限迁移与备份兼容
+    val macroChatVariables: Map<String, Map<String, String>> = emptyMap(), // 旧字符串，限迁移与备份兼容
     val webServerEnabled: Boolean = false,
     val webServerPort: Int = 8080,
     val webServerJwtEnabled: Boolean = false,

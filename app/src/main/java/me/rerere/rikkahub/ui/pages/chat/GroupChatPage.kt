@@ -296,6 +296,7 @@ fun GroupChatPage(groupId: String) {
                 val chosen = texts.randomOrNull() ?: return@mapNotNull null
                 // 开场白里的宏（{{user}} 等）在插入前替换
                 val processed = PlaceholderTransformer.substituteGreetingMacros(
+                    conversationId = existingId,
                     context = context,
                     settings = settings,
                     assistant = m,

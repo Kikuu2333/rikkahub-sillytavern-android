@@ -22,7 +22,7 @@ import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.RegexGroup
 import me.rerere.rikkahub.data.model.RegexGroupSource
-import me.rerere.rikkahub.data.st.preset.TavernVariableStoreCompat
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 
 /**
  * [v236 C3] ST settings.json 导入器：power_user / oai_settings / extension_settings
@@ -412,8 +412,7 @@ class StSettingsImporter(
         val result = mapStSettings(json)
         settingsStore.update { current -> applyStSettingsPatch(current, result.patch) }
         result.patch.globalVariables?.let { globals ->
-            runCatching { TavernVariableStoreCompat.ensureInitialized(context) }
-            TavernVariableStoreCompat.replaceGlobal(globals)
+            TavernVariableStore.replaceGlobal(globals)
         }
         Summary(
             mappedFields = result.mappedPaths.size,

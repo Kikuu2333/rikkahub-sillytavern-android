@@ -12,7 +12,7 @@ export class SlashCommandClosure {
         const s = String(text ?? '');
         try {
             if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.substituteParams === 'function') {
-                return String(window.RikkaBridge.substituteParams(s, '{}') ?? s);
+                return String(window.RikkaBridge.substituteParams(s, JSON.stringify({ variableKey: window.__rikkaVariables?.key })) ?? s);
             }
         } catch (_e) { /* noop */ }
         return s;
@@ -40,9 +40,14 @@ export class SlashCommandClosure {
         const raw = String(this.rawText || '').trim();
         if (raw && typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.triggerSlash === 'function') {
             try {
-                const pipe = String(window.RikkaBridge.triggerSlash(raw) ?? '');
+                const pipe = String(window.RikkaBridge.triggerBoundSlash(window.__rikkaVariables?.key || '', raw) ?? '');
+                if (pipe.startsWith('(slash error:') || pipe.startsWith('命令执行失败') || pipe === '(slash runner not ready)') {
+                    return { pipe: '', isError: true, errorMessage: pipe, isAborted: false };
+                }
                 return { pipe, isError: false, isAborted: false };
-            } catch (_e) { /* fallthrough */ }
+            } catch (error) {
+                return { pipe: '', isError: true, errorMessage: String(error), isAborted: false };
+            }
         }
         return { pipe: '' };
     }

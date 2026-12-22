@@ -77,6 +77,7 @@ function toExecutionResult(rawValue, commandText = '') {
     const isErr = !isAbort && (
         text.startsWith('(slash error:') ||
         text === '(slash runner not ready)' ||
+        text.startsWith('命令执行失败：') ||
         text.startsWith('未知命令：') ||
         text.startsWith('命令不可用：') ||
         text.startsWith('命令缺少')
@@ -106,7 +107,7 @@ export async function executeSlashCommandsWithOptions(text, options) {
             }
         }
         if (window.RikkaBridge && typeof window.RikkaBridge.triggerSlash === 'function') {
-            return toExecutionResult(window.RikkaBridge.triggerSlash(cmdStr), cmdStr);
+            return toExecutionResult(window.RikkaBridge.triggerBoundSlash(window.__rikkaVariables?.key || '', cmdStr), cmdStr);
         }
     } catch (e) {
         return toExecutionResult('(slash error: ' + String((e && e.message) || e) + ')', cmdStr);

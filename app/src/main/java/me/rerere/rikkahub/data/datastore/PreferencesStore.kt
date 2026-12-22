@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.datastore
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.content.Context
 import android.util.Log
 import androidx.datastore.core.CorruptionException
@@ -96,8 +97,19 @@ private fun createSettingsDataStore(context: Context): DataStore<Preferences> {
 class SettingsStore internal constructor(
     private val dataStore: DataStore<Preferences>,
     scope: CoroutineScope,
+    private val beforePublish: (Settings) -> Unit = {},
 ) {
-    constructor(context: Context, scope: AppScope) : this(context.settingsStore, scope)
+    constructor(context: Context, scope: AppScope) : this(context.settingsStore, scope, { settings ->
+        // A consumer that observes loaded settings must also see the migrated tree.
+        runCatching {
+            TavernVariableStore.initialize(
+                java.io.File(context.filesDir, "st_runtime/vars.json"),
+                settings.macroGlobalVariables,
+                settings.macroChatVariables,
+                settings.huadengSettings.webviewVariables["global"].orEmpty(),
+            )
+        }.onFailure { Log.e(TAG, "Variable file unavailable. Preserved original, writes disabled.") }
+    })
 
     companion object {
         // 版本号
@@ -282,7 +294,7 @@ class SettingsStore internal constructor(
         // 整份设置的 JSON 解码很重，不能放在主线程
         scope.launch(Dispatchers.Default) {
             state.value = try {
-                val raw = preferencesFlow.first().toSettings()
+                val raw = preferencesFlow.first().toSettings().also(beforePublish)
                 // 规整只是把值修正到合法范围，出错时用读出的原值继续，不能因为它让启动失败
                 runCatching { raw.normalized() }.getOrElse {
                     Log.e(TAG, "Failed to normalize settings, using the raw values", it)

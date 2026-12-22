@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.webkit.WebResourceRequest
@@ -364,7 +365,12 @@ fun WebChatSurface(
                 target.lorebookIds.firstNotNullOfOrNull { id -> settings.lorebooks.find { it.id == id }?.name }
             }
             when (method) {
-                "getVariables" -> variablesJson
+                "getVariables" -> kotlinx.serialization.json.buildJsonObject {
+                    val extra = kotlinx.serialization.json.Json.parseToJsonElement(variablesJson)
+                    (extra as? kotlinx.serialization.json.JsonObject)?.forEach { (scope, value) -> put(scope, value) }
+                    put("local", TavernVariableStore.getChat(messagePort.chat))
+                    put("global", TavernVariableStore.getGlobal())
+                }.toString()
                 "getWorldbookNames" -> {
                     kotlinx.serialization.json.buildJsonArray {
                         settings.lorebooks.forEach { add(kotlinx.serialization.json.JsonPrimitive(it.name)) }
@@ -471,11 +477,20 @@ fun WebChatSurface(
         bridge?.onAsyncRequest = { method, requestId, payload ->
             when (method) {
                 "substituteMacros" -> {
-                    val job = macroScope.launch {
-                        val result = onSubstituteMacros?.invoke(payload) ?: payload
-                        bridge?.resolve(requestId, result)
+                    val source = bridge
+                    val packet = runCatching { org.json.JSONObject(payload) }.getOrNull()
+                    macroScope.launch {
+                        val inbox = source?.events
+                        if (source?.webView == null || packet == null || inbox == null ||
+                            inbox !== TavernEvents.page || inbox.chat != messagePort.chat ||
+                            !inbox.ownsDocument(packet.optString("key"))
+                        ) {
+                            source?.resolve(requestId, "null")
+                            return@launch
+                        }
+                        val text = packet.optString("text")
+                        source.resolve(requestId, onSubstituteMacros?.invoke(text) ?: text)
                     }
-                    job.invokeOnCompletion { }
                 }
 
                 "selectSwipe" -> {
@@ -495,13 +510,17 @@ fun WebChatSurface(
                 }
 
                 "saveVariables" -> {
-                    onSaveVariables(payload)
-                    bridge?.resolve(requestId, payload)
+                    val tree = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(payload) }.getOrNull()
+                    val accepted = tree is kotlinx.serialization.json.JsonObject && tree.keys.none(::isLegacyVariableScope)
+                    if (accepted) onSaveVariables(payload)
+                    bridge?.resolve(requestId, if (accepted) payload else "null")
                 }
 
                 "setVariables" -> {
-                    onSetVariables(payload)
-                    bridge?.resolve(requestId, "null")
+                    val scope = runCatching { org.json.JSONObject(payload).getString("scope") }.getOrNull()
+                    val accepted = !scope.isNullOrBlank() && !isLegacyVariableScope(scope)
+                    if (accepted) onSetVariables(payload)
+                    bridge?.resolve(requestId, if (accepted) "null" else "false")
                 }
 
                 "triggerSlash" -> {

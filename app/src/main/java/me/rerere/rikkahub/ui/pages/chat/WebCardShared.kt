@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.annotation.SuppressLint
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -102,6 +103,15 @@ internal class RikkaNativeBridge {
     fun syncCall(method: String, payload: String): String =
         when (method) {
             "openTavernEvents" -> events?.open().orEmpty()
+            "variableRequest" -> runCatching {
+                val inbox = checkNotNull(events)
+                val packet = org.json.JSONObject(payload)
+                val key = packet.getString("key")
+                TavernVariableStore.request(inbox.chat, packet.getString("type"), packet.getString("request")) {
+                    webView != null && inbox === me.rerere.rikkahub.data.st.runtime.TavernEvents.page &&
+                        inbox.ownsDocument(key)
+                }
+            }.getOrDefault("")
             "takeTavernEvent" -> events?.take(payload) ?: "null"
             "getMessageDefaults" -> messageDefaults
             "readMessageRows", "commitMessageRows" -> messages?.invoke(method, payload) ?: "null"
