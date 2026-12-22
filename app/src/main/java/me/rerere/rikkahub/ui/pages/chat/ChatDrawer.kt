@@ -93,9 +93,8 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.model.getAssistantOf
-import me.rerere.rikkahub.data.st.runtime.listCardScripts
-import me.rerere.rikkahub.data.st.runtime.listGlobalScripts
-import me.rerere.rikkahub.data.st.runtime.listPresetScriptBuckets
+import me.rerere.rikkahub.data.st.runtime.enabledPresetGroups
+import me.rerere.rikkahub.data.st.runtime.enabledScriptNames
 import me.rerere.rikkahub.utils.l10n
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
@@ -1268,20 +1267,11 @@ private fun variableScopes(settings: Settings, current: Conversation): Map<Strin
     val assistant = settings.getAssistantOf(current)
     if (assistant.id != current.assistantId) return@buildMap
     put("char:${assistant.id}", l10n("角色", "Character") + " · " + assistant.name)
-    val groups = settings.modeInjections.filter { it.enabled && it.id in assistant.modeInjectionIds }
-        .mapNotNull { it.presetGroup?.trim() }.filter { it.isNotEmpty() && it != "default" }.toSet()
-    val config = settings.huadengSettings
-    val buckets = listPresetScriptBuckets(config.tavernPresetScripts)
-    val scripts = buildList {
-        addAll(listCardScripts(assistant))
-        if (config.tavernGlobalScriptsEnabled) addAll(listGlobalScripts(config.tavernGlobalScripts))
-        groups.forEach { addAll(buckets[it].orEmpty()) }
+    val groups = enabledPresetGroups(assistant, settings)
+    for (group in groups) {
+        if (group.isNotBlank() && group != "default") put("preset:$group", l10n("预设", "Preset") + " · " + group)
     }
-    groups.forEach { put("preset:$it", l10n("预设", "Preset") + " · " + it) }
-    for (script in scripts) {
-        val id = script.id.trim()
-        if (script.enabled && id.isNotEmpty() && id != "default") {
-            put("script:$id", l10n("脚本", "Script") + " · " + script.name.ifBlank { id })
-        }
+    for ((id, name) in enabledScriptNames(assistant, groups)) {
+        put("script:$id", l10n("脚本", "Script") + " · " + name)
     }
 }

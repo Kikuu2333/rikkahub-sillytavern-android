@@ -114,3 +114,21 @@ if '--f10' in sys.argv:
         .replace('val chat=Uuid.random()', 'val chat=Uuid.parse("11111111-1111-1111-1111-111111111111")')
         .replace('bodies.add(request)', 'println("HTTP $request"); bodies.add(request)'))
     put('OutputTagCleanupTransformer.kt',read(b/'OutputTagCleanupTransformer.kt'))
+    if '--hd4c-native' not in sys.argv:
+        # F11 shares the actual runtime bindings. Compile only the script half of TavernScripts.
+        runtime=data/'st/runtime'
+        for name in ['TavernScriptStore.kt','TavernScriptCompat.kt']:
+            put(name,read(runtime/name))
+        scripts=read(runtime/'TavernScripts.kt')
+        put('Mapping.kt','''package me.rerere.rikkahub.data.st.runtime
+import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.datastore.Settings
+'''+between(scripts,'fun buildTavernScriptsJson(', '// ============================================================\n// UI 列表')
+    +between(scripts,'private fun cardHelper(', 'private fun briefsOf(')
+    +between(scripts,'private fun JsonObject.str(', '/** 宽松布尔'))
+        put('Records.kt',read(out/'Records.kt').replace('class TavernCharacterData(',
+            'class TavernCharacterData(val extensions:Map<String,String> = emptyMap(),'))
+        put('Scopes.kt',read(here.parent/'f11/scopes.kt.in'))
+        put('F08.kt',read(out/'F08.kt').replace('        val key = chat.toString()',
+            '        checkViewerScopes()\n        val key = chat.toString()'))
