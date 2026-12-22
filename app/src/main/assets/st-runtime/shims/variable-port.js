@@ -75,16 +75,30 @@ export function createVariablePort(bridge, key, current) {
 
     // A clean read may advance while an extension still holds an earlier
     // reference. On mutation select the actual writer and its original revision.
-    function mirror(type, parent, name) {
-        let latest, writer;
-        function view(raw, source) {
-            const entry = { raw, source };
+    function mirror(type, parent, name, owner = current) {
+        let latest, writer, saved;
+        // Raw aliases from ordinary assignments bypass Proxy traps. Compare the
+        // last externally assigned draft at read/save, even after a refresh or
+        // an unrelated proxy-only save. No timer or registry of object graphs.
+        function detectExternalEdit() {
+            if (!current() || !owner()) throw Error('Expired variable reference');
+            if (!saved || saved.invalid || saved === writer) return;
+            const base = saved.source.snap.values;
+            const keys = Object.keys(saved.raw);
+            if (keys.length === Object.keys(base).length && keys.every(k =>
+                own(base, k) && JSON.stringify(saved.raw[k]) === JSON.stringify(base[k]))) return;
+            if (writer) throw Error('Concurrent variable drafts: save first');
+            writer = saved;
+        }
+        function view(raw, source, external = false) {
+            source = { ...source, valid: owner };
+            const entry = { raw, source, external };
             const proxies = new WeakMap();
             function wrap(target, attached) {
                 if (!target || typeof target !== 'object') return target;
                 if (proxies.has(target)) return proxies.get(target);
                 function touch() {
-                    if (!current() || entry.invalid || !attached()) throw Error('Expired variable reference');
+                    if (!current() || !owner() || entry.invalid || !attached()) throw Error('Expired variable reference');
                     if (writer && writer !== entry) throw Error('Concurrent variable drafts: save first');
                     writer = entry;
                 }
@@ -93,7 +107,11 @@ export function createVariablePort(bridge, key, current) {
                         const child = obj[prop];
                         return own(obj, prop) ? wrap(child, () => attached() && obj[prop] === child) : child;
                     },
-                    set(obj, prop, value) { touch(); return Reflect.set(obj, prop, value); },
+                    set(obj, prop, value) {
+                        touch();
+                        if (value && typeof value === 'object') entry.external = true;
+                        return Reflect.set(obj, prop, value);
+                    },
                     deleteProperty(obj, prop) { touch(); return Reflect.deleteProperty(obj, prop); },
                     defineProperty(obj, prop, desc) { touch(); return Reflect.defineProperty(obj, prop, desc); },
                 });
@@ -105,6 +123,7 @@ export function createVariablePort(bridge, key, current) {
             return entry;
         }
         function refresh() {
+            detectExternalEdit();
             if (writer) return writer.proxy;
             const next = read(type);
             const source = sources.get(next);
@@ -117,12 +136,15 @@ export function createVariablePort(bridge, key, current) {
                 const previous = refresh();
                 if (value === previous) return;
                 const source = sources.get(value) || sources.get(previous);
-                if (source.port !== port || source.type !== type) throw Error('Expired variable source');
+                if (source.port !== port || source.type !== type || (source.valid && !source.valid())) {
+                    throw Error('Expired variable source');
+                }
                 if (writer) writer.invalid = true;
-                writer = view(object(clone(value)), source);
+                writer = view(object(value), source, true);
             },
         });
         return () => {
+            detectExternalEdit();
             if (!writer) return;
             const entry = writer;
             try {
@@ -140,6 +162,7 @@ export function createVariablePort(bridge, key, current) {
                 entry.source = { ...entry.source, snap };
                 sources.set(entry.proxy, entry.source);
                 latest = entry;
+                if (entry.external) saved = entry;
             } catch (error) {
                 entry.invalid = true;
                 latest = undefined;

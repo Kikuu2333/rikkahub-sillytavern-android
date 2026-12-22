@@ -27,6 +27,95 @@ module.exports = async (page, surface) => {
         await page.waitForFunction(() => document.querySelector('iframe')?.contentWindow.Mvu);
     }
     if (!surface) {
+        const mirrors = await page.evaluate(() => {
+            const host = SillyTavern.getContext();
+            const results = [];
+            for (const type of ['chat','global']) {
+                const option = {type};
+                const read = () => TavernHelper.getVariables(option);
+                const field = type === 'chat' ? 'variables' : 'global';
+                const parent = ctx => type === 'chat' ? ctx.chatMetadata : ctx.extensionSettings.variables;
+                const save = ctx => type === 'chat' ? ctx.saveMetadataDebounced() : ctx.saveSettingsDebounced();
+                const expect = (actual, expected) => {
+                    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+                        throw Error(type + ': ' + JSON.stringify({actual,expected}));
+                    }
+                };
+                TavernHelper.replaceVariables({},option);
+                const vars = {x:7};
+                parent(host)[field] = vars;
+                vars.y = 3;
+                save(host);
+                expect(read(),{x:7,y:3});
+                vars.y++;
+                save(host);
+                expect(read().y,4);
+                const obj = {v:2}, array = [1,{n:4}];
+                parent(host)[field].n = obj;
+                parent(host)[field].a = array;
+                save(host);
+                expect(read().n.v,2);
+                TavernHelper.insertOrAssignVariables({other:true},option);
+                expect(parent(host)[field].other,true);
+                parent(host)[field].extra = 42;
+                save(host);
+                obj.v++;
+                array[1].n++;
+                array.push(false);
+                save(host);
+                expect(read(),{x:7,y:4,n:{v:3},a:[1,{n:5},false],other:true,extra:42});
+                obj.v++;
+                save(host);
+                expect(read().n.v,4);
+                const detached = read();
+                detached.n.v=99;
+                save(host);
+                expect(read().n.v,4);
+                TavernHelper.insertOrAssignVariables({n:{v:8}},option);
+                expect(parent(host)[field].n.v,8);
+                obj.v=9;
+                let conflict;
+                try { save(host); } catch(e) { conflict = e.message; }
+                if (!/Variable request rejected/.test(conflict)) throw Error('missing conflict');
+                expect(read().n.v,8);
+
+                TavernHelper.replaceVariables({},option);
+                const standalone = {v:2}, items = [{n:1}];
+                parent(host)[field].n = standalone;
+                parent(host)[field].a = items;
+                save(host);
+                standalone.v=3;
+                items.push(2);
+                save(host);
+                expect(read(),{n:{v:3},a:[{n:1},2]});
+                const frame = document.body.appendChild(document.createElement('iframe'));
+                const child = frame.contentWindow;
+                __rikkaInstallFrameApi(child);
+                const ctx = child.SillyTavern.getContext();
+                const held = parent(ctx)[field];
+                const raw = {v:3};
+                held.fromFrame = raw;
+                save(ctx);
+                expect(read().fromFrame.v,3);
+                const nested = held.n, list = held.a, item = list[0];
+                const before = read();
+                frame.remove();
+                for (const write of [()=>held.y=99,()=>nested.v=99,()=>list.push(99),
+                    ()=>item.n=99,()=>delete held.n]) {
+                    let message;
+                    try { write(); } catch(e) { message = e.message; }
+                    expect(message,'Expired variable reference');
+                }
+                raw.v=99;
+                parent(host)[field].valid = true;
+                save(host);
+                expect(read(),{...before,valid:true});
+                results.push(type);
+            }
+            return results;
+        });
+        assert.deepEqual(mirrors,['chat','global']);
+        console.log('P04/P05',mirrors);
         const errors = await page.evaluate(async () => {
             const frame = document.body.appendChild(document.createElement('iframe'));
             const child = frame.contentWindow;

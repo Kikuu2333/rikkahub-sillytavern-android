@@ -1266,6 +1266,9 @@ function pushChatContent() {
 function saveMetadataDebounced() { pushChatVars(); }
 function saveSettingsDebounced() {
     pushGlobalVars();
+    scheduleExtensionSettings();
+}
+function scheduleExtensionSettings() {
     thirdPartySettingsDirty = true;
     try {
         if (typeof window.__rikkaSyncPowerUserToExt === 'function') {
@@ -2138,18 +2141,47 @@ window.SillyTavern = SillyTavern;
 
 // The bundled frame proxies otherwise expose the live parent context even
 // after pagehide. Guard captured methods as well as future property reads.
-function guardVariableContext(valid) {
+function guardVariableContext(valid, framePort) {
     const check = () => { if (!valid()) throw Error('Expired variable frame'); };
+    // Keep mutable drafts private to the frame. A retained raw assignment
+    // cannot be intercepted, so a host save must never inspect a frame draft.
+    const local = {}, global = {};
+    const saveLocal = framePort?.mirror('chat', local, 'variables', valid);
+    const saveGlobal = framePort?.mirror('global', global, 'global', valid);
+    function fields(target, overlay) {
+        return new Proxy(target, {
+            get(obj, prop) {
+                check();
+                if (overlay && Object.hasOwn(overlay, prop)) return overlay[prop];
+                return obj[prop];
+            },
+            set(obj, prop, value) {
+                check();
+                if (overlay && Object.hasOwn(overlay, prop)) overlay[prop] = value;
+                else obj[prop] = value;
+                return true;
+            },
+        });
+    }
     const guard = obj => new Proxy(obj, {
         get(target, name) {
             if (name === 'getContext') return () => { check(); return context; };
             if (name === 'variables') { check(); return facade; }
             if (name === 'chatMetadata' || name === 'extensionSettings') {
                 check();
-                return new Proxy(target[name], {
-                    get(obj, prop) { check(); return obj[prop]; },
-                    set(obj, prop, value) { check(); obj[prop] = value; return true; },
-                });
+                const obj = target[name];
+                if (!framePort) return fields(obj);
+                if (name === 'chatMetadata') return fields(obj, local);
+                return fields(obj, { variables: fields(obj.variables, global) });
+            }
+            if (framePort && (name === 'saveMetadata' || name === 'saveMetadataDebounced')) {
+                return () => { check(); saveLocal(); };
+            }
+            if (framePort && name === 'saveSettingsDebounced') {
+                return () => { check(); saveGlobal(); scheduleExtensionSettings(); };
+            }
+            if (framePort && name === 'updateChatMetadata') {
+                return patch => { check(); Object.assign(context.chatMetadata, patch); saveLocal(); };
             }
             const value = target[name];
             if (typeof value !== 'function' || !/^(save(Metadata|Settings)|updateChatMetadata|substituteParams|executeSlash|triggerSlash)/.test(String(name))) return value;
@@ -2165,13 +2197,14 @@ function guardVariableContext(valid) {
 }
 window.__rikkaGuardContext = (w, valid) => {
     const original = w.SillyTavern || window.SillyTavern;
-    const { guard, check } = guardVariableContext(valid);
+    const port = variablePort();
+    const { guard, check, context } = guardVariableContext(valid, port);
     Object.defineProperty(w, 'SillyTavern', { configurable: true, value: guard(original) });
     // st-compat modules imported directly by a frame also use this guarded port.
-    const port = variablePort();
     w.__rikkaVariables = new Proxy(port, {
         get(target, prop) {
             check();
+            if (prop === 'context') return context;
             const member = target[prop];
             if (typeof member !== 'function') return member;
             return (...args) => {
