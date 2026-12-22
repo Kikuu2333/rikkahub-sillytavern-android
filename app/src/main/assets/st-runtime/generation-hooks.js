@@ -1,5 +1,5 @@
 // Chat Completion only. Interceptors and the pre-combine events belong before this boundary.
-export function installGenerationHooks(bus, types, bridge, getRun, current) {
+export function installGenerationHooks(bus, types, bridge, getRun, current, prepareMessageVariables) {
     const prompt = types.CHAT_COMPLETION_PROMPT_READY;
     const after = types.GENERATE_AFTER_DATA;
     const settings = types.CHAT_COMPLETION_SETTINGS_READY;
@@ -81,6 +81,10 @@ export function installGenerationHooks(bus, types, bridge, getRun, current) {
             }
             const sampling = input.sampling;
             for (const name of stages) {
+                if (name === after && prepareMessageVariables) {
+                    if (!normalize(messages)) return finish('INVALID');
+                    if (!await prepareMessageVariables(run, messages, valid) || !valid()) return finish('STALE');
+                }
                 const field = name === prompt ? 'chat' : name === after ? 'prompt' : 'messages';
                 const data = name === prompt ? { chat: messages, dryRun: false }
                     : name === after ? { prompt: messages }

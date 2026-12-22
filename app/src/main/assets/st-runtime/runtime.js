@@ -27,6 +27,7 @@ import * as shimButton from './shims/button-shims.js';
 import * as shimUtil from './shims/util-shims.js';
 import * as shimInject from './shims/inject-shims.js';
 import * as ejsRender from './shims/ejs-render.js';
+import { expandMessageVariables, needsMessageVariables } from './shims/message-macros.js';
 import * as mathRender from './shims/math-render.js';
 import { deepClone } from './shims/clone-util.js';
 // [v243 BUGFIX C3] SillyTavern public/script.js 的原生导出面（裸全局挂载用）
@@ -923,6 +924,11 @@ let rawSource;
 const variableSnapshots = new WeakMap();
 
 function rememberVariables(raw) {
+    // F03 keeps dense objects for the bridge and data APIs. Only the live ST mirror
+    // exposes absent slots as undefined, before snapshotting for saveChat diffs.
+    raw.variables_present?.forEach((present, i) => {
+        if (present === false) raw.variables[i] = undefined;
+    });
     variableSnapshots.set(raw, raw.variables.map(value => JSON.stringify(value)));
 }
 
@@ -977,6 +983,7 @@ function reflectMessageWrites(patches, rotate) {
             if (i < 0 || raw.revisions[i] !== change.revision) continue;
             old[i] = JSON.stringify(change.value);
             raw.variables[i] = JSON.parse(old[i]);
+            if (raw.variables_present) raw.variables_present[i] = true;
             raw.revisions[i] = String(Number(change.revision) + 1);
         }
         if (!Object.keys(patch.edits).length) continue;
@@ -1006,11 +1013,13 @@ function invalidateChatCache() {
     lastPullChatAt = 0;
 }
 
-function pullChat(force) {
+function pullChat(force, owner) {
     const now = Date.now();
     if (!force && state.chat?.length && now - lastPullChatAt < 1500) return;
     let reply;
     try { reply = JSON.parse(callBridge('readMessageRows', '{"range":"all"}') || 'null'); } catch (_e) { /* unbound */ }
+    if (owner && (!isCurrent(owner) || reply?.token !== owner.generation ||
+        reply?.snapshot?.chat !== owner.id || callBridge('getActiveConversationId') !== owner.id)) return false;
     const chat = reply?.snapshot.rows ?? [];
     const previous = rawSource;
     rawSource = reply && { chat: reply.snapshot.chat, token: reply.token };
@@ -1029,6 +1038,7 @@ function pullChat(force) {
     });
     chatFingerprintParts = fingerprints;
     state.chat = chat;
+    return true;
 }
 
 function bindVariables(key, current) {
@@ -2850,7 +2860,22 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
     }
 };
 
-const generationHooks = installGenerationHooks(eventSource, event_types, callBridge, () => activeRun, isCurrent);
+function prepareMessageVariables(run, messages, valid) {
+    if (!needsMessageVariables(messages)) return true;
+    // Panel edits can come from another document. Refresh the live ST import as
+    // well as the context, without replacing the F07 variable port or drafts.
+    if (!valid() || !pullChat(true, run)) return false;
+    window.dispatchEvent(new Event('rikka-st-refresh'));
+    if (!valid()) return false;
+    if (window.TavernHelper === TavernHelper && !eventSource.events[event_types.GENERATE_AFTER_DATA]?.length) {
+        expandMessageVariables(messages, state.chat, window._, window.YAML);
+    }
+    return true;
+}
+
+const generationHooks = installGenerationHooks(
+    eventSource, event_types, callBridge, () => activeRun, isCurrent, prepareMessageVariables,
+);
 window.__rikkaRunGenerationHooks = generationHooks.start;
 const injections = shimInject.installInjections(eventSource, callBridge, () => activeRun, isCurrent);
 window.__rikkaRunInjection = injections.start;

@@ -84,17 +84,33 @@ module.exports = async page => {
         const after = rows();
         put(1, {});
         const empty = await run();
-        return {shim, pending, before, committed, after, empty, cleared: rows()};
+        const cleared = rows();
+        // Simulate a second document writing without updating this document's mirror.
+        await api.setChatMessages([{message_id:1,swipes:['next','alternate'],swipe_id:1,
+            swipes_data:[undefined,stats(55)]}], {refresh:'none'});
+        const alternate = await run();
+        const foreign = JSON.parse(RikkaBridge.readMessageRows('{"range":"all"}'));
+        const row = foreign.snapshot.rows[1];
+        if (!RikkaBridge.commitMessageRows(JSON.stringify({token:foreign.token,chat:foreign.snapshot.chat,
+            patches:[{node:row.id,message_id:1,selected:1,ids:row.swipe_ids,edits:{},
+                changes:[{id:row.swipe_ids[1],revision:row.revisions[1],value:stats(42)}]}]}))) throw Error('panel');
+        const panel = await run();
+        return {shim, pending, before, committed, after, empty, cleared, alternate, panel};
     });
     console.log(JSON.stringify(result));
     const baseline = process.argv.includes('--hd4c');
     const missing = ['null','null','null'];
     const hp = n => [JSON.stringify({HP:n}), 'HP: '+n, String(n)];
-    assert.match(result.shim[0], /get_message_variable/);
+    if (baseline) assert.match(result.shim[0], /get_message_variable/);
+    else assert.deepEqual(result.shim, hp(90));
     assert.equal(result.before[1].variables_present[0], false);
     assert.deepEqual(result.pending, baseline ? missing : hp(90));
     assert.equal(result.after[1].variables_present[0], true);
     assert.deepEqual(result.committed, hp(75));
     assert.deepEqual(result.empty, missing);
     assert.equal(result.cleared[1].variables_present[0], true);
+    if (!baseline) {
+        assert.deepEqual(result.alternate, hp(55));
+        assert.deepEqual(result.panel, hp(42));
+    }
 };
