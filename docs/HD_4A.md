@@ -1,6 +1,45 @@
 # HD-4A · F07 变量作用域与同源存储
 
-**HD-4A 候选完成，等待独立审查。** F01–F06 沿用既有验收范围。未正式接受 F07，未更新上游或正式分支，未修改签名、官方安全机制或工作流。
+**HD-4A.1 修订完成，等待独立复审。** 固定正式基线 `1b214b1e2c05ecb26d0f7808e1125d62dc495af2`，修订起点 `f8bf7e8447b128bd6149ca859dc450455d267c77`，业务与测试 [59293454516d908b6dcff29debd26ece5a9cfd20](https://github.com/Kikuu2333/rikkahub-sillytavern-android/commit/59293454516d908b6dcff29debd26ece5a9cfd20)。[仅本轮差异](https://github.com/Kikuu2333/rikkahub-sillytavern-android/compare/f8bf7e8447b128bd6149ca859dc450455d267c77...review/hd-4a)。F07 尚未接受。
+
+## HD-4A.1 独立审查修订
+
+先在未修改的修订起点用 Node 执行生产函数，桥和文档由夹具控制。P03 还对照了正式基线的同名函数。以下结果替代初版对相关入口的覆盖结论。
+
+| 项目 | 修订前复现 | 修改与实际复测 |
+| --- | --- | --- |
+| P01 有效 frame | valid 恒真，读取自身端口抛出 `ReferenceError: check is not defined`。初版走父窗口别名，漏测此入口 | runtime.js 将同一个 check 闭包交给端口代理。Chromium 子帧通过自身端口写读 1，直接导入 st-compat/variables.js 后读取 1、写入 2，父页即时读到 2。移除后异步 updater 返回 Expired variable source，端口读写、捕获的写方法及模块读写共五项返回 Expired variable frame。逐项核对异常类型和消息 |
+| P02 持有的引用 | 持有 x=1，其他入口改为 2，重新读取后用原引用写 y=3，保存无异常，权威值只剩 x=2 | variable-port.js 跟踪实际修改的对象、数组及其原始版本，提交顶层差异。chat 和 global 均保留 x=2 与 y=3。保存和交错合并后仍可用原顶层、嵌套及数组引用继续写入。同键冲突拒绝并保留 9，数组冲突保留 [22]。失效引用和跨会话写入明确报错 |
+| P03 独立设置页 | 正式基线无聊天端口时 pushGlobalVars 调用 replaceGlobalVariables，初版同条件抛出 No active variable document | TavernRuntimeManager 在匹配本地 extension-settings.html 的主 WebView 顶层导航时签发独立键。VariableStorage 仅允许该无会话来源请求 global。真实 HTML 在 Chromium 中通过 context 写 1、JSR 写 2，插件设置保留且载荷不含 global。chat 读写、关闭后调用、已关闭和已换代的原生凭据均被拒绝。无所属 Panel 仍拒写 |
+
+P02 的代理只用于直接可变的 ST context。JSR getVariables 仍返回独立副本。干净视图可刷新，旧引用写入时使用自己的版本。提交后仅重置权威结果不同的键，保留未替换的嵌套引用。若同一作用域已有另一份未提交草稿，第二份写入会明确报错，需先保存再读。失效、被替换的子树或冲突后的对象应重新获取。没有增加定时复制或整表回灌。
+
+P03 的仓库核查只找到主运行时和 Panel 两处 TavernJsBridge 装配。主运行时默认加载 index.html，另有独立设置页资产和启动分支。未找到单独启动该 HTML 的 Android UI 路由，本轮未新增路由。页面模式标志本身不能授权，Panel 不签发设置键。换页轮换凭据，pagehide 清理后关闭，宿主更换使旧桥失效。浏览器使用生产 HTML、JS、Kotlin 凭据对象及存储，模拟 Android 导航和 JavascriptInterface。实际设备上的入口可达性、导航回调与销毁顺序留作联合核查。
+
+### R01 损坏文件与待恢复包
+
+新增 `corruptFileBlocksEvenValidPendingRestore`。截断带 scoped 和 messageVars 的 v1 文件，放入有效 variable-restore.json，初始化失败，两个文件内容均保持原样。换回已验证的同一安装的完整 v1 后重试，恢复快照生效，两个独立证据域保持不变，成功保存后才清理待恢复包。保留先校验原文件的顺序。
+
+安全恢复时先停止应用，保留普通备份和原设备数据。不要清除应用数据、卸载、删除损坏文件或用空对象占位。有受支持的应用私有数据访问途径时，先离线复制整个 st_runtime 目录和待恢复文件，再在副本上核对同一安装的完整旧文件及独立域证据。只有确认可恢复全部需保留内容后，才在保留原件的前提下恢复完整文件、冷启动并核对各域。普通备份单独无法重建 scoped、旧 messageVars 和绑定证据。无完整副本或无合法访问途径时保留现场，交由维护者离线恢复，完整处理留 U-R03。
+
+### 本轮运行范围
+
+复用下文的 F05_LIB、F05_OUT 和 MVU_TEST_CP。执行下列命令。
+
+```bash
+bash tools/st-runtime/f05/compile.sh
+python3 tools/st-runtime/f06/macros.py --f07
+for mode in --f07 --f07-page --f07-panel --f07-settings; do
+  node tools/st-runtime/mvu-browser.cjs "$mode"
+done
+git diff --check
+```
+
+独立编译通过，late 6/6，JUnit 57/57、25/25，F07 cross、回环请求和四个浏览器专项通过。首次设置页运行与夹具 jar 写入重叠，报 NoClassDefFoundError，编译结束后完整重跑通过。变更 JS 均通过 node --check。未重跑原 Node 全组，保留下文 130/131 的基线说明和原断言。未运行大型矩阵、Android 编译、仪器、真机或 T06，未制作 APK 或触发 CI。F08、F09、F10 均未启动。
+
+## HD-4A 初版记录
+
+初版提交时等待独立审查。 F01–F06 沿用既有验收范围。未正式接受 F07，未更新上游或正式分支，未修改签名、官方安全机制或工作流。
 
 | 审查点 | 提交 |
 | --- | --- |
