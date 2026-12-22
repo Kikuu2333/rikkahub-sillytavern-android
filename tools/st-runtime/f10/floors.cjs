@@ -37,7 +37,7 @@ module.exports = async page => {
             return JSON.parse(await read('WIRE '));
         });
     }
-    const result = await page.evaluate(async restart => {
+    const result = await page.evaluate(async ({restart,draft}) => {
         const st = await import('/st-runtime/st-compat/script.js');
         const bus = SillyTavern.getContext().eventSource;
         const api = window.__rikkaMessages;
@@ -64,6 +64,35 @@ module.exports = async page => {
             });
         };
         const macroLike = async data => { data.prompt = await window.expandFixture(st.chat, data); };
+        if (draft) {
+            put(0, stats(90));
+            await SillyTavern.getContext().reloadCurrentChat();
+            for (const name of ['generate_after_data','chat_completion_settings_ready','chat_completion_prompt_ready']) {
+                for (const fn of [...(bus.events[name] || [])]) bus.removeListener(name, fn);
+            }
+            const none = await run();
+            let called = 0;
+            const unrelated = () => { called++; };
+            bus.on('generate_after_data', unrelated);
+            const other = await run();
+            bus.removeListener('generate_after_data', unrelated);
+            bus.on('chat_completion_settings_ready', unrelated);
+            st.chat[0].variables[0].stat_data.HP = 12;
+            const local = await run();
+            const read = () => JSON.parse(RikkaBridge.readMessageRows('{"range":"all"}'));
+            const {snapshot,token} = read(), row = snapshot.rows[0];
+            if (!RikkaBridge.commitMessageRows(JSON.stringify({token,chat:snapshot.chat,patches:[
+                {node:row.id,message_id:0,selected:0,ids:row.swipe_ids,edits:{},
+                    changes:[{id:row.swipe_ids[0],revision:row.revisions[0],value:stats(75)}]}]}))) throw Error('external');
+            const conflict = await run();
+            const mirror = st.chat[0].variables[0].stat_data.HP;
+            const current = read().snapshot.rows[0];
+            const original = window.TavernHelper;
+            window.TavernHelper = {...original};
+            bus.on('generate_after_data', macroLike);
+            const live = await run();
+            return {none,other,called,local,conflict,mirror,live,current,initial:row.revisions[0]};
+        }
         if (restart) {
             bus.on('generate_after_data', macroLike);
             return {restored:JSON.parse(rpc('read','{"range":"all"}')).snapshot.rows, sent:await run()};
@@ -137,11 +166,27 @@ module.exports = async page => {
         });
         RikkaBridge.readMessageRows = read;
         return {shim, pending, before, committed, after, empty, cleared, alternate, panel, joined, opaque, stale};
-    }, Boolean(process.env.F10_RESTORE));
+    }, {restart:Boolean(process.env.F10_RESTORE),draft:Boolean(process.env.F10_DRAFT)});
     console.log(JSON.stringify(result));
     const baseline = process.argv.includes('--hd4c');
     const missing = ['null','null','null'];
     const hp = n => [JSON.stringify({HP:n}), 'HP: '+n, String(n)];
+    if (process.env.F10_DRAFT) {
+        const base = process.env.F10_REVIEW_BASE === '1';
+        assert.equal(result.initial, '1');
+        assert.equal(result.current.revisions[0], '2');
+        assert.equal(result.current.variables[0].stat_data.HP, 75);
+        assert.equal(result.mirror, 12);
+        assert.deepEqual(result.live,hp(12));
+        assert.ok(result.called >= 3);
+        for (const sent of [result.none,result.other]) {
+            if (base) assert.match(sent[0], /get_message_variable/);
+            else assert.deepEqual(sent,hp(90));
+        }
+        assert.deepEqual(result.local,hp(base ? 12 : 90));
+        assert.deepEqual(result.conflict,hp(base ? 12 : 75));
+        return;
+    }
     if (process.env.F10_RESTORE) {
         const saved = JSON.parse(fs.readFileSync(process.env.F10_RESTORE, 'utf8'));
         for (const [index, node] of saved.messageNodes.entries()) {

@@ -1,0 +1,57 @@
+        val key = chat.toString()
+        val stage = args[1]
+        val original = stage == "4c"
+        val before = stage == "4d"
+        fun get(name: String) = vars.macroGet(key, name)
+        val native = AssistantRegex(id=Uuid.random(), findRegex="<EXP_UPDATE>([0-9]+)</EXP_UPDATE>",
+            replaceString="{{addvar::EXP::$1}}", affectingScope=setOf(AssistantAffectScope.ASSISTANT))
+        check(native.stSourceId == null && native.toRegexScript().nativeRule != null)
+        val reader = context(Assistant(regexes=listOf(native)))
+        val tag = "<EXP_UPDATE>10</EXP_UPDATE>"
+        val savedFile = File(args[0],"native.json")
+        suspend fun checkWire(row: UIMessage): List<String> =
+            request(reader,listOf(row,UIMessage.system("EXP={{getvar::EXP}}")))
+        if (stage == "restore") {
+            val row = Json.decodeFromString<UIMessage>(savedFile.readText())
+            check(get("EXP")=="10" && row.toText()=="result")
+            check(checkWire(row).last()=="EXP=10" && get("EXP")=="10")
+            println("P01 restart id=${row.id} EXP=${get("EXP")}")
+            return@runBlocking
+        }
+        vars.macroSet(key,"EXP","0")
+        val raw = listOf(UIMessage.assistant("result$tag"))
+        val saved = RegexOutputTransformer.onGenerationFinish(reader,
+            OutputTagCleanupTransformer.onGenerationFinish(reader,raw)).single()
+        val stored = get("EXP")
+        val sent = checkWire(saved)
+        println("P01 $stage id=${saved.id} saved=${saved.toText()} EXP=$stored wire=$sent after=${get("EXP")}")
+        check(stored == if (original || before) "0" else "10")
+        check(sent.last()=="EXP="+(if(before) "0" else "10"))
+        if (original) return@runBlocking
+        if (!before) {
+            check(saved.toText()=="result")
+            repeat(2) { check(checkWire(saved)==sent && get("EXP")=="10") }
+            savedFile.writeText(Json.encodeToString(saved))
+        }
+
+        val payload = "{{incvar::counter}}"
+        vars.macroSet(key,"payload",payload)
+        vars.macroSet(key,"alias","payload")
+        val both = setOf(AssistantAffectScope.USER,AssistantAffectScope.ASSISTANT)
+        val data = imported(rule()).copy(runOnEdit=true, affectingScope=both, replaceString="{{getvar::payload}}")
+        val wrap = data.copy(id=Uuid.random(),findRegex="/(.+)/g",replaceString="[$1]")
+        for ((label, rules, input) in listOf(
+            Triple("read",listOf(data),"A"),
+            Triple("nested",listOf(data.copy(replaceString="{{getvar::{{getvar::alias}}}}")),"A"),
+            Triple("capture",listOf(wrap),payload),
+            Triple("chain",listOf(data,wrap),"A"),
+        )) for (edit in listOf(false,true)) {
+            vars.macroSet(key,"counter","0")
+            val ctx = context(Assistant(regexes=rules))
+            val row = store(ctx,if(edit) UIMessage.assistant(input) else UIMessage.user(input),edit)
+            println("P04 $label edit=$edit stored=${row.toText()} count=${get("counter")}")
+            check(get("counter")==if(before) "1" else "0")
+            if(!before) check(payload in row.toText())
+        }
+        check(vars.flushNow())
+        return@runBlocking

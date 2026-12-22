@@ -14,6 +14,8 @@ here = Path(__file__).parent
 tmp = tempfile.TemporaryDirectory()
 out = Path(tmp.name)
 def read(path):
+    if '--hd4c-native' in sys.argv and path.is_relative_to(root):
+        return sp.check_output(['git','show',f'efdd56d79ff248d5ae870fa3d9096b1e1ec594e4:{path}'],text=True)
     return sp.check_output(['git','show',f'{base}:{path}'],text=True) if old else path.read_text()
 def put(name,text):
     (out/name).write_text(text)
@@ -137,12 +139,24 @@ run=['java','-cp',f'{out}/probe.jar:{cp}']
 if '--f08' in sys.argv:
     if '--f10' in sys.argv:
         probe=run+['fixture.F08Kt',str(out)]
+        if '--hd4c-native' in sys.argv:
+            sp.run(probe+['4c'],check=True)
+            sys.exit()
+        review=out/'revision'
+        review.mkdir()
+        native=run+['fixture.F08Kt',str(review)]
+        sp.run(native+['4d' if '--review-base' in sys.argv else 'revision'],check=True)
+        if '--review-base' not in sys.argv:
+            sp.run(native+['restore'],check=True)
         if '--floors' in sys.argv:
             browser=['node',here.parent/'mvu-browser.cjs','--f10']
-            env=dict(os.environ, F10_CP=f'{out}/probe.jar:{cp}', F10_DIR=str(out))
+            env=dict(os.environ, F10_CP=f'{out}/probe.jar:{cp}', F10_DIR=str(out),F10_REVIEW_BASE=str(int("--review-base" in sys.argv)))
+            sp.run(browser,env=dict(env,F10_DRAFT='1'),check=True,timeout=90)
             sp.run(browser+(['--hd4c'] if '--hd4c' in sys.argv else []),env=env,check=True,timeout=90)
             if '--hd4c' not in sys.argv:
                 sp.run(browser,env=dict(env,F10_RESTORE=str(out/'floors.json')),check=True,timeout=90)
+        if '--review-base' in sys.argv:
+            sys.exit()
         for phase in ['save','restart','interrupt','recover']:
             if phase=='recover':
                 assert (out/'f08.json.partial').exists()

@@ -16,7 +16,7 @@
                 val projection=GenerationHookProjection(HookRequest(rows,TextGenerationParams(Model(modelId="probe"))),emptyList())
                 println("HOOK "+projection.encode(false,"normal"))
                 val reply=readlnOrNull() ?: break
-                val contents=wire(projection.apply(reply).messages)
+                val contents=wire(if (reply=="NO_LISTENERS") rows else projection.apply(reply).messages)
                 val parts=contents.flatMap { it.lines() }
                 val values=(0..2).map { i -> parts.single { it.startsWith("D$i=") }.substringAfter("=") }
                 println("WIRE "+Json.encodeToString(values))

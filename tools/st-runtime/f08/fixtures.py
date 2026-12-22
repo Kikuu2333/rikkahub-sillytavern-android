@@ -107,6 +107,9 @@ import me.rerere.ai.provider.*''').replace('class Assistant(','''class Assistant
     put('Preset.kt',read(data/'st/preset/StPresetBundleCompat.kt'))
 if '--f10' in sys.argv:
     pipeline=read(d/'candidate.kt.in').split('        fun display')[0]+read(here.parent/'f10/hook.kt.in')+read(here.parent/'f10/lifecycle.kt.in')
+    revision=read(here.parent/'f10/revision.kt.in')
+    pipeline=pipeline.split('        // JVM side')[0]+revision if '--hd4c-native' in sys.argv else pipeline.replace(
+        '        val baseline=args', '        if (args[1] in listOf("4d","revision","restore")) {\n'+revision+'        }\n        val baseline=args')
     put('F08.kt',read(d/'requests.kt.in').replace('// PIPELINE',pipeline)
         .replace('val chat=Uuid.random()', 'val chat=Uuid.parse("11111111-1111-1111-1111-111111111111")')
         .replace('bodies.add(request)', 'println("HTTP $request"); bodies.add(request)'))
