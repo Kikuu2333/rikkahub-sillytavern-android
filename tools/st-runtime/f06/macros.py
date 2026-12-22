@@ -135,6 +135,22 @@ sp.run(['java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib
         '-Xfriend-paths='+str(jar),'-cp',cp,'-d',out/'probe.jar',*out.glob('*.kt')],check=True)
 run=['java','-cp',f'{out}/probe.jar:{cp}']
 if '--f08' in sys.argv:
+    if '--f10' in sys.argv:
+        probe=run+['fixture.F08Kt',str(out)]
+        if '--floors' in sys.argv:
+            sp.run(['node',here.parent/'mvu-browser.cjs','--f10', *(['--hd4c'] if '--hd4c' in sys.argv else [])],
+                   env=dict(os.environ, F10_CP=f'{out}/probe.jar:{cp}', F10_DIR=str(out)),check=True,timeout=90)
+        for phase in ['save','restart','interrupt','recover']:
+            if phase=='recover':
+                assert (out/'f08.json.partial').exists()
+            result=sp.run(probe+[phase,str('--hd4c' in sys.argv).lower()])
+            assert result.returncode == (73 if phase=='interrupt' else 0), phase
+            if phase=='save':
+                saved=(out/'f08.json').read_bytes()
+            elif phase=='restart':
+                # A baseline replay may flush again. Start the crash case from the same complete file.
+                (out/'f08.json').write_bytes(saved)
+        sys.exit()
     sp.run(run+['fixture.F08Kt',str(out)],check=True)
     if "--baseline" not in sys.argv:
         sp.run(["node",here.parent/"f08/panel.cjs",str(out)],check=True)

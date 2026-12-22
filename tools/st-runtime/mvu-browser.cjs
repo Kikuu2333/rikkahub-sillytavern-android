@@ -72,6 +72,7 @@ async function run(page, jvm) {
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));
     if (process.argv.includes('--f07')) return require('./f07/browser.cjs')(page, false);
+    if (process.argv.includes('--f10')) return require('./f10/floors.cjs')(page);
     if (process.argv.includes('--f05')) return require('./f05/provider.cjs')(page);
     const result = await page.evaluate(async ({ before, lab }) => {
         const bus = SillyTavern.getContext().eventSource;

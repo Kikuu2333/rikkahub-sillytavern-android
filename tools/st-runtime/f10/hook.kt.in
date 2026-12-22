@@ -1,0 +1,25 @@
+        // JVM side of the Chromium fixture. Clip history to one user row, never the F03 mirror.
+        if (args[1]=="hooks") {
+            val entries=listOf(
+                InjectionPosition.BEFORE_CHARACTER to "{{get_message_variable::stat_data}}",
+                InjectionPosition.AT_DEPTH to "{{format_message_variable::stat_data}}",
+                InjectionPosition.AT_DEPTH to "{{get_message_variable::stat_data.HP}}",
+            ).mapIndexed { index,(position,text) ->
+                PromptInjection.RegexInjection(constantActive=true,position=position,injectDepth=if(index==1) 1 else 0,
+                    role=MessageRole.SYSTEM,content="D$index=$text")
+            }
+            val lore=Lorebook(entries=entries)
+            val reader=Assistant(lorebookIds=setOf(lore.id))
+            val input=transformMessages(listOf(UIMessage.user("next")),reader,emptyList(),listOf(lore))
+            val rows=PlaceholderTransformer.transform(context(reader),input)
+            while(true) {
+                val projection=GenerationHookProjection(HookRequest(rows,TextGenerationParams(Model(modelId="probe"))),emptyList())
+                println("HOOK "+projection.encode(false,"normal"))
+                val reply=readlnOrNull() ?: break
+                val contents=wire(projection.apply(reply).messages)
+                val parts=contents.flatMap { it.lines() }
+                val values=(0..2).map { i -> parts.single { it.startsWith("D$i=") }.substringAfter("=") }
+                println("WIRE "+Json.encodeToString(values))
+            }
+            return@runBlocking
+        }

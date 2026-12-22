@@ -105,3 +105,9 @@ import me.rerere.ai.provider.*''').replace('class Assistant(','''class Assistant
                  tests/'data/ai/transformers/RegexStreamingTailTest.kt',tests/'data/ai/transformers/RegexDisplayLayerTest.kt']:
         put(path.name,read(path))
     put('Preset.kt',read(data/'st/preset/StPresetBundleCompat.kt'))
+if '--f10' in sys.argv:
+    pipeline=read(d/'candidate.kt.in').split('        fun display')[0]+read(here.parent/'f10/hook.kt.in')+read(here.parent/'f10/lifecycle.kt.in')
+    put('F08.kt',read(d/'requests.kt.in').replace('// PIPELINE',pipeline)
+        .replace('val chat=Uuid.random()', 'val chat=Uuid.parse("11111111-1111-1111-1111-111111111111")')
+        .replace('bodies.add(request)', 'println("HTTP $request"); bodies.add(request)'))
+    put('OutputTagCleanupTransformer.kt',read(b/'OutputTagCleanupTransformer.kt'))

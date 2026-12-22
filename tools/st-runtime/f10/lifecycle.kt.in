@@ -1,0 +1,76 @@
+        val baseline=args[2].toBoolean()
+        val phase=args[1]
+        val key=chat.toString()
+        val file=File(args[0],"row.json")
+        fun read(name:String)=vars.macroGet(key,name)
+        fun log(label:String)=println("$phase $label v=${vars.mutationVersion} chat=${vars.getChat(key)}")
+        if(phase=="interrupt"){
+            val interrupted=VariableStorage(write={ target, bytes ->
+                File(target.path+".partial").writeText(bytes.take(bytes.length/2))
+                Runtime.getRuntime().halt(73)
+            },background=false)
+            interrupted.initialize(File(args[0],"f08.json"),emptyMap(),emptyMap())
+            interrupted.macroSet(key,"unsafe","partial")
+            interrupted.flushNow()
+            error("expected abrupt exit")
+        }
+        if(phase!="save"){
+            val old=Json.decodeFromString<UIMessage>(file.readText())
+            log("before $old")
+            val before=read("history")!!.toInt()
+            check(before==if(baseline) 4 else 0)
+            check(read("unsafe")==null)
+            val sent=request(context(Assistant()),listOf(old))
+            log("after $sent")
+            check(read("history")==if(baseline) "5" else "0")
+            val failed=VariableStorage(write={ _,_-> throw java.io.IOException("fixture") },background=false)
+            failed.initialize(File(args[0],"f08.json"),emptyMap(),emptyMap())
+            failed.macroSet(key,"unsafe","dirty")
+            check(!failed.flushNow() && failed.macroGet(key,"unsafe")=="dirty")
+            return@runBlocking
+        }
+        vars.macroSet(key,"HP","100")
+        val mode=PromptInjection.ModeInjection(content="before={{getvar::HP}}",role=MessageRole.SYSTEM,
+            position=InjectionPosition.BEFORE_CHARACTER)
+        val book=Lorebook(entries=listOf(PromptInjection.RegexInjection(constantActive=true,
+            position=InjectionPosition.AT_DEPTH,injectDepth=0,role=MessageRole.SYSTEM,content="after={{getvar::HP}}")))
+        val actor=Assistant(modeInjectionIds=setOf(mode.id),lorebookIds=setOf(book.id),
+            regexes=listOf(imported(rule(prompt=true)).copy(replaceString="request={{getvar::HP}}")))
+        val ctx=context(actor)
+        val row=store(ctx,UIMessage.user("A/{{getvar::HP}}{{setvar::HP::90}}{{getvar::HP}}"))
+        log("saved id=${row.id} part=0 ${row.toText()}")
+        check(read("HP")==if(baseline) "100" else "90")
+        val pre=RegexRequestTransformer.transform(ctx,listOf(row))
+        val assembled=transformMessages(pre,actor,listOf(mode),listOf(book))
+        val sent=wire(PlaceholderTransformer.transform(ctx,assembled)).joinToString("|")
+        log("model=$sent")
+        check("request=${if(baseline) 100 else 90}/10090" in sent && read("HP")=="90")
+        check("before=${if(baseline) 100 else 90}" in sent && "after=90" in sent)
+
+        val ai=context(Assistant(tavernData=card(rule().replace("AA","B{{setvar::HP::80}}")+","+
+            rule().replace("/A/g","/B/g").replace("AA","HP={{getvar::HP}}"))))
+        val raw=listOf(UIMessage.assistant("A"))
+        RegexOutputTransformer.visualTransform(ai,raw)
+        check(read("HP")=="90")
+        val saved=RegexOutputTransformer.onGenerationFinish(ai,OutputTagCleanupTransformer.onGenerationFinish(ai,raw))
+        log("AI saved=${saved.single().toText()}")
+        val actual=request(ai,saved)
+        log("AI wire=$actual")
+        check(actual.single()==if(baseline) "HP=90" else "HP=80")
+        check(read("HP")=="80")
+
+        vars.macroSet(key,"history","0")
+        val old=UIMessage.user("A{{incvar::history}}")
+        file.writeText(Json.encodeToString(old))
+        val depth=imported(rule(prompt=true)).copy(minDepth=1,maxDepth=1,replaceString="B")
+        val remove=depth.copy(findRegex="/.+/g",replaceString="plain",minDepth=-1,maxDepth=-1)
+        for((step,n) in listOf(0,1,0,0,-1,0).withIndex()){
+            val c=context(Assistant(id=actor.id,regexes=listOf(if(n<0) remove else depth)))
+            val rows=if(n==1) listOf(old,UIMessage.user("next")) else listOf(old)
+            val view=RegexRequestTransformer.transform(c,rows)
+            log("id=${old.id} part=0 original=${old.toText()} projection=${view.first().toText()}")
+            val result=wire(PlaceholderTransformer.transform(c,view))
+            log("wire=$result")
+            check(read("history")==if(baseline) listOf("1","2","3","3","3","4")[step] else "0")
+        }
+        check(vars.flushNow())

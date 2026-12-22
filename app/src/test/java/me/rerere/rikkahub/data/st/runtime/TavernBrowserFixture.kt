@@ -109,6 +109,12 @@ object TavernBrowserFixture {
                     "ok"
                 }
                 "hostRead" -> port.rows(payload, "2")
+                "send" -> {
+                    val user = UIMessage.user("next").toMessageNode()
+                    session.updateConversation(state.value.copy(messageNodes = state.value.messageNodes + user))
+                    TavernEvents.operation(chat.id).insert(user)
+                    "ok"
+                }
                 "turn" -> {
                     wake = false
                     turn(payload == "regenerate")
