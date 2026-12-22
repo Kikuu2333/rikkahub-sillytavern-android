@@ -47,24 +47,29 @@ module.exports = async page => {
         let enter, release;
         const started = new Promise(resolve => { enter = resolve; });
         const blocked = new Promise(resolve => { release = resolve; });
-        bus.makeFirst('message_sent', async () => {
+        const holdFirst = async () => {
+            bus.removeListener('message_sent', holdFirst);
             enter();
             await blocked;
             put(1, stats(75));
-        });
+        };
+        bus.makeFirst('message_sent', holdFirst);
         rpc('send');
         const draining = window.__rikkaDrain();
         await started;
         await SillyTavern.getContext().reloadCurrentChat();
         const prompt = ['{{get_message_variable::stat_data}}', '{{format_message_variable::stat_data}}',
             '{{get_message_variable::stat_data.HP}}'];
-        const run = async () => {
+        const run = async onRead => {
             const input = await window.nextHook?.();
             return new Promise((resolve, reject) => {
                 Object.assign(RikkaBridge, {
                     generationHookActive: () => true,
-                    readGenerationHook: () => input || JSON.stringify({sampling:{}, messages: prompt.map((content, i) =>
-                        ({role: 'system', content, _rikkaId: String(i)}))}),
+                    readGenerationHook: () => {
+                        if (onRead) queueMicrotask(onRead);
+                        return input || JSON.stringify({sampling:{}, messages: prompt.map((content, i) =>
+                            ({role: 'system', content, _rikkaId: String(i)}))});
+                    },
                     onGenerationHooksResult(key, id, value) {
                         try { resolve(input ? window.sendHook(value) : JSON.parse(value).messages.map(m => m.content)); }
                         catch { reject(Error(value)); }
@@ -95,7 +100,35 @@ module.exports = async page => {
             patches:[{node:row.id,message_id:1,selected:1,ids:row.swipe_ids,edits:{},
                 changes:[{id:row.swipe_ids[1],revision:row.revisions[1],value:stats(42)}]}]}))) throw Error('panel');
         const panel = await run();
-        return {shim, pending, before, committed, after, empty, cleared, alternate, panel};
+        let notify, resume;
+        const entered = new Promise(resolve => { notify = resolve; });
+        const gate = new Promise(resolve => { resume = resolve; });
+        bus.makeFirst('message_sent', async () => {
+            notify();
+            await gate;
+            put(2, stats(37));
+        });
+        rpc('send');
+        const second = window.__rikkaDrain();
+        await entered;
+        const joined = await run(resume);
+        await second;
+        // Stale generation must never refresh the old mirror from another chat.
+        const read = RikkaBridge.readMessageRows;
+        RikkaBridge.readMessageRows = request => {
+            const reply = JSON.parse(read(request));
+            reply.snapshot.chat = 'other';
+            return JSON.stringify(reply);
+        };
+        const stale = await new Promise(resolve => {
+            Object.assign(RikkaBridge, {
+                readGenerationHook: () => JSON.stringify({sampling:{},messages:[{role:'system',content:prompt[0]}]}),
+                onGenerationHooksResult: (key,id,value) => resolve(value),
+            });
+            window.__rikkaRunGenerationHooks('stale');
+        });
+        RikkaBridge.readMessageRows = read;
+        return {shim, pending, before, committed, after, empty, cleared, alternate, panel, joined, stale};
     });
     console.log(JSON.stringify(result));
     const baseline = process.argv.includes('--hd4c');
@@ -112,5 +145,7 @@ module.exports = async page => {
     if (!baseline) {
         assert.deepEqual(result.alternate, hp(55));
         assert.deepEqual(result.panel, hp(42));
+        assert.deepEqual(result.joined, hp(37));
+        assert.equal(result.stale, 'STALE');
     }
 };

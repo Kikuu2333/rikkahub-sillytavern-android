@@ -2860,8 +2860,26 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
     }
 };
 
-function prepareMessageVariables(run, messages, valid) {
+async function prepareMessageVariables(run, messages, valid) {
     if (!needsMessageVariables(messages)) return true;
+    // Join only the in-flight delivery on this binding. An event may await a
+    // nested generation, or a parser that never settles. Never join the queue,
+    // MVU throttle, timers or detached work. Use the last commit on timeout.
+    const pending = run.messageDelivery;
+    if (pending) {
+        const signal = run.controller.signal;
+        let timer, abort;
+        try {
+            await Promise.race([pending, new Promise(resolve => {
+                abort = resolve;
+                signal.addEventListener('abort', abort, { once: true });
+                timer = setTimeout(resolve, 300);
+            })]);
+        } finally {
+            signal.removeEventListener('abort', abort);
+            clearTimeout(timer);
+        }
+    }
     // Panel edits can come from another document. Refresh the live ST import as
     // well as the context, without replacing the F07 variable port or drafts.
     if (!valid() || !pullChat(true, run)) return false;
@@ -2921,9 +2939,13 @@ window.__rikkaOpenEvents = run => {
         async emit(name, args, target) {
             run.eventTarget = target;
             run.updatingMessage = name === 'message_sent' || name === 'message_received';
+            let settled;
+            if (run.updatingMessage) run.messageDelivery = new Promise(resolve => { settled = resolve; });
             try {
                 await eventSource.emit(name, ...args);
             } finally {
+                settled?.();
+                run.messageDelivery = null;
                 run.eventTarget = null;
                 run.updatingMessage = false;
             }
