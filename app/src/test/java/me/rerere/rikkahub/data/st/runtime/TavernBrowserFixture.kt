@@ -18,6 +18,7 @@ import kotlin.uuid.Uuid
 object TavernBrowserFixture {
     @JvmStatic
     fun main(args: Array<String>) = runBlocking {
+        val settings = SettingsVariableDocument()
         val variables = VariableStorage(background = false)
         val dir = java.nio.file.Files.createTempDirectory("mvu").toFile().apply { deleteOnExit() }
         variables.initialize(dir.resolve("vars.json"), emptyMap(), emptyMap())
@@ -88,6 +89,12 @@ object TavernBrowserFixture {
             val result = when (request[0].jsonPrimitive.content) {
                 "chat" -> inbox.chat
                 "open" -> inbox.open()
+                "settingsOpen" -> { settings.navigate(true); settings.key }
+                "settingsClose" -> { settings.close(payload); "true" }
+                "settingsVariables" -> runCatching {
+                    val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }
+                    variables.request(null, parts[1], parts[2]) { settings.accepts(parts[0]) }
+                }.getOrDefault("")
                 "variables" -> runCatching {
                     val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }
                     variables.request(inbox.chat, parts[1], parts[2]) { inbox.ownsDocument(parts[0]) }

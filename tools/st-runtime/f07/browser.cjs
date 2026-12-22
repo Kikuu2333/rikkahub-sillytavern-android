@@ -26,6 +26,30 @@ module.exports = async (page, surface) => {
             compat: 'webui/compat.js' }).map(([k, name]) => [k, fs.readFileSync('app/src/main/assets/' + name).toString('base64')])));
         await page.waitForFunction(() => document.querySelector('iframe')?.contentWindow.Mvu);
     }
+    if (!surface) {
+        const errors = await page.evaluate(async () => {
+            const frame = document.body.appendChild(document.createElement('iframe'));
+            const child = frame.contentWindow;
+            __rikkaInstallFrameApi(child);
+            const port = child.__rikkaVariables;
+            const st = await child.eval("import('https://appassets.androidplatform.net/st-runtime/st-compat/variables.js')");
+            port.replace('chat',{x:1});
+            if (port.read('chat').x !== 1 || st.getLocalVariable('x') !== 1) throw Error('frame read failed');
+            st.setLocalVariable('x',2);
+            if (TavernHelper.getVariables().x !== 2) throw Error('frame write failed');
+            const write = port.replace;
+            const late = port.update('chat',async v => ({...v,x:3}));
+            frame.remove();
+            const errors = [];
+            for (const op of [() => late, () => port.read('chat'), () => port.replace('chat',{}),
+                () => write('chat',{}), () => st.setLocalVariable('x',3), () => st.getLocalVariable('x')]) {
+                try { await op(); errors.push('accepted'); } catch(e) { errors.push(String(e)); }
+            }
+            if (TavernHelper.getVariables().x !== 2) throw Error('stale write');
+            return errors;
+        });
+        assert.deepEqual(errors,['Error: Expired variable source',...Array(5).fill('Error: Expired variable frame')]);
+    }
     const result = await page.evaluate(async surface => {
         const frame = surface ? document.querySelector('iframe') : document.body.appendChild(document.createElement('iframe'));
         const child = frame.contentWindow;
@@ -49,11 +73,11 @@ module.exports = async (page, surface) => {
         frame.remove();
         const failed = [];
         for (const op of [() => late, () => card.replaceVariables({}), ...(captured ? [() => captured('x',99)] : [() => card.substituteMacros('{{setvar::x::late}}')])]) {
-            try { await op(); failed.push(false); } catch { failed.push(true); }
+            try { await op(); failed.push(false); } catch(e) { failed.push(e.name === "Error" && /expired/i.test(e.message)); }
         }
         const value = TavernHelper.getVariables();
         rpc('open');
-        try { TavernHelper.replaceVariables({}); failed.push(false); } catch { failed.push(true); }
+        try { TavernHelper.replaceVariables({}); failed.push(false); } catch(e) { failed.push(e.name === "Error" && /expired/i.test(e.message)); }
         return {shared, failed, value, same:original === JSON.stringify(rows())};
     }, surface);
     console.log(surface ? 'CONVERSATION' : 'COMPAT',result);
@@ -82,6 +106,57 @@ module.exports.panel = async page => {
         }
         return {seen,errors};
     });
+    await page.addInitScript(() => { RikkaBridge.panelVariableKey = () => ''; });
+    await page.reload();
+    assert.equal(await page.evaluate(() => {
+        try { TavernHelper.replaceVariables({x:1}); }
+        catch (e) { return e.name === 'Error' && /No active variable document/.test(e.message); }
+        return false;
+    }),true);
     console.log('PANEL (simulated registration)',result);
     assert.deepEqual(result,{seen:'panel',errors:[true,true,true]});
+};
+
+module.exports.settings = async page => {
+    await page.addInitScript(() => {
+        window.key = rpc('settingsOpen');
+        Object.assign(RikkaBridge, {
+            getActiveConversationId: () => '',
+            settingsVariableKey: () => window.key,
+            closeSettingsVariables: key => rpc('settingsClose',key),
+            variableRequest: (...args) => rpc('settingsVariables',JSON.stringify(args)),
+            getThirdPartySettingsJson: () => '{"variables":{"global":{"old":true}}}',
+            saveSettingsDebounced: () => true,
+        });
+    });
+    await page.route('**/third-party/probe/settings.html', route => route.fulfill({
+        contentType:'text/html', body:'<section>Settings probe</section>',
+    }));
+    await page.goto('https://appassets.androidplatform.net/st-runtime/extension-settings.html?ext=probe');
+    const result = await page.evaluate(() => {
+        const ctx = SillyTavern.getContext(), opt = {type:'global'};
+        const port = window.__rikkaVariables;
+        const seen = [];
+        ctx.extensionSettings.variables.global.x=1;
+        ctx.saveSettingsDebounced();
+        seen.push(TavernHelper.getVariables(opt));
+        TavernHelper.replaceVariables({x:2},opt);
+        ctx.extensionSettings.plugin={enabled:true};
+        ctx.saveSettingsDebounced();
+        const rejected = fn => {
+            try { fn(); return false; } catch(e) { return e.name==='Error' && /rejected|Expired/.test(e.message); }
+        };
+        const denied = [rejected(()=>port.read('chat')), rejected(()=>port.replace('chat',{}))];
+        window.dispatchEvent(new Event('pagehide'));
+        denied.push(rejected(()=>port.replace('global',{})));
+        const read = k => RikkaBridge.variableRequest(k,'global','');
+        const write = k => RikkaBridge.variableRequest(k,'global',JSON.stringify({add:'x',value:10}));
+        denied.push(read(key)==='' && write(key)==='');
+        const stale = rpc('settingsOpen'), fresh = rpc('settingsOpen');
+        denied.push(read(stale)==='' && write(stale)==='');
+        seen.push(JSON.parse(read(fresh)).values);
+        return {seen,denied,plugin:window.saved.plugin,staleGlobal:!!window.saved.variables?.global};
+    });
+    console.log('settings',result);
+    assert.deepEqual(result,{seen:[{x:1},{x:2}],denied:Array(5).fill(true),plugin:{enabled:true},staleGlobal:false});
 };

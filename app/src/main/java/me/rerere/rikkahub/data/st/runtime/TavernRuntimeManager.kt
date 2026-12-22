@@ -1487,11 +1487,13 @@ object TavernRuntimeManager {
         wv.settings.mediaPlaybackRequiresUserGesture = false
         wv.settings.blockNetworkImage = false
         wv.settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        val bridge = TavernJsBridge(wv)
         wv.webViewClient = object : WebViewClient() {
             private var firstNavigation = true
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 if (view !== webView) return
+                bridge.navigation(url)
                 if (!firstNavigation) TavernEvents.host?.reset()
                 firstNavigation = false
             }
@@ -1555,7 +1557,7 @@ object TavernRuntimeManager {
             }
         }
         wv.webChromeClient = RikkaWebChromeClient(context, sourceTag = "host-runtime")
-        wv.addJavascriptInterface(TavernJsBridge(wv), "RikkaBridge")
+        wv.addJavascriptInterface(bridge, "RikkaBridge")
         webView = wv
         bindEventInbox(binding)
         recordWebViewBootStage("host-runtime", "main", "webview_create", "created offscreen host WebView")
@@ -3045,9 +3047,23 @@ object TavernRuntimeManager {
         variableChat: String? = null,
     ) {
         private var panelBinding: RuntimeBinding? = null
+        private val settingsDocument = SettingsVariableDocument()
+
+        internal fun navigation(url: String) {
+            settingsDocument.navigate(!panel && url.substringBefore('?').substringBefore('#') ==
+                BASE_URL + "extension-settings.html")
+        }
+
+        @JavascriptInterface
+        fun settingsVariableKey(): String =
+            if (host != null && host === webView && !panel) settingsDocument.key else ""
+
+        @JavascriptInterface
+        fun closeSettingsVariables(key: String) = settingsDocument.close(key)
+
 
         private fun accepts(source: RuntimeBinding, port: TavernMessagePort): Boolean {
-            if (source !== binding || port !== messagePort || source.chatId != port.chat || host == null) return false
+            if (settingsDocument.settings || source !== binding || port !== messagePort || source.chatId != port.chat || host == null) return false
             if (!panel) return host === webView
             if (auxWebViews[host] != "panel") return false
             if (panelBinding == null) panelBinding = source
@@ -3062,11 +3078,11 @@ object TavernRuntimeManager {
         fun getVersion(): String = TAVERN_ST_COMPAT_VERSION
 
         @JavascriptInterface
-        fun getActiveConversationId(): String = activeConversationId ?: ""
+        fun getActiveConversationId(): String = if (settingsDocument.settings) "" else activeConversationId ?: ""
 
         /** JSR `getChatMessages` 的底层数据：消息数组 [ {name, is_user, is_system, mes, variables, swipe_id} ]。 */
         @JavascriptInterface
-        fun getChatJson(): String = chatJsonSupplier?.invoke() ?: "[]"
+        fun getChatJson(): String = if (settingsDocument.settings) "[]" else chatJsonSupplier?.invoke() ?: "[]"
 
         /** 当前助手卡内 tavern_helper（scripts / variables），JSR 卡脚本语义。 */
         @JavascriptInterface
@@ -3115,6 +3131,7 @@ object TavernRuntimeManager {
 
         @JavascriptInterface
         fun openTavernEvents(generation: String): String {
+            if (settingsDocument.settings) return ""
             val inbox = TavernEvents.host ?: return ""
             if (host == null || host !== webView || panel || generation != getRuntimeGeneration()) return ""
             val snapshot = binding
@@ -3217,13 +3234,18 @@ object TavernRuntimeManager {
         private fun variableAccess(key: String): (String) -> Boolean {
             val source = binding
             return { chat ->
-                source === binding && chat.isNotBlank() && source.chatId == chat && key.isNotEmpty() &&
+                !settingsDocument.settings && source === binding && chat.isNotBlank() && source.chatId == chat && key.isNotEmpty() &&
                     if (panel) key == panelVariableKey() else hooks(key)?.injections?.chat == chat
             }
         }
 
         @JavascriptInterface
         fun variableRequest(key: String, type: String, request: String): String = runCatching {
+            if (settingsDocument.settings) {
+                return@runCatching TavernVariableStore.request(null, type, request) {
+                    host != null && host === webView && settingsDocument.accepts(key)
+                }
+            }
             val chat = checkNotNull(binding.chatId)
             val valid = variableAccess(key)
             TavernVariableStore.request(chat, type, request) { valid(chat) }
@@ -3552,6 +3574,7 @@ object TavernRuntimeManager {
 
         /** 轻量变量宏（getvar/getglobalvar/setvar）——第一版在 JS 侧做，Kotlin 提供数据。 */
         private fun readableChat(): String? = when {
+            settingsDocument.settings -> null
             panel -> panelOwner?.chatId?.takeIf { panelVariableKey().isNotEmpty() }
             host != null && host === webView -> binding.chatId
             else -> null

@@ -206,10 +206,10 @@ internal open class VariableStorage(
         }
     }
 
-    fun request(chat: String, type: String, request: String, valid: () -> Boolean): String {
-        check(valid() && chat.isNotBlank())
+    fun request(chat: String?, type: String, request: String, valid: () -> Boolean): String {
+        check(valid())
         val scope = when (type) {
-            "chat" -> chat
+            "chat" -> checkNotNull(chat).also { require(it.isNotBlank()) }
             "global" -> null
             else -> error("Unknown variable scope")
         }
@@ -476,4 +476,25 @@ private fun atomicWrite(target: File, content: String) {
     } finally {
         tmp.delete()
     }
+}
+
+// Only the host's top-level navigation may issue a settings capability.
+// Keep the chat restriction after pagehide until the next navigation.
+internal class SettingsVariableDocument {
+    @Volatile var settings = false
+        private set
+    @Volatile var key = ""
+        private set
+
+    @Synchronized fun navigate(isSettings: Boolean) {
+        key = ""
+        settings = isSettings
+        if (isSettings) key = java.util.UUID.randomUUID().toString()
+    }
+
+    @Synchronized fun close(token: String) {
+        if (token == key) key = ""
+    }
+
+    fun accepts(token: String) = token.isNotEmpty() && token == key
 }

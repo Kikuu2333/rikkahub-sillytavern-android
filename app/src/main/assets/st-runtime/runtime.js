@@ -2161,11 +2161,11 @@ function guardVariableContext(valid) {
         return Object.fromEntries(Object.entries(scope).map(([name, fn]) => [name, (...args) => { check(); return fn(...args); }]));
     }
     const context = guard(stCtx);
-    return { context, guard };
+    return { context, guard, check };
 }
 window.__rikkaGuardContext = (w, valid) => {
     const original = w.SillyTavern || window.SillyTavern;
-    const { guard } = guardVariableContext(valid);
+    const { guard, check } = guardVariableContext(valid);
     Object.defineProperty(w, 'SillyTavern', { configurable: true, value: guard(original) });
     // st-compat modules imported directly by a frame also use this guarded port.
     const port = variablePort();
@@ -5833,6 +5833,9 @@ function installUniversalFloatingAndTtsBridge() {
     // 3. 为全部五大扩展提供 100% 可读、直接读写 extension_settings 并即时持久化的交互式控制面板。
     if (window.__RIKKA_EXT_SETTINGS_MODE__) {
         console.log(`${LOG_PREFIX} booting in EXT SETTINGS mode ...`);
+        const settingsKey = callBridge('settingsVariableKey');
+        let active = true;
+        if (settingsKey) bindVariables(settingsKey, () => active && callBridge('settingsVariableKey') === settingsKey);
         const extFolder = new URLSearchParams(location.search).get('ext') || '';
         const extAlias = normalizeExtFolderAliasJs(extFolder);
 
@@ -5854,7 +5857,10 @@ function installUniversalFloatingAndTtsBridge() {
             } catch (_e) { /* noop */ }
         };
         window.addEventListener('pagehide', () => {
-            try { window.__rikkaCleanupExtSettings(); } catch (_e) { /* noop */ }
+            try { window.__rikkaCleanupExtSettings(); } finally {
+                active = false;
+                if (settingsKey) callBridge('closeSettingsVariables', settingsKey);
+            }
         });
 
         try {

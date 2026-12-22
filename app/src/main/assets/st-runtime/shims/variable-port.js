@@ -73,38 +73,79 @@ export function createVariablePort(bridge, key, current) {
         return result && typeof result.then === 'function' ? result.then(finish) : finish(result);
     }
 
-    // ST extensions edit a mutable object directly, then call save*Debounced.
-    // Pin the original revision while dirty. Refresh clean views on every
-    // access. Never submit a detached view as an unconditional replacement.
+    // A clean read may advance while an extension still holds an earlier
+    // reference. On mutation select the actual writer and its original revision.
     function mirror(type, parent, name) {
-        let base, draft;
-        const changed = () => base && JSON.stringify(draft) !== JSON.stringify(sources.get(base).snap.values);
-        function refresh() {
-            if (!changed()) {
-                const next = read(type);
-                if (!base || sources.get(next).snap.version !== sources.get(base).snap.version) base = draft = next;
+        let latest, writer;
+        function view(raw, source) {
+            const entry = { raw, source };
+            const proxies = new WeakMap();
+            function wrap(target, attached) {
+                if (!target || typeof target !== 'object') return target;
+                if (proxies.has(target)) return proxies.get(target);
+                function touch() {
+                    if (!current() || entry.invalid || !attached()) throw Error('Expired variable reference');
+                    if (writer && writer !== entry) throw Error('Concurrent variable drafts: save first');
+                    writer = entry;
+                }
+                const proxy = new Proxy(target, {
+                    get(obj, prop) {
+                        const child = obj[prop];
+                        return own(obj, prop) ? wrap(child, () => attached() && obj[prop] === child) : child;
+                    },
+                    set(obj, prop, value) { touch(); return Reflect.set(obj, prop, value); },
+                    deleteProperty(obj, prop) { touch(); return Reflect.deleteProperty(obj, prop); },
+                    defineProperty(obj, prop, desc) { touch(); return Reflect.defineProperty(obj, prop, desc); },
+                });
+                proxies.set(target, proxy);
+                return proxy;
             }
-            return draft;
+            entry.proxy = wrap(raw, () => true);
+            sources.set(entry.proxy, source);
+            return entry;
+        }
+        function refresh() {
+            if (writer) return writer.proxy;
+            const next = read(type);
+            const source = sources.get(next);
+            if (!latest || source.snap.version !== latest.source.snap.version) latest = view(next, source);
+            return latest.proxy;
         }
         Object.defineProperty(parent, name, {
             configurable: true, enumerable: true, get: refresh,
             set(value) {
-                if (!base) refresh();
-                const source = sources.get(value);
-                if (source && (source.port !== port || source.type !== type)) throw Error('Expired variable source');
-                if (source) base = value;
-                draft = object(value);
+                const previous = refresh();
+                if (value === previous) return;
+                const source = sources.get(value) || sources.get(previous);
+                if (source.port !== port || source.type !== type) throw Error('Expired variable source');
+                if (writer) writer.invalid = true;
+                writer = view(object(clone(value)), source);
             },
         });
         return () => {
-            if (!changed()) return;
+            if (!writer) return;
+            const entry = writer;
             try {
-                commit(type, draft, base);
-                base = draft;
-                if (changed()) base = draft = undefined;
+                const snap = commit(type, entry.proxy, entry.proxy);
+                // Rebase only changed keys. Unchanged descendants keep identity.
+                const raw = entry.raw;
+                for (const key of Object.keys(raw)) if (!own(snap.values, key)) delete raw[key];
+                for (const [key, value] of Object.entries(snap.values)) {
+                    if (!own(raw, key) || JSON.stringify(raw[key]) !== JSON.stringify(value)) {
+                        Object.defineProperty(raw, key, {
+                            value: clone(value), writable: true, configurable: true, enumerable: true,
+                        });
+                    }
+                }
+                entry.source = { ...entry.source, snap };
+                sources.set(entry.proxy, entry.source);
+                latest = entry;
             } catch (error) {
-                base = draft = undefined;
+                entry.invalid = true;
+                latest = undefined;
                 throw error;
+            } finally {
+                writer = undefined;
             }
         };
     }

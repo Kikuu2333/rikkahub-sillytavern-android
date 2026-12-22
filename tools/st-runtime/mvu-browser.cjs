@@ -65,6 +65,7 @@ async function run(page, jvm) {
             RikkaBridge.takeTavernEvent = key => rpc('take', key);
         }
     }, before);
+    if (process.argv.includes('--f07-settings')) return require('./f07/browser.cjs').settings(page);
     if (surface) return require('./f07/browser.cjs')(page, true);
     if (process.argv.includes('--f07-panel')) return require('./f07/browser.cjs').panel(page);
     await page.goto(origin + '/st-runtime/index.html');

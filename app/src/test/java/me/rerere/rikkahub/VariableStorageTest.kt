@@ -115,6 +115,25 @@ class VariableStorageTest {
         assertTrue(store.getChat("B").isEmpty() && store.getChat("C").isEmpty())
     }
 
+    @Test fun corruptFileBlocksEvenValidPendingRestore() {
+        val snapshot = open().backup()
+        val pending = File(dir.root, "variable-restore.json")
+        val packet = """{"id":"retry","data":$snapshot}"""
+        pending.writeText(packet)
+        val broken = v1.dropLast(1)
+        file.writeText(broken)
+        assertThrows(Exception::class.java) { open() }
+        assertEquals(broken, file.readText())
+        assertEquals(packet, pending.readText())
+        // Simulate a verified, intact copy of this same installation.
+        file.writeText(v1)
+        val recovered = open()
+        assertEquals(snapshot, recovered.backup())
+        assertTrue(recovered.flushNow())
+        for (key in listOf("scoped", "messageVars")) assertEquals(parse(v1)[key], disk()[key])
+        assertFalse(pending.exists())
+    }
+
     @Test fun failedMigrationAndRetry() {
         file.writeText(v1)
         var fail = true
