@@ -92,6 +92,11 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
+import me.rerere.rikkahub.data.model.getAssistantOf
+import me.rerere.rikkahub.data.st.runtime.listCardScripts
+import me.rerere.rikkahub.data.st.runtime.listGlobalScripts
+import me.rerere.rikkahub.data.st.runtime.listPresetScriptBuckets
+import me.rerere.rikkahub.utils.l10n
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
@@ -187,6 +192,13 @@ fun ChatDrawerContent(
 
     // Menu popup 状态
     var showMenuPopup by remember { mutableStateOf(false) }
+    var showVariables by remember(current.id) { mutableStateOf(false) }
+    if (showVariables) {
+        val scopes = remember(settings, current.assistantId, current.config, current.modeInjectionIds) {
+            variableScopes(settings, current)
+        }
+        VariableViewer(current.id, vm.conversation, scopes) { showVariables = false }
+    }
 
     val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
     var updateChecksEnabled by remember(updateCheckDisabledUntil) {
@@ -507,6 +519,14 @@ fun ChatDrawerContent(
                                     val contentId = WebViewContentCache.store(context.cacheDir, html)
                                     navController.navigate(Screen.WebView(contentId = contentId))
                                 }
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(l10n("查看变量", "View variables")) },
+                            leadingIcon = { Icon(HugeIcons.Search01, null) },
+                            onClick = {
+                                showMenuPopup = false
+                                showVariables = true
                             }
                         )
                         DropdownMenuItem(
@@ -1236,5 +1256,32 @@ private fun DrawerActions(
             )
         }
         // 清爽简洁模式：隐藏情侣空间/生活空间等娱乐功能入口
+    }
+}
+
+// Match explicit variable-shims.js keys only. The shared char:0 and default
+// buckets have no reliable owner. Never enumerate stored chats or scope keys.
+private fun variableScopes(settings: Settings, current: Conversation): Map<String, String> = buildMap {
+    put("chat", l10n("当前聊天", "Chat"))
+    put("global", l10n("全局", "Global"))
+    put("message", l10n("楼层变量", "Message"))
+    val assistant = settings.getAssistantOf(current)
+    if (assistant.id != current.assistantId) return@buildMap
+    put("char:${assistant.id}", l10n("角色", "Character") + " · " + assistant.name)
+    val groups = settings.modeInjections.filter { it.enabled && it.id in assistant.modeInjectionIds }
+        .mapNotNull { it.presetGroup?.trim() }.filter { it.isNotEmpty() && it != "default" }.toSet()
+    val config = settings.huadengSettings
+    val buckets = listPresetScriptBuckets(config.tavernPresetScripts)
+    val scripts = buildList {
+        addAll(listCardScripts(assistant))
+        if (config.tavernGlobalScriptsEnabled) addAll(listGlobalScripts(config.tavernGlobalScripts))
+        groups.forEach { addAll(buckets[it].orEmpty()) }
+    }
+    groups.forEach { put("preset:$it", l10n("预设", "Preset") + " · " + it) }
+    for (script in scripts) {
+        val id = script.id.trim()
+        if (script.enabled && id.isNotEmpty() && id != "default") {
+            put("script:$id", l10n("脚本", "Script") + " · " + script.name.ifBlank { id })
+        }
     }
 }
