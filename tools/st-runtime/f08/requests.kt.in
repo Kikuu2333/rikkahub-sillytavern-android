@@ -1,0 +1,80 @@
+package fixture
+
+import android.content.Context
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.util.concurrent.LinkedBlockingQueue
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.flow.*
+import me.rerere.rikkahub.data.ai.*
+import me.rerere.rikkahub.data.repository.*
+import me.rerere.rikkahub.plugin.provider.PluginToolProvider
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import me.rerere.ai.provider.*
+import me.rerere.ai.provider.providers.openai.ChatCompletionsAPI
+import me.rerere.ai.ui.*
+import me.rerere.ai.util.KeyRoulette
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore as vars
+import okhttp3.OkHttpClient
+
+import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
+import me.rerere.rikkahub.data.st.regex.*
+
+import me.rerere.rikkahub.ui.components.richtext.*
+import me.rerere.ai.core.MessageRole
+
+fun main(args:Array<String>) = runBlocking {
+    vars.initialize(File(args[0],"f08.json"),emptyMap(),emptyMap())
+    val chat=Uuid.random()
+    SettingsStore.fixture=SettingsStore(Settings())
+    val bodies=LinkedBlockingQueue<String>()
+    val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+    val response=java.util.concurrent.atomic.AtomicReference("A")
+    server.createContext("/chat/completions") { exchange ->
+        val request=exchange.requestBody.bufferedReader().readText()
+        bodies.add(request)
+        val stream=Json.parseToJsonElement(request).jsonObject["stream"]?.jsonPrimitive?.boolean == true
+        val reply=response.get()
+        val bytes=if(stream) {
+            exchange.responseHeaders.add("Content-Type","text/event-stream")
+            (reply.chunked(3).joinToString("") {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":${JsonPrimitive(it)}}}]}\n\n"
+            }+"data: [DONE]\n\n").toByteArray()
+        } else {
+            exchange.responseHeaders.add("Content-Type","application/json")
+            """{"choices":[{"message":{"role":"assistant","content":${JsonPrimitive(reply)}}}]}""".toByteArray()
+        }
+        exchange.sendResponseHeaders(200,bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+    server.start()
+    val client=OkHttpClient.Builder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
+    try {
+        val api = ChatCompletionsAPI(client, KeyRoulette.default())
+        suspend fun wire(messages:List<UIMessage>): List<String> {
+            api.generateText(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1:${server.address.port}",apiKey="fixture"),
+                messages,TextGenerationParams(Model(modelId="probe")))
+            val body = Json.parseToJsonElement(bodies.remove()).jsonObject.getValue("messages").jsonArray
+            return body.map { row ->
+                when (val content = row.jsonObject["content"]) {
+                    is JsonArray -> content.joinToString("\n") { it.jsonObject["text"]?.jsonPrimitive?.content.orEmpty() }
+                    else -> content?.jsonPrimitive?.content.orEmpty()
+                }
+            }
+        }
+        fun rule(display:Boolean=false,prompt:Boolean=false) = """{"scriptName":"dup","placement":[1,2],"findRegex":"/A/g","replaceString":"AA","markdownOnly":$display,"promptOnly":$prompt}"""
+        fun card(json:String)=TavernCharacterData(extensionsRaw="""{"regex_scripts":[$json]}""")
+        fun imported(json:String)=SillyTavernRegexImporter.parse(json).single()
+        // PIPELINE
+    } finally {
+        server.stop(0)
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+}

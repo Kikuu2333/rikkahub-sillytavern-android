@@ -11,7 +11,8 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
-import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.st.regex.RegexStage
+import me.rerere.rikkahub.data.st.macro.MacroVariableStore
 import me.rerere.rikkahub.data.st.macro.DynamicMacro
 import me.rerere.rikkahub.data.st.macro.MacroDefinitions
 import me.rerere.rikkahub.data.st.macro.MacroEngine
@@ -298,7 +299,7 @@ internal object StRegexTextCache {
             scripts = scripts,
             assistantId = assistant?.id?.toString(),
             assistantName = assistant?.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant?.name,
-            assistantRegexes = assistant?.regexes.orEmpty(),
+            assistantRegexes = assistant?.effectiveRegexes.orEmpty(),
             scope = scope,
             placement = placement,
             depth = effectiveDepth,
@@ -343,6 +344,16 @@ private val macroDefsInitialized: Boolean by lazy {
     true
 }
 
+// A display cache miss or the formatter's second pass must never publish a macro write.
+private class DisplayReads(private val source: MacroVariableStore) : MacroVariableStore by source {
+    override fun set(name: String, value: String) = Unit
+    override fun del(name: String) = Unit
+    override fun add(name: String, value: String) = Unit
+    override fun setAtKey(name: String, key: String, value: String) = Unit
+    override fun inc(name: String) = source.get(name).orEmpty()
+    override fun dec(name: String) = source.get(name).orEmpty()
+}
+
 private fun buildMacroSubstitutor(
     charName: String,
     effectiveUser: String,
@@ -354,9 +365,9 @@ private fun buildMacroSubstitutor(
     } else {
         var out = s
         if (charName.isNotEmpty()) {
-            out = CHAR_MACRO_REGEX.replace(out, charName)
+            out = CHAR_MACRO_REGEX.replace(out) { charName }
         }
-        out = USER_MACRO_REGEX.replace(out, effectiveUser)
+        out = USER_MACRO_REGEX.replace(out) { effectiveUser }
         out = GETVAR_MACRO_REGEX.replace(out) { m ->
             val varKey = m.groupValues[1].trim()
             conversationId?.let { TavernVariableStore.macroGet(it, varKey) }.orEmpty()
@@ -398,8 +409,8 @@ private fun buildMacroSubstitutor(
                         alternateGreetings = tav?.alternateGreetings.orEmpty(),
                     ),
                     variables = VariableStores(
-                        local = TavernVariableStore.local(conversationId),
-                        global = TavernVariableStore.globals(),
+                        local = DisplayReads(TavernVariableStore.local(conversationId)),
+                        global = DisplayReads(TavernVariableStore.globals()),
                     ),
                     dynamicMacros = dyn,
                     outlets = StWorldInfoOutlets.snapshot(conversationId),
@@ -526,13 +537,11 @@ internal fun computePureKotlinRegexedText(
         ?: ""
     val effectiveUser = userName?.takeIf { it.isNotBlank() } ?: "User"
     val sub = buildMacroSubstitutor(charName, effectiveUser, conversationId, assistant)
-    val afterAssistantRegex = sub(text.replaceRegexes(assistant = assistant, scope = scope, visual = true))
     val regexed = RegexScriptEngine.getRegexedString(
-        rawString = afterAssistantRegex,
+        rawString = sub(text),
         scripts = scripts,
         placement = placement,
-        isMarkdown = true,
-        isPrompt = false,
+        stage = RegexStage.DISPLAY,
         depth = depth,
         substitute = sub,
     )
@@ -574,13 +583,11 @@ internal fun computeStRegexedText(
     } else {
         text
     }
-    val afterAssistantRegex = sub(beforeRegexText.replaceRegexes(assistant = assistant, scope = scope, visual = true))
     val regexed = RegexScriptEngine.getRegexedString(
-        rawString = afterAssistantRegex,
+        rawString = sub(beforeRegexText),
         scripts = scripts,
         placement = placement,
-        isMarkdown = true,
-        isPrompt = false,
+        stage = RegexStage.DISPLAY,
         depth = depth,
         substitute = sub,
     )
@@ -636,13 +643,11 @@ internal suspend fun computeStRegexedTextAsync(
     } else {
         cleanedText
     }
-    val afterAssistantRegex = sub(beforeRegexText.replaceRegexes(assistant = assistant, scope = scope, visual = true))
     val regexed = RegexScriptEngine.getRegexedString(
-        rawString = afterAssistantRegex,
+        rawString = sub(beforeRegexText),
         scripts = scripts,
         placement = placement,
-        isMarkdown = true,
-        isPrompt = false,
+        stage = RegexStage.DISPLAY,
         depth = depth,
         substitute = sub,
     )

@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.ai.transformers.MessageRegexes
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexStage
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -300,7 +304,8 @@ fun GroupChatPage(groupId: String) {
                     context = context,
                     settings = settings,
                     assistant = m,
-                    text = chosen,
+                    text = MessageRegexes(settings, m, emptySet(), existingId)
+                        .apply(chosen, RegexPlacement.AI_OUTPUT, RegexStage.PERSIST),
                 )
                 val node = UIMessage.assistant(processed).toMessageNode()
                 node to m.id

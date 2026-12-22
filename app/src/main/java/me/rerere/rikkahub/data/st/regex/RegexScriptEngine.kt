@@ -724,8 +724,7 @@ object RegexScriptEngine {
         rawString: String,
         scripts: List<RegexScript>,
         placement: Int,
-        isMarkdown: Boolean = false,
-        isPrompt: Boolean = false,
+        stage: RegexStage,
         isEdit: Boolean = false,
         depth: Int? = null,
         substitute: (String) -> String = { it },
@@ -733,10 +732,7 @@ object RegexScriptEngine {
         if (rawString.isEmpty()) return rawString
         var finalString = rawString
         for (script in scripts) {
-            val applies = (script.markdownOnly && isMarkdown) ||
-                (script.promptOnly && isPrompt) ||
-                (!script.markdownOnly && !script.promptOnly)
-            if (!applies) continue
+            if (script.disabled || !stage.accepts(script.markdownOnly, script.promptOnly)) continue
             if (isEdit && !script.runOnEdit) continue
             if (depth != null) {
                 val min = script.minDepth
@@ -745,7 +741,13 @@ object RegexScriptEngine {
                 if (max != null && max >= 0 && depth > max) continue
             }
             if (placement !in script.placement) continue
-            finalString = runRegexScript(script, finalString, substitute)
+            val native = script.nativeRule
+            finalString = if (native != null) {
+                val replaced = me.rerere.rikkahub.data.model.replaceWithRegex(finalString, native)
+                if (stage == RegexStage.DISPLAY && replaced != finalString) substitute(replaced) else replaced
+            } else {
+                runRegexScript(script, finalString, substitute)
+            }
         }
         return finalString
     }
@@ -770,22 +772,4 @@ object RegexScriptEngine {
         }
         return sb.toString()
     }
-}
-
-fun String.getStRegexed(
-    scripts: List<RegexScript>,
-    placement: Int,
-    isMarkdown: Boolean = false,
-    isPrompt: Boolean = false,
-    depth: Int? = null,
-): String {
-    if (scripts.isEmpty()) return this
-    return RegexScriptEngine.getRegexedString(
-        rawString = this,
-        scripts = scripts,
-        placement = placement,
-        isMarkdown = isMarkdown,
-        isPrompt = isPrompt,
-        depth = depth,
-    )
 }

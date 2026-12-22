@@ -21,7 +21,7 @@ import kotlinx.serialization.*
 import kotlinx.serialization.json.*
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.*
-'''+lines(data/'model/AuthorNotePosition.kt',18,22)+lines(model,559,900))
+'''+lines(data/'model/AuthorNotePosition.kt',18,22)+('@Serializable\nenum class InjectionPosition'+model.read_text().split('@Serializable\nenum class InjectionPosition',1)[1].split('fun getTriggeredInjections',1)[0].rsplit('/**',1)[0]))
 t=data/'ai/transformers/PromptInjectionTransformer.kt'
 put('Scan.kt','''package fixture
 import me.rerere.ai.core.MessageRole
@@ -75,7 +75,7 @@ internal class Turns(val book:Lorebook) {
         val fingerprint=book.hashCode()
 """+between(t,'        val key = "${ctx.assistant.id}:','        val fingerprint = injectionFingerprint')+
     between(t,'        // A scan-only','        // 激活集合已冻结')+
-    between(t,'        val anchors = java.util.concurrent.ConcurrentHashMap','            assistant = ctx.assistant,')+"""
+    between(t,'        val anchors = java.util.concurrent.ConcurrentHashMap','        val regexes = ctx.messageRegexes') + '        val result = transformMessages(\n            messages = messages,\n'+"""
             assistant=actor,modeInjections=emptyList(),lorebooks=listOf(book),
             worldInfoDepth=1,worldInfoRecursive=true,
 """+between(t,'            activeStickyEntries = stickyTracker','            authorNotePosition = ctx.settings')+
@@ -96,7 +96,8 @@ class Host(val activeConversationId:String?, val nativeInjections:Boolean=true){
     fun unavailable(cmd:String):String=error(cmd)
 '''+
     between(x,'        override fun injectPrompt(', '        override fun dupeChar(').replace('override fun','fun')+
-    lines(sl,998,1005)+lines(sl,1025,1026)+'''
+    between(sl,'    private fun resolveRest(', '    private inline fun insertCmd(')+
+    between(sl,'    private fun isTrueBoolean(', '    /** 官方 isFalseBoolean')+'''
     fun execute(line:String):String {
         val host=this
         val seg=StSlashParser.parse(line).single()
@@ -104,7 +105,7 @@ class Host(val activeConversationId:String?, val nativeInjections:Boolean=true){
         val pipe=""
         val isFirst=true
         return when(seg.command){
-'''+lines(sl,640,662)+'''
+'''+between(sl,'        "inject" -> {','        // ———— 消息删除')+'''
         else->error(line)
         }
     }

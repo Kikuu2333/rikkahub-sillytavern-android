@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.ai.transformers.MessageRegexes
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexStage
+
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.net.Uri
 import me.rerere.ai.provider.ModelAbility
@@ -318,8 +322,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 scope.launch {
                     // 开场白里的宏（{{user}} 等）在此替换，避免界面显示原文
                     val processed = assistant?.let {
+                        val stored = MessageRegexes(setting, it, conversation.modeInjectionIds, conversation.id)
+                            .apply(greeting, RegexPlacement.AI_OUTPUT, RegexStage.PERSIST)
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
-                            .substituteGreetingMacros(context, setting, it, greeting, conversation.id)
+                            .substituteGreetingMacros(context, setting, it, stored, conversation.id)
                     } ?: greeting
                     if (node != null && swipe != null) {
                         vm.selectGreeting(node.id, swipe.id, processed)
@@ -638,29 +644,38 @@ private fun ChatPageContent(
     var webEditText by remember { mutableStateOf("") }
     var webScrollToMessageId by remember { mutableStateOf<String?>(null) }
 
-    // WebView 模式下的展示用消息：与原生渲染同一套展示层转换
-    var displayMessages by remember { mutableStateOf(conversation.currentMessages) }
-    LaunchedEffect(conversation.currentMessages, frontendCardPreferredNow, loadingJob != null) {
-        displayMessages = conversation.currentMessages
-        displayMessages = if (!frontendCardPreferredNow) {
-            conversation.currentMessages
-        } else {
-            runCatching {
-                conversation.currentMessages.visualTransforms(
-                    transformers = listOf(
-                        me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer,
-                        me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer,
-                    ) + if (loadingJob == null) listOf(
-                        me.rerere.rikkahub.data.ai.transformers.RegexVisualTransformer,
-                    ) else emptyList(),
-                    context = context,
-                    model = currentChatModel ?: me.rerere.ai.provider.Model(),
-                    assistant = setting.getAssistantOf(conversation),
-                    settings = setting,
-                    conversationId = conversation.id,
-                )
-            }.getOrDefault(conversation.currentMessages)
-        }
+    // Keep completed bubbles formatted while the current assistant streams. An empty
+    // tail keeps its depth slot without rerunning history regexes for each delta.
+    val rawRows = conversation.currentMessages
+    val preview = rawRows.lastOrNull()?.takeIf {
+        loadingJob != null && it.role == me.rerere.ai.core.MessageRole.ASSISTANT
+    }
+    val stableRows = if (preview == null) rawRows else rawRows.dropLast(1) + preview.copy(
+        parts = emptyList(), usage = null, finishedAt = null,
+    )
+    var formatted by remember(conversation.id) { mutableStateOf(rawRows) }
+    LaunchedEffect(stableRows, frontendCardPreferredNow, setting, chatAssistant, conversation.modeInjectionIds, conversation.id) {
+        if (!frontendCardPreferredNow) return@LaunchedEffect
+        formatted = runCatching {
+            stableRows.visualTransforms(
+                transformers = listOf(
+                    me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer,
+                    me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer,
+                    me.rerere.rikkahub.data.ai.transformers.RegexVisualTransformer,
+                ),
+                context = context,
+                model = currentChatModel ?: me.rerere.ai.provider.Model(),
+                assistant = chatAssistant,
+                settings = setting,
+                conversationId = conversation.id,
+                conversationModeInjectionIds = conversation.modeInjectionIds,
+            )
+        }.getOrDefault(stableRows)
+    }
+    val displayMessages = when {
+        formatted.lastOrNull()?.id != rawRows.lastOrNull()?.id -> rawRows
+        preview != null -> formatted.dropLast(1) + preview
+        else -> formatted
     }
 
     // 压缩后页面只展示检查点及其后的消息，旧记录由摘要替代

@@ -18,7 +18,7 @@ import kotlinx.serialization.json.put
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
-import me.rerere.rikkahub.data.model.AssistantAffectScope
+import me.rerere.rikkahub.data.datastore.toRegexScriptJson
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.RegexGroup
 import me.rerere.rikkahub.data.model.RegexGroupSource
@@ -358,30 +358,7 @@ private const val ST_SETTINGS_REGEX_GROUP = "SillyTavern settings"
 
 /** 宿主正则 → ST RegexScriptData 形状（round-trip 单测/回读用）。 */
 private fun stRegexArray(regexes: List<AssistantRegex>): JsonArray = buildJsonArray {
-    regexes.forEach { regex ->
-        add(
-            buildJsonObject {
-                put("id", regex.id.toString())
-                put("scriptName", regex.name)
-                put("findRegex", regex.findRegex)
-                put("replaceString", regex.replaceString)
-                put("trimStrings", buildJsonArray { })
-                put(
-                    "placement",
-                    buildJsonArray {
-                        if (AssistantAffectScope.USER in regex.affectingScope) add(JsonPrimitive(1))
-                        if (AssistantAffectScope.ASSISTANT in regex.affectingScope) add(JsonPrimitive(2))
-                    },
-                )
-                put("disabled", !regex.enabled)
-                put("markdownOnly", regex.visualOnly)
-                put("promptOnly", regex.promptOnly)
-                put("substituteRegex", 0)
-                put("minDepth", regex.minDepth)
-                put("maxDepth", regex.maxDepth)
-            },
-        )
-    }
+    regexes.forEach { add(it.toRegexScriptJson()) }
 }
 
 /**

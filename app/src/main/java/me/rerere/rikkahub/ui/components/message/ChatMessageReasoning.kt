@@ -43,10 +43,10 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Idea01
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.datastore.allRegexesOf
-import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.AssistantAffectScope
-import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.st.regex.RegexScript
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexScriptEngine
+import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkahub.ui.context.LocalSettings
@@ -124,24 +124,17 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
 @Composable
 private fun ReasoningContent(
     reasoning: UIMessagePart.Reasoning,
-    assistant: Assistant?,
+    scripts: List<RegexScript>,
+    depth: Int,
     expandState: ReasoningCardState,
     scrollState: ScrollState,
     fadeHeight: Float,
     loading: Boolean,
 ) {
-    val reasoningRegexes = LocalSettings.current.allRegexesOf(assistant)
-    // 流式期间不跑正则：每个 chunk 都全量替换会拖慢重组，生成结束后再处理一次
-    val displayReasoning = remember(reasoning.reasoning, reasoningRegexes, loading) {
-        if (loading) {
-            reasoning.reasoning
-        } else {
-            reasoning.reasoning.replaceRegexes(
-                regexes = reasoningRegexes,
-                scope = AssistantAffectScope.ASSISTANT,
-                visual = true,
-            )
-        }
+    val displayReasoning = remember(reasoning.reasoning, scripts, depth, loading) {
+        if (loading) reasoning.reasoning else RegexScriptEngine.getRegexedString(
+            reasoning.reasoning, scripts, RegexPlacement.REASONING, RegexStage.DISPLAY, depth = depth,
+        )
     }
     val isPreview = expandState == ReasoningCardState.Preview
     val fontSizeRatio = LocalSettings.current.displaySetting.fontSizeRatio
@@ -208,7 +201,8 @@ private fun ReasoningContent(
 fun ChainOfThoughtScope.ChatMessageReasoningStep(
     reasoning: UIMessagePart.Reasoning,
     model: Model?,
-    assistant: Assistant?,
+    scripts: List<RegexScript>,
+    depth: Int,
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
 ) {
@@ -258,7 +252,8 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
         content = {
             ReasoningContent(
                 reasoning = reasoning,
-                assistant = assistant,
+                scripts = scripts,
+                depth = depth,
                 expandState = state.expandState,
                 scrollState = state.scrollState,
                 fadeHeight = fadeHeight,

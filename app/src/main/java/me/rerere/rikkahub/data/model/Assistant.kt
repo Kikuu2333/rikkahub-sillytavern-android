@@ -17,6 +17,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
+import me.rerere.rikkahub.data.datastore.toRegexScript
+import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.utils.SimpleCache
 import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
@@ -182,15 +184,17 @@ data class AssistantRegex(
     val findRegex: String = "", // 正则表达式
     val replaceString: String = "", // 替换字符串
     val affectingScope: Set<AssistantAffectScope> = setOf(),
-    val visualOnly: Boolean = false, // 仅显示层生效；false = 显示与提示词两层都生效（对齐酒馆 markdownOnly/promptOnly 语义）
-    // 酒馆 promptOnly：只改「发送给 AI」的内容，显示用原文。
-    // 单靠 visualOnly 无法表达三态
-    // 按数组顺序先清掉占位标签，后续注入 HTML 的显示脚本再也匹配不到，
-    // 卡片整体不渲染。默认 false：老数据行为不变。
+    val visualOnly: Boolean = false,
     val promptOnly: Boolean = false,
-    // 官方酒馆深度过滤：1 = 最新一条消息
+    // Legacy native zero means unbounded. Imported ST bounds use -2/-1 for absent min/max.
     val minDepth: Int = 0,
     val maxDepth: Int = 0,
+    val runOnEdit: Boolean = false,
+    // Non-null (including an empty id) identifies an ST import, independently of its editable UUID.
+    val stSourceId: String? = null,
+    val extraPlacements: List<Int> = emptyList(),
+    val trimStrings: List<String> = emptyList(),
+    val substituteRegex: Int = 0,
 )
 
 /** 全局正则分组的来源，决定分组在页面上的归类与是否可删除。 */
@@ -219,8 +223,7 @@ data class RegexGroup(
     val regexes: List<AssistantRegex> = emptyList(),
 )
 
-// 流式输出时每个chunk都会调用replaceRegexes
-// 否则长回复期间会重复编译上万次；编译失败也缓存，避免反复构造异常
+// 缓存编译结果，包含无效表达式，避免每次请求重复构造异常。
 private val regexCache = SimpleCache.builder<String, Result<Regex>>()
     .expireAfterWrite(10, TimeUnit.MINUTES)
     .build()
@@ -255,51 +258,21 @@ private fun compileRegexCached(pattern: String): Regex? {
     return result.getOrNull()
 }
 
+/** Native-only entry for callers without Settings. Chat uses mergeActiveRegexScripts. */
 fun String.replaceRegexes(
     assistant: Assistant?,
     scope: AssistantAffectScope,
-    visual: Boolean = false,
-    depth: Int = 0, // 官方酒馆深度语义：1 = 最新一条消息；0/未知 = 不按深度过滤
-): String = replaceRegexes(assistant?.effectiveRegexes.orEmpty(), scope, visual, depth)
+    stage: RegexStage,
+    depth: Int? = null,
+): String = me.rerere.rikkahub.data.st.regex.RegexScriptEngine.getRegexedString(
+    rawString = this,
+    scripts = assistant?.effectiveRegexes.orEmpty().map { it.toRegexScript() },
+    placement = if (scope == AssistantAffectScope.USER) 1 else 2,
+    stage = stage,
+    depth = depth,
+)
 
-/** 对用户输入的文本应用助手作用于用户消息的正则替换 */
-fun List<UIMessagePart>.replaceUserRegexes(assistant: Assistant): List<UIMessagePart> = map { part ->
-    if (part is UIMessagePart.Text) {
-        part.copy(text = part.text.replaceRegexes(assistant, AssistantAffectScope.USER, visual = false))
-    } else {
-        part
-    }
-}
-
-/** 对一组正则依次应用（角色卡正则 + 全局正则合并后走这里） */
-fun String.replaceRegexes(
-    regexes: List<AssistantRegex>,
-    scope: AssistantAffectScope,
-    visual: Boolean = false,
-    depth: Int = 0,
-): String {
-    if (regexes.isEmpty()) return this
-    return regexes.fold(this) { acc, regex ->
-        val depthOk = depth <= 0 || ((regex.minDepth <= 0 || depth >= regex.minDepth) &&
-            (regex.maxDepth <= 0 || depth <= regex.maxDepth))
-        // 层级语义（对齐官方酒馆 markdownOnly/promptOnly 三态）：
-        //   markdownOnly=true         → 仅显示层
-        // promptOnly=true           → 仅提示词层（显示层必须放
-        //   两者都 false（酒馆默认）    → 两层都生效
-        val layerOk = when {
-            regex.promptOnly -> !visual
-            regex.visualOnly -> visual
-            else -> true
-        }
-        if (regex.enabled && depthOk && layerOk && regex.affectingScope.contains(scope)) {
-            replaceWithRegex(acc, regex)
-        } else {
-            acc
-        }
-    }
-}
-
-// {{match}} 替换结果同样缓存：流式期间每个chunk每条消息都会调用
+// 缓存 {{match}} 替换模板。
 private val matchReplacementCache = SimpleCache.builder<String, String>()
     .expireAfterWrite(10, TimeUnit.MINUTES)
     .build()
@@ -313,7 +286,7 @@ private fun resolveReplacement(replaceString: String): String {
     return replacement
 }
 
-private fun replaceWithRegex(input: String, regex: AssistantRegex): String {
+internal fun replaceWithRegex(input: String, regex: AssistantRegex): String {
     val compiled = compileRegexCached(regex.findRegex)
     val replacement = resolveReplacement(regex.replaceString)
     if (compiled != null) {

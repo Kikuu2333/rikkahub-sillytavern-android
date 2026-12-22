@@ -6,15 +6,16 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
+import me.rerere.rikkahub.data.datastore.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import kotlin.uuid.Uuid
 
-/**
- * 流式期间正则只应用在正在生成的最后一条消息上：
- * 历史消息在 step 结束时已被写回正则结果，逐 chunk 全量重跑既卡顿又会二次替换。
- */
 class RegexStreamingTailTest {
+    private fun List<UIMessage>.finish(assistant: Assistant): List<UIMessage> {
+        val rules = MessageRegexes(Settings(), assistant, emptySet(), null)
+        return rules.finishTail(this, previous = null)
+    }
 
     private fun toolRegex() = AssistantRegex(
         id = Uuid.random(),
@@ -25,7 +26,7 @@ class RegexStreamingTailTest {
     )
 
     @Test
-    fun `streaming tail applies regex to the generating message`() {
+    fun `finished tail applies regex to the generating message`() {
         val assistant = Assistant(name = "a", regexes = listOf(toolRegex()))
         val streaming = listOf(
             UIMessage.user("hi"),
@@ -35,32 +36,32 @@ class RegexStreamingTailTest {
                 parts = listOf(UIMessagePart.Text("let me check <tool>search_web</tool>")),
             ),
         )
-        val applied = streaming.applyStreamingRegexTail(assistant, null)
+        val applied = streaming.finish(assistant)
         assertEquals("let me check 🔧 工具调用中...", applied.last().toText())
         assertEquals("hi", applied[0].toText())
         assertEquals("done", applied[1].toText())
     }
 
     @Test
-    fun `streaming tail keeps already replaced history intact`() {
+    fun `finished tail keeps already replaced history intact`() {
         val assistant = Assistant(name = "a", regexes = listOf(toolRegex()))
         val streaming = listOf(
             UIMessage.user("hi"),
             UIMessage.assistant("already 🔧 工具调用中... done"),
             UIMessage.assistant("<tool>run</tool>"),
         )
-        val applied = streaming.applyStreamingRegexTail(assistant, null)
+        val applied = streaming.finish(assistant)
         assertEquals("already 🔧 工具调用中... done", applied[1].toText())
         assertEquals("🔧 工具调用中...", applied.last().toText())
     }
 
     @Test
-    fun `streaming tail skips when the last message is not assistant`() {
+    fun `finished tail skips when the last message is not assistant`() {
         val assistant = Assistant(name = "a", regexes = listOf(toolRegex()))
         val messages = listOf(
             UIMessage.assistant("earlier <tool>x</tool>"),
             UIMessage.user("ask <tool>y</tool>"),
         )
-        assertEquals(messages, messages.applyStreamingRegexTail(assistant, null))
+        assertEquals(messages, messages.finish(assistant))
     }
 }

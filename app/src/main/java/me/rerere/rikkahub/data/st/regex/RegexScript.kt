@@ -27,6 +27,9 @@ data class RegexScript(
     val maxDepth: Int? = null,
     /** [P1-3] 若来自酒馆预设内嵌正则（extensions.regex_scripts），记录所属预设组名；用户自建/全局导入为 null。 */
     val sourcePresetGroup: String? = null,
+    // Runtime adapter only. Keep Kotlin replacement and lookbehind behaviour for native rules.
+    @kotlinx.serialization.Transient
+    val nativeRule: me.rerere.rikkahub.data.model.AssistantRegex? = null,
 )
 
 /** ST regex_placement（public/scripts/extensions/regex/engine.js） */

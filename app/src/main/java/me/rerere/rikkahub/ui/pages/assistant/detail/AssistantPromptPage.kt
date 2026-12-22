@@ -776,8 +776,7 @@ internal fun AssistantRegexCard(
                                 onUpdate(
                                     regexes.mapIndexed { i, reg ->
                                         if (i == index) {
-                                            // 对齐酒馆：仅显示 / 仅提示词 互斥
-                                            reg.copy(visualOnly = visualOnly, promptOnly = if (visualOnly) false else reg.promptOnly)
+                                            reg.copy(visualOnly = visualOnly)
                                         } else {
                                             reg
                                         }
@@ -798,7 +797,7 @@ internal fun AssistantRegexCard(
                             onUpdate(
                                 regexes.mapIndexed { i, reg ->
                                     if (i == index) {
-                                        reg.copy(promptOnly = promptOnly, visualOnly = if (promptOnly) false else reg.visualOnly)
+                                        reg.copy(promptOnly = promptOnly)
                                     } else {
                                         reg
                                     }

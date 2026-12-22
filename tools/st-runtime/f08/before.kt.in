@@ -1,0 +1,16 @@
+        for (source in listOf("native","raw","global","card")) {
+            val json=rule(prompt=source=="native" || source=="raw")
+            val actor=Assistant(regexes=if (source in listOf("native","card")) listOf(imported(json)) else emptyList(),
+                tavernData=if(source in listOf("raw","card")) card(json) else null)
+            val settings=if(source=="global") Settings(regexGroups=listOf(RegexGroup(regexes=listOf(imported(json))))) else Settings()
+            val ctx=TransformerContext(Context(),Model(),actor,settings,chat)
+            val user=UIMessage.user("A").copy(parts=preprocessUserInputParts(UIMessage.user("A").parts,actor,settings))
+            val rows=RegexOutputTransformer.visualTransform(ctx,listOf(user,UIMessage.assistant("A")))
+            val html=computePureKotlinRegexedText(rows.last().toText(),mergeActiveRegexScripts(settings,actor),actor,AssistantAffectScope.ASSISTANT,2,0)
+            val sent=wire(PlaceholderTransformer.transform(ctx,rows))
+            println("$source stored=${rows.map{it.toText()}} displayAI=$html wire=$sent")
+            if(source=="native") check(sent==listOf("AA","AA") && rows.last().toText()=="AA")
+            if(source=="raw") check(sent==listOf("A","A"))
+            if(source=="global") check(user.toText()=="AAAA")
+        }
+        check(!imported(rule(true,true)).visualOnly)

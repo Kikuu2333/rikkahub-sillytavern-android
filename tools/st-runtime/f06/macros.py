@@ -121,14 +121,25 @@ if not old:
     if '--f07' in sys.argv:
         import runpy
         runpy.run_path(str(here.parent/'f07/fixtures.py'),init_globals=globals())
-        if "--f09" in sys.argv:
-            put("F09.kt",read(here.parent/"f09/requests.kt.in"))
-put('Probe.kt',probe)
+    if "--f09" in sys.argv:
+        put("F09.kt",read(here.parent/"f09/requests.kt.in"))
+if '--f08' in sys.argv:
+    import runpy
+    runpy.run_path(str(here.parent/'f08/fixtures.py'),init_globals=globals())
+else:
+    put('Probe.kt',probe)
 jar=Path(os.environ['F05_OUT'])
 cp=':'.join([str(jar),*map(str,Path(os.environ['F05_LIB']).glob('*.jar'))])
 sp.run(['java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-nowarn',
+        *(['-Xplugin='+os.environ['F05_LIB']+'/kotlin-serialization-compiler-plugin-embeddable-2.4.21.jar'] if '--f08' in sys.argv else []),
         '-Xfriend-paths='+str(jar),'-cp',cp,'-d',out/'probe.jar',*out.glob('*.kt')],check=True)
 run=['java','-cp',f'{out}/probe.jar:{cp}']
+if '--f08' in sys.argv:
+    sp.run(run+['fixture.F08Kt',str(out)],check=True)
+    if "--baseline" not in sys.argv:
+        sp.run(["node",here.parent/"f08/panel.cjs",str(out)],check=True)
+        sp.run(run+["org.junit.runner.JUnitCore",*["me.rerere.rikkahub.data."+name+"Test" for name in ("model.AssistantRegex","model.CardRegexScript","ai.transformers.RegexStreamingTail","ai.transformers.RegexDisplayLayer")]],check=True)
+    sys.exit()
 trace=out/'trace.jsonl'
 sp.run(['node','--test',here/'late.test.mjs'],env=dict(os.environ,F06_TRACE=str(trace),F06_BEFORE=str(int(old))),check=True)
 sp.run(run+['fixture.OwnerKt',trace,str(old).lower()],check=True)
@@ -140,5 +151,5 @@ if '--f07' in sys.argv:
     sp.run(run+['org.junit.runner.JUnitCore','me.rerere.rikkahub.MacroVarSlashOpsTest','me.rerere.rikkahub.VariableStorageTest',
                 'me.rerere.rikkahub.data.st.macro.MacroSubstitutionTest','me.rerere.rikkahub.data.st.script.StSlashParserTest'],check=True)
     sp.run(run+['fixture.CrossKt',str(out),str(here.parent/'f07/cross.mjs')],check=True)
-    if '--f09' in sys.argv:
-        sp.run(run+['fixture.F09Kt',str(out)],check=True)
+if '--f09' in sys.argv:
+    sp.run(run+['fixture.F09Kt',str(out)],check=True)

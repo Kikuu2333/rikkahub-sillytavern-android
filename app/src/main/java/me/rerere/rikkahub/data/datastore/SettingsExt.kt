@@ -89,7 +89,7 @@ fun Settings.getQuickMessagesOfAssistant(assistant: Assistant) =
 
 /** 该消息实际生效的全部正则：角色卡自身的 + 全局（酒馆预设导入的脚本等）。 */
 fun Settings.allRegexesOf(assistant: Assistant?): List<AssistantRegex> =
-    assistant?.regexes.orEmpty() + globalRegexes
+    assistant?.effectiveRegexes.orEmpty() + globalRegexes
 
 /** 当前选中的 TTS 提供商，选中的 ID 已不存在时回退到第一个。 */
 fun Settings.getSelectedTTSProvider(): TTSProviderSetting? {

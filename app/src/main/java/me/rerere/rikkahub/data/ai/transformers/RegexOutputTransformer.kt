@@ -3,85 +3,161 @@ package me.rerere.rikkahub.data.ai.transformers
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.AssistantAffectScope
-import me.rerere.rikkahub.data.model.AssistantRegex
-import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.model.GenerationType
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexScriptEngine
+import me.rerere.rikkahub.data.st.regex.RegexStage
+import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
+import me.rerere.rikkahub.data.st.runtime.isHidden
 import kotlin.uuid.Uuid
-import org.koin.core.component.KoinComponent
 
-// 生成循环每步重跑，带 depth 条件的正则会因为 depth 逐轮变化而翻转判定，故按用户轮冻结
-// key = assistantId:conversationId:lastUserMsgId → (messageId → depth)
-private val depthMemo = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, Int>>()
+internal fun UIMessage.isRegexChatRow() =
+    !isSynthetic && !isContextCheckpoint && (role == MessageRole.USER || role == MessageRole.ASSISTANT)
 
-internal fun List<UIMessage>.replaceRegexesForDisplay(
-    assistant: Assistant,
-    conversationId: Uuid?,
-    visual: Boolean,
-    globalRegexes: List<AssistantRegex> = emptyList(),
-): List<UIMessage> {
-    val regexes = assistant.effectiveRegexes + globalRegexes
-    if (regexes.isEmpty()) return this
-    val lastUserMsgId = lastOrNull { it.role == MessageRole.USER }?.id?.toString()
-    val memo = if (lastUserMsgId != null) {
-        val memoKey = "${assistant.id}:${conversationId ?: "no-conversation"}:$lastUserMsgId"
-        depthMemo.getOrPut(memoKey) {
-            if (depthMemo.size >= 64) depthMemo.clear()
-            java.util.concurrent.ConcurrentHashMap()
-        }
-    } else {
-        null
+/** A hidden row has a display depth but does not increment the next row's depth. */
+internal fun List<UIMessage>.regexDepths(continuing: Boolean = false): Map<Uuid, Int> = buildMap {
+    var depth = if (continuing) -1 else 0
+    for (row in this@regexDepths.asReversed()) {
+        if (!row.isRegexChatRow()) continue
+        put(row.id, depth)
+        if (!row.isHidden) depth++
     }
-    return mapIndexed { index, message ->
-        // 官方深度语义：1 = 最新一条消息
-        val depth = memo?.getOrPut(message.id.toString()) { size - index } ?: (size - index)
-        if (message.role != MessageRole.ASSISTANT) return@mapIndexed message
-        message.copy(
-            parts = message.parts.map { part ->
-                when (part) {
-                    is UIMessagePart.Text -> part.copy(
-                        text = part.text.replaceRegexes(regexes, AssistantAffectScope.ASSISTANT, visual, depth),
-                    )
+}
 
-                    is UIMessagePart.Reasoning -> part.copy(
-                        reasoning = part.reasoning.replaceRegexes(regexes, AssistantAffectScope.ASSISTANT, visual, depth),
-                    )
+internal class MessageRegexes(
+    settings: Settings,
+    assistant: Assistant,
+    modeIds: Set<Uuid>,
+    conversationId: Uuid?,
+) {
+    private val scripts = mergeActiveRegexScripts(settings, assistant, modeIds)
+    val requestFingerprint = scripts.filter { it.promptOnly }.hashCode()
+    private val user = settings.personas.firstOrNull { it.id == settings.activePersonaId }?.name
+        ?: settings.displaySetting.userNickname.ifBlank { "User" }
+    private val character = assistant.tavernData?.nickname?.ifBlank { null } ?: assistant.name
+    private val chatKey = conversationId?.toString()
 
-                    else -> part
+    // Only read substitutions in regex fields. Leave writes for the existing macro stage.
+    private fun substitute(value: String): String {
+        if ("{{" !in value) return value
+        return reads.replace(value) { match ->
+            val key = match.groupValues[2].trim()
+            when (match.groupValues[1].lowercase()) {
+                "user" -> user
+                "char" -> character
+                "getvar" -> chatKey?.let { TavernVariableStore.macroGet(it, key) }.orEmpty()
+                else -> TavernVariableStore.macroGet(null, key).orEmpty()
+            }
+        }
+    }
+
+    fun apply(text: String, placement: Int, stage: RegexStage, depth: Int? = null, edit: Boolean = false) =
+        RegexScriptEngine.getRegexedString(text, scripts, placement, stage, edit, depth, ::substitute)
+
+    fun parts(
+        parts: List<UIMessagePart>,
+        role: MessageRole,
+        stage: RegexStage,
+        depth: Int? = null,
+        edit: Boolean = false,
+        slash: Boolean = false,
+        previous: List<UIMessagePart> = emptyList(),
+    ): List<UIMessagePart> {
+        if (scripts.isEmpty()) return parts
+        val placement = when (role) {
+            MessageRole.USER -> RegexPlacement.USER_INPUT
+            MessageRole.ASSISTANT -> if (slash) RegexPlacement.SLASH_COMMAND else RegexPlacement.AI_OUTPUT
+            else -> return parts
+        }
+        // Streaming appends parts. Non-streaming providers can coalesce the first
+        // delta into the last Text, including a continuation's existing prefill.
+        fun rewrite(value: String, old: String?, target: Int): String {
+            if (old == null) return apply(value, target, stage, depth, edit)
+            if (value == old || !value.startsWith(old)) return value
+            return old + apply(value.substring(old.length), target, stage, depth, edit)
+        }
+        return parts.mapIndexed { index, part ->
+            val old = previous.getOrNull(index)
+            when (part) {
+                is UIMessagePart.Text -> part.copy(text = rewrite(part.text, (old as? UIMessagePart.Text)?.text, placement))
+                is UIMessagePart.Reasoning -> part.copy(reasoning = rewrite(
+                    part.reasoning, (old as? UIMessagePart.Reasoning)?.reasoning, RegexPlacement.REASONING,
+                ))
+                else -> part
+            }
+        }
+    }
+
+    companion object {
+        private val reads = Regex("""\{\{\s*(user|char|getvar|getglobalvar)(?:::(.*?))?\s*\}\}""", RegexOption.IGNORE_CASE)
+    }
+}
+
+internal fun MessageRegexes.finishTail(messages: List<UIMessage>, previous: UIMessage?): List<UIMessage> {
+    val tail = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return messages
+    val old = previous?.takeIf { it.id == tail.id }?.parts.orEmpty()
+    val processed = parts(tail.parts, tail.role, RegexStage.PERSIST, previous = old)
+    return messages.dropLast(1) + tail.copy(parts = processed)
+}
+
+/** generateForAssistant returns text to append. The provider accumulator also contains
+ * the prefill, either in a separate part (stream) or merged with the first delta. */
+internal fun UIMessage.continuationDelta(prefill: UIMessage): String {
+    if (id != prefill.id) return toText()
+    val first = parts.firstOrNull() as? UIMessagePart.Text ?: return ""
+    val prefix = (prefill.parts.singleOrNull() as? UIMessagePart.Text)?.text ?: return ""
+    if (!first.text.startsWith(prefix)) return ""
+    val suffix = first.text.drop(prefix.length)
+    return (listOfNotNull(suffix.takeIf { it.isNotEmpty() }) +
+        parts.drop(1).filterIsInstance<UIMessagePart.Text>().map { it.text }).joinToString("\n")
+}
+
+object RegexOutputTransformer : OutputMessageTransformer {
+    // Previews are published to ConversationSession too. Never feed a preview into the next step.
+    override suspend fun onGenerationFinish(ctx: TransformerContext, messages: List<UIMessage>) =
+        ctx.messageRegexes.finishTail(messages, ctx.previousOutput)
+}
+
+object RegexRequestTransformer : InputMessageTransformer {
+    override suspend fun transform(ctx: TransformerContext, messages: List<UIMessage>): List<UIMessage> {
+        // Only the UUIDs retained by limitContext belong to chat. An assembled
+        // persona, example or extension can itself have a USER or ASSISTANT role.
+        val history = ctx.macroSources
+        val depths = messages.filter { history == null || it.id in history }
+            .regexDepths(ctx.generationType == GenerationType.CONTINUE)
+        val rules = ctx.messageRegexes
+        return messages.map { row ->
+            val depth = depths[row.id] ?: return@map row
+            if (row.isHidden) return@map row
+            val source = history?.get(row.id)
+            val projection = source?.projection
+            val text = row.parts.firstOrNull() as? UIMessagePart.Text
+            if (projection != null && text != null && ctx.generationType == GenerationType.CONTINUE) {
+                val prefix = projection.joinToString("\n") { it.orEmpty() }
+                if (text.text == prefix || text.text.startsWith("$prefix\n")) {
+                    val placement = if (row.role == MessageRole.USER) RegexPlacement.USER_INPUT else RegexPlacement.AI_OUTPUT
+                    val updated = projection.map { it?.let { rules.apply(it, placement, RegexStage.REQUEST, depth) } }
+                    ctx.updateProjection(row.id, MacroSource(source.id, updated))
+                    val rebuilt = updated.joinToString("\n") { it.orEmpty() } + text.text.drop(prefix.length)
+                    val newParts = rules.parts(row.parts.drop(1), row.role, RegexStage.REQUEST, depth)
+                    return@map row.copy(parts = listOf(text.copy(text = rebuilt)) + newParts)
                 }
             }
-        )
+            row.copy(parts = rules.parts(row.parts, row.role, RegexStage.REQUEST, depth))
+        }
     }
 }
 
-// 提示词层：结果会写回会话，markdownOnly 的正则（前端卡 HTML）必须跳过
-
-// 流式期间只处理正在生成的最后一条：历史已被写回正则结果，逐 chunk 全量重跑卡顿且会二次替换
-internal fun List<UIMessage>.applyStreamingRegexTail(
-    assistant: Assistant,
-    conversationId: Uuid?,
-    globalRegexes: List<AssistantRegex> = emptyList(),
-): List<UIMessage> {
-    val last = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return this
-    return dropLast(1) + listOf(last).replaceRegexesForDisplay(assistant, conversationId, visual = false, globalRegexes)
-}
-
-object RegexOutputTransformer : OutputMessageTransformer, KoinComponent {
-    override suspend fun visualTransform(
-        ctx: TransformerContext,
-        messages: List<UIMessage>,
-    ): List<UIMessage> = messages.replaceRegexesForDisplay(
-        ctx.assistant, ctx.conversationId, visual = false, globalRegexes = ctx.settings.globalRegexes,
-    )
-}
-
-// 纯显示层：结果只进渲染
-
 object RegexVisualTransformer : OutputMessageTransformer {
-    override suspend fun visualTransform(
-        ctx: TransformerContext,
-        messages: List<UIMessage>,
-    ): List<UIMessage> = messages.replaceRegexesForDisplay(
-        ctx.assistant, ctx.conversationId, visual = true, globalRegexes = ctx.settings.globalRegexes,
-    )
+    override suspend fun visualTransform(ctx: TransformerContext, messages: List<UIMessage>): List<UIMessage> {
+        val depths = messages.regexDepths()
+        val rules = ctx.messageRegexes
+        return messages.map { row ->
+            val depth = depths[row.id] ?: return@map row
+            row.copy(parts = rules.parts(row.parts, row.role, RegexStage.DISPLAY, depth))
+        }
+    }
 }

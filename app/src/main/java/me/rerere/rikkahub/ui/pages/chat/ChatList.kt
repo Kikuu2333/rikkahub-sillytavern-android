@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.ai.transformers.regexDepths
+
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -362,6 +364,7 @@ private fun ChatListNormal(
             .associateBy { it.id }
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
+    val displayDepths = remember(conversation.messageNodes) { conversation.currentMessages.regexDepths() }
     // 压缩后只渲染最后一个检查点及其后的消息，旧记录由摘要替代
     val hiddenPrefixCount = remember(conversation.messageNodes) {
         conversation.messageNodes.compressedPrefixSize()
@@ -452,7 +455,7 @@ private fun ChatListNormal(
                                 extraModeInjectionIds = conversation.modeInjectionIds,
                                 loading = loading && index == lastMessageIndex,
                                 // 官方深度语义：最新一条为 0，向前递增
-                                messageDepth = lastMessageIndex - index,
+                                messageDepth = displayDepths[node.currentMessage.id] ?: 0,
                                 onRegenerate = {
                                     onRegenerate(node.currentMessage)
                                 },

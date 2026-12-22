@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.model
 
+import me.rerere.rikkahub.data.st.regex.RegexStage
+
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -83,17 +85,7 @@ class CardRegexScriptTest {
         assertEquals(setOf(AssistantAffectScope.ASSISTANT), start.affectingScope)
     }
 
-    /**
-     * promptOnly 的已知保真缺口。
-     *
-     * 官方 promptOnly=true 表示「只改发送给 AI 的内容，显示用原文」；
-     * 但 AssistantRegex 只有 visualOnly 一个布尔位，转换器把
-     * (markdownOnly=false, promptOnly=true) 也映射为 visualOnly=false，
-     * 等价于「两层都生效」。因此这类脚本在本地也会作用到显示层。
-     *
-     * 对前端卡的直接影响：卡里常见的「对 AI 隐藏状态栏」会把占位标签
-     * 从显示内容里一并清掉。下方断言固化了当前真实行为，缺口本身记录在案。
-     */
+    /** 显示和请求各自从持久文本开始，不依赖脚本顺序。 */
     @Test
     fun `prompt only script does not clobber html injected by an earlier display script`() {
         // 规则按数组顺序执行：状态栏(2) 先把占位标签换成 HTML，隐藏状态栏(3) 随后
@@ -101,13 +93,13 @@ class CardRegexScriptTest {
         val hide = cardRegexes().first { it.name == "对 AI 隐藏状态栏" }
         assertFalse(hide.visualOnly)
         val withHtml = "<StatusPlaceHolderImpl/>".replaceRegexes(
-            assistant(), AssistantAffectScope.ASSISTANT, visual = true,
+            assistant(), AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY,
         )
         assertTrue(withHtml.contains("<!DOCTYPE html>"))
     }
 
     /**
-     * promptOnly 三态修复回归。
+     * promptOnly 独立标志回归。
      *
      * 修复前 (markdownOnly=false, promptOnly=true) 被映射为「两层都生效」，
      * 卡里「对 AI 隐藏状态栏」这类脚本会先把占位标签从显示内容里清掉，
@@ -128,9 +120,9 @@ class CardRegexScriptTest {
         val text = "<StatusPlaceHolderImpl/>"
 
         // 显示层：保留原文，占位标签仍在
-        assertEquals(text, text.replaceRegexes(onlyHide, AssistantAffectScope.ASSISTANT, visual = true))
+        assertEquals(text, text.replaceRegexes(onlyHide, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY))
         // 提示词层：清空
-        assertEquals("", text.replaceRegexes(onlyHide, AssistantAffectScope.ASSISTANT, visual = false))
+        assertEquals("", text.replaceRegexes(onlyHide, AssistantAffectScope.ASSISTANT, stage = RegexStage.REQUEST))
     }
 
     /**
@@ -146,7 +138,7 @@ class CardRegexScriptTest {
         assertTrue("真实卡中隐藏脚本在显示脚本之前", hideIdx in 0 until showIdx)
 
         val out = "<StatusPlaceHolderImpl/>".replaceRegexes(
-            assistant(), AssistantAffectScope.ASSISTANT, visual = true,
+            assistant(), AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY,
         )
         assertTrue("卡片 HTML 应正常注入", out.contains("<!DOCTYPE html>"))
         assertTrue(out.contains("StatusBlock"))
@@ -155,7 +147,7 @@ class CardRegexScriptTest {
     @Test
     fun `placeholder tag is expanded into a fenced html document at render time`() {
         val input = "剧情描述。\n<start>初始化</start>\n"
-        val out = input.replaceRegexes(assistant(), AssistantAffectScope.ASSISTANT, visual = true)
+        val out = input.replaceRegexes(assistant(), AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY)
 
         assertTrue("应注入完整 HTML 文档", out.contains("<!DOCTYPE html>"))
         assertTrue("应保留 ```html 围栏（渲染层据此识别卡片）", out.contains("```html"))
@@ -174,23 +166,21 @@ class CardRegexScriptTest {
         val a = assistant()
         val text = "<StatusPlaceHolderImpl/>"
 
-        val near = text.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true, depth = 0)
+        val near = text.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY, depth = 0)
         assertTrue("最新消息应注入", near.contains("<!DOCTYPE html>"))
 
-        val boundary = text.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true, depth = 2)
+        val boundary = text.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY, depth = 2)
         assertTrue("depth=2 仍在范围内", boundary.contains("<!DOCTYPE html>"))
 
         // 超出 maxDepth：状态栏脚本不再注入。
-        // 注意此时同时生效的「对 AI 隐藏状态栏」脚本仍会清空标签（见上一条测试），
-        // 所以结果为空串而不是原文——关键点是「没有 HTML 注入」。
-        val far = text.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true, depth = 3)
-        assertFalse("超出 maxDepth 不应注入 HTML", far.contains("<!DOCTYPE html>"))
+        val far = text.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY, depth = 3)
+        assertEquals(text, far)
     }
 
     @Test
     fun `js slash literal with gsi flags matches across newlines`() {
         val out = "<start>\n第一行\n第二行\n</start>".replaceRegexes(
-            assistant(), AssistantAffectScope.ASSISTANT, visual = true,
+            assistant(), AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY,
         )
         assertTrue("s 标志应让 . 跨行匹配（亦即 [\\s\\S] 生效）", out.contains("<!DOCTYPE html>"))
         assertFalse(out.contains("<start>"))
@@ -199,7 +189,7 @@ class CardRegexScriptTest {
     @Test
     fun `unmatched placeholder is left untouched`() {
         val text = "普通消息，没有占位标签"
-        assertEquals(text, text.replaceRegexes(assistant(), AssistantAffectScope.ASSISTANT, visual = true))
+        assertEquals(text, text.replaceRegexes(assistant(), AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY))
     }
 
     /**

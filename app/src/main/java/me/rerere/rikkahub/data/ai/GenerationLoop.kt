@@ -47,8 +47,6 @@ import me.rerere.rikkahub.data.ai.transformers.MacroSource
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
-import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
-import me.rerere.rikkahub.data.ai.transformers.applyStreamingRegexTail
 import me.rerere.rikkahub.data.ai.transformers.findSafeInsertIndex
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
@@ -397,9 +395,6 @@ class GenerationLoop(
         emptyList()
     }
 
-    // 流式期间正则改由 applyStreamingRegexTail 只跑正在生成的最后一条，避免整段历史逐 chunk 重算
-    val streamingTransformers = outputTransformers.filterNot { it is RegexOutputTransformer }
-
     for (stepIndex in 0 until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
             val stepTools = trackStatus(lazyToolsFor(conversationId, tools))
@@ -431,17 +426,13 @@ class GenerationLoop(
                         emit(
                             GenerationChunk.Messages(
                                 messages.visualTransforms(
-                                    transformers = streamingTransformers,
+                                    transformers = outputTransformers,
                                     context = context,
                                     model = model,
                                     assistant = assistant,
                                     settings = settings,
                                     conversationId = conversationId,
                                     workspaceCwd = workspaceCwd,
-                                ).applyStreamingRegexTail(
-                                    assistant = assistant,
-                                    conversationId = conversationId,
-                                    globalRegexes = settings.globalRegexes,
                                 )
                             )
                         )
@@ -482,6 +473,8 @@ class GenerationLoop(
                     workspaceCwd = workspaceCwd,
                 )
                 messages = messages.onGenerationFinish(
+                    previousOutput = previous,
+                    conversationModeInjectionIds = conversationModeInjectionIds,
                     transformers = outputTransformers,
                     context = context,
                     model = model,

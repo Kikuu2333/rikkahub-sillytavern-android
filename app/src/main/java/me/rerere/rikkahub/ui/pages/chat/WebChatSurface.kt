@@ -187,6 +187,8 @@ fun WebChatSurface(
                 node?.messages?.size ?: 1,
                 message.translation?.hashCode() ?: 0,
                 message.parts.size,
+                // A display-only rule can change text without changing UUID or part count.
+                if (message.id == streamingMessage?.id) 0 else message.parts.hashCode(),
             ).joinToString("|")
         } + "|" + streaming
     }

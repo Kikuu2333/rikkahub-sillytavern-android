@@ -4,51 +4,38 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
+import me.rerere.rikkahub.data.st.regex.RegexStage
+import me.rerere.rikkahub.data.datastore.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/**
- * 前端卡的 HTML 挂在 markdownOnly 正则的 replaceString 上，只有显示层会用它。
- * 提示词层那条链的产物会被写回会话（ChatService 消费 GenerationChunk.Messages），
- * 带上它就会把整份卡片 HTML 灌进消息正文，所以两层必须是两个 transformer。
- */
 class RegexDisplayLayerTest {
-
-    private val cardFile = File("/tmp/card.json")
-
-    private fun cardRegexes(): List<me.rerere.rikkahub.data.model.AssistantRegex>? {
-        if (!cardFile.exists()) return null
-        val root = kotlinx.serialization.json.Json.parseToJsonElement(cardFile.readText())
-            as kotlinx.serialization.json.JsonObject
-        val data = root["data"] as kotlinx.serialization.json.JsonObject
-        val ext = data["extensions"] as kotlinx.serialization.json.JsonObject
-        return SillyTavernRegexImporter.parse(ext["regex_scripts"].toString())
+    private fun List<UIMessage>.processed(assistant: Assistant, stage: RegexStage): List<UIMessage> {
+        val rules = MessageRegexes(Settings(), assistant, emptySet(), null)
+        return map { it.copy(parts = rules.parts(it.parts, it.role, stage)) }
     }
 
     @Test
     fun `markdownOnly card regex only fires on the display layer`() {
-        val regexes = cardRegexes() ?: return
-        val display = regexes.filter { it.visualOnly && it.enabled }
-        assertTrue("真卡应含 markdownOnly 正则", display.isNotEmpty())
+        val regexes = SillyTavernRegexImporter.parse(
+            """[{"scriptName":"hide","findRegex":"<status>","replaceString":"","placement":[2],"promptOnly":true},
+                {"scriptName":"show","findRegex":"<status>","replaceString":"<html><style>div{color:red}</style><div>HP</div></html>","placement":[2],"markdownOnly":true}]"""
+        )
         val assistant = Assistant(name = "card", regexes = regexes)
-        val greeting = kotlinx.serialization.json.Json.parseToJsonElement(
-            File("/tmp/card.json").readText()
-        ).let { it as kotlinx.serialization.json.JsonObject }["data"]!!
-            .let { it as kotlinx.serialization.json.JsonObject }["alternate_greetings"]!!
-            .let { it as kotlinx.serialization.json.JsonArray }[0]
-            .let { (it as kotlinx.serialization.json.JsonPrimitive).content }
+        val greeting = "body<status>"
         val messages = listOf(UIMessage.assistant(greeting))
 
-        val forPrompt = messages.replaceRegexesForDisplay(assistant, null, visual = false)
+        val stored = messages.processed(assistant, RegexStage.PERSIST)
         assertEquals(
-            "提示词层不得展开卡片 HTML（产物会被写回会话）",
+            "持久化不得展开卡片 HTML（产物会被写回会话）",
             greeting,
-            forPrompt[0].toText(),
+            stored[0].toText(),
         )
 
-        val forDisplay = messages.replaceRegexesForDisplay(assistant, null, visual = true)
+        assertEquals("body", stored.processed(assistant, RegexStage.REQUEST).single().toText())
+        val forDisplay = stored.processed(assistant, RegexStage.DISPLAY)
         assertTrue(
             "显示层必须展开成完整 HTML 文档",
             forDisplay[0].toText().contains("<html") && forDisplay[0].toText().contains("<style"),
@@ -56,7 +43,7 @@ class RegexDisplayLayerTest {
     }
 
     @Test
-    fun `a rule that is not idempotent runs once inside each layer`() {
+    fun `a persisted non-idempotent result is inherited without another pass`() {
         val regex = me.rerere.rikkahub.data.model.AssistantRegex(
             id = kotlin.uuid.Uuid.random(),
             name = "dup",
@@ -66,19 +53,17 @@ class RegexDisplayLayerTest {
         )
         val assistant = Assistant(name = "a", regexes = listOf(regex))
         val messages = listOf(UIMessage.assistant("x"))
-        assertEquals("xx", messages.replaceRegexesForDisplay(assistant, null, visual = false)[0].toText())
-        assertEquals("xx", messages.replaceRegexesForDisplay(assistant, null, visual = true)[0].toText())
+        assertEquals("xx", messages.processed(assistant, RegexStage.PERSIST)[0].toText())
+        val stored = messages.processed(assistant, RegexStage.PERSIST)
+        assertEquals("xx", stored.processed(assistant, RegexStage.DISPLAY)[0].toText())
+        assertEquals("xx", stored.processed(assistant, RegexStage.REQUEST)[0].toText())
     }
 
     @Test
     fun `the webview display chain carries only the display-layer transformer`() {
-        val page = File(
-            "/home/miaowu/Documents/rikka/rikkahub-plus/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt"
-        )
-        if (!page.exists()) return
-        val text = page.readText()
-        val chain = text.substring(text.indexOf("conversation.currentMessages.visualTransforms"))
-            .take(600)
+        val path = "src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt"
+        val page = listOf(File(path), File("app/$path")).first { it.isFile }
+        val chain = page.readText().substringAfter("stableRows.visualTransforms(").substringBefore("context = context")
         assertTrue("展示链必须用显示层 transformer", chain.contains("RegexVisualTransformer"))
         assertTrue(
             "展示链不得同时带上提示词层 transformer（非幂等规则会被跑两次）",
@@ -94,9 +79,10 @@ class RegexDisplayLayerTest {
             findRegex = "hi",
             replaceString = "bye",
             affectingScope = setOf(AssistantAffectScope.ASSISTANT),
+            visualOnly = true,
         )
         val assistant = Assistant(name = "a", regexes = listOf(regex))
         val messages = listOf(UIMessage.user("hi"))
-        assertEquals("hi", messages.replaceRegexesForDisplay(assistant, null, visual = true)[0].toText())
+        assertEquals("hi", messages.processed(assistant, RegexStage.DISPLAY)[0].toText())
     }
 }

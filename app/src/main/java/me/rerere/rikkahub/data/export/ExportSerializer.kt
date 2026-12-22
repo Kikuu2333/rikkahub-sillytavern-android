@@ -487,9 +487,8 @@ private data class SillyTavernPresetFlat(
 /**
  * 酒馆正则脚本（Regex Script）解析：
  * 单对象或数组（酒馆"导出全部"为数组），映射为 AssistantRegex。
- * placement：1=用户输入 2=AI输出 3=Slash命令 4=世界信息 5=推理（3-5 本地不适用，忽略）；
- * markdownOnly=仅影响显示 → visualOnly；promptOnly=仅影响发送给 AI 的提示 → promptOnly；
- * 两者都未勾选（酒馆默认）= 显示与提示词两层都生效。
+ * 1/2 映射用户和助手，其他位置原样保留。显示与请求标志独立，
+ * 均关闭时只在写入新内容时处理。相同原始对象去重后再分配本地 UUID。
  */
 object SillyTavernRegexImporter {
     fun parse(json: String): List<AssistantRegex> = runCatching {
@@ -497,7 +496,7 @@ object SillyTavernRegexImporter {
             is kotlinx.serialization.json.JsonArray -> element.filterIsInstance<JsonObject>()
             is JsonObject -> listOf(element)
             else -> emptyList()
-        }.mapNotNull(::parseRegex)
+        }.distinct().mapNotNull(::parseRegex)
     }.getOrDefault(emptyList())
 
     /**
@@ -512,39 +511,28 @@ object SillyTavernRegexImporter {
     }.getOrDefault(emptyList())
 
     private fun parseRegex(obj: JsonObject): AssistantRegex? {
-        val name = obj["scriptName"]?.jsonPrimitive?.contentOrNull ?: return null
-        val findRegex = obj["findRegex"]?.jsonPrimitive?.contentOrNull ?: return null
-        if (findRegex.isBlank()) return null
-        val placement = obj["placement"]?.let {
-            (it as? kotlinx.serialization.json.JsonArray)
-                ?.mapNotNull { p -> (p as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull }
-                .orEmpty()
-        }.orEmpty()
-        // 官方未勾选任何位置时不生效；导入时保守地映射为两者，用户可在 UI 里再收窄
-        val scopes = buildSet {
-            if (placement.isEmpty() || 1 in placement) add(AssistantAffectScope.USER)
-            if (placement.isEmpty() || 2 in placement) add(AssistantAffectScope.ASSISTANT)
-        }
-        // 官方语义三态：(F,F)=两层都生效（最常见）；(T,F)=仅显示；(F,T)=仅提示词。
-        // promptOnly 必须单独记录：前端卡常在显示脚本之前放一条 promptOnly 的
-        // 「对 AI 隐藏状态栏」，若也作用到显示层，占位标签会被提前清掉，卡片不渲染。
-        val markdownOnly = obj["markdownOnly"]?.jsonPrimitive?.booleanOrNull ?: false
-        val promptOnly = obj["promptOnly"]?.jsonPrimitive?.booleanOrNull ?: false
-        val visualOnly = markdownOnly && !promptOnly
-        // 官方深度过滤：minDepth/maxDepth 为 null 时不限制（本地 0 表示不限制）
-        val minDepth = obj["minDepth"]?.jsonPrimitive?.intOrNull ?: 0
-        val maxDepth = obj["maxDepth"]?.jsonPrimitive?.intOrNull ?: 0
+        if (obj["scriptName"]?.jsonPrimitive?.contentOrNull == null) return null
+        val script = me.rerere.rikkahub.data.st.regex.parseRegexScript(obj) ?: return null
+        if (script.findRegex.isBlank()) return null
         return AssistantRegex(
             id = Uuid.random(),
-            name = name,
-            enabled = !(obj["disabled"]?.jsonPrimitive?.booleanOrNull ?: false),
-            findRegex = findRegex,
-            replaceString = obj["replaceString"]?.jsonPrimitive?.contentOrNull ?: "",
-            affectingScope = scopes,
-            visualOnly = visualOnly,
-            promptOnly = promptOnly,
-            minDepth = minDepth,
-            maxDepth = maxDepth,
+            name = script.scriptName,
+            enabled = !script.disabled,
+            findRegex = script.findRegex,
+            replaceString = script.replaceString,
+            affectingScope = buildSet {
+                if (1 in script.placement) add(AssistantAffectScope.USER)
+                if (2 in script.placement) add(AssistantAffectScope.ASSISTANT)
+            },
+            visualOnly = script.markdownOnly,
+            promptOnly = script.promptOnly,
+            minDepth = script.minDepth ?: -2,
+            maxDepth = script.maxDepth ?: -1,
+            stSourceId = script.id,
+            runOnEdit = script.runOnEdit,
+            extraPlacements = script.placement.filterNot { it == 1 || it == 2 },
+            trimStrings = script.trimStrings,
+            substituteRegex = script.substituteRegex,
         )
     }
 }

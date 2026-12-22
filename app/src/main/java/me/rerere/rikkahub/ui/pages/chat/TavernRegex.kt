@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.rikkahub.data.datastore.toRegexScript
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
 import kotlin.uuid.Uuid
@@ -24,30 +25,35 @@ fun AssistantRegex.toTavernRegexJson(scope: String): JsonObject = buildJsonObjec
     put("id", JsonPrimitive(id.toString()))
     put("script_name", JsonPrimitive(name))
     put("enabled", JsonPrimitive(enabled))
-    put("run_on_edit", JsonPrimitive(false))
+    put("run_on_edit", JsonPrimitive(runOnEdit))
+    put("substitute_regex", JsonPrimitive(substituteRegex))
+    stSourceId?.let { put("st_source_id", JsonPrimitive(it)) }
+    // Both ordinary and dual rules reach both destinations. Keep that distinction on round-trip.
+    put("persist", JsonPrimitive(!visualOnly && !promptOnly))
     put("scope", JsonPrimitive(scope))
     put("find_regex", JsonPrimitive(findRegex))
-    put("trim_strings", JsonPrimitive(""))
+    put("trim_strings", JsonPrimitive(trimStrings.joinToString("\n")))
     put("replace_string", JsonPrimitive(replaceString))
     put(
         "source",
         buildJsonObject {
             put("user_input", JsonPrimitive(AssistantAffectScope.USER in affectingScope))
             put("ai_output", JsonPrimitive(AssistantAffectScope.ASSISTANT in affectingScope))
-            put("slash_command", JsonPrimitive(false))
-            put("world_info", JsonPrimitive(false))
-            put("reasoning", JsonPrimitive(false))
+            put("slash_command", JsonPrimitive(3 in extraPlacements))
+            put("world_info", JsonPrimitive(5 in extraPlacements))
+            put("reasoning", JsonPrimitive(6 in extraPlacements))
         },
     )
     put(
         "destination",
         buildJsonObject {
-            put("display", JsonPrimitive(!promptOnly))
-            put("prompt", JsonPrimitive(!visualOnly))
+            put("display", JsonPrimitive(visualOnly || !promptOnly))
+            put("prompt", JsonPrimitive(promptOnly || !visualOnly))
         },
     )
-    put("min_depth", if (minDepth > 0) JsonPrimitive(minDepth) else kotlinx.serialization.json.JsonNull)
-    put("max_depth", if (maxDepth > 0) JsonPrimitive(maxDepth) else kotlinx.serialization.json.JsonNull)
+    val mapped = toRegexScript()
+    put("min_depth", JsonPrimitive(mapped.minDepth))
+    put("max_depth", JsonPrimitive(mapped.maxDepth))
 }
 
 fun jsonToAssistantRegex(obj: JsonObject, fallback: AssistantRegex? = null): AssistantRegex {
@@ -60,6 +66,8 @@ fun jsonToAssistantRegex(obj: JsonObject, fallback: AssistantRegex? = null): Ass
     }
     val display = destination?.bool("display") ?: true
     val prompt = destination?.bool("prompt") ?: true
+    val dual = display && prompt && obj.bool("persist") == false
+    val origin = obj.str("st_source_id") ?: base.stSourceId
     val id = obj.str("id")?.let { runCatching { Uuid.parse(it) }.getOrNull() } ?: base.id
     return base.copy(
         id = id,
@@ -68,10 +76,19 @@ fun jsonToAssistantRegex(obj: JsonObject, fallback: AssistantRegex? = null): Ass
         findRegex = obj.str("find_regex") ?: base.findRegex,
         replaceString = obj.str("replace_string") ?: base.replaceString,
         affectingScope = if (source == null) base.affectingScope else scopes,
-        visualOnly = display && !prompt,
-        promptOnly = prompt && !display,
-        minDepth = (obj["min_depth"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0,
-        maxDepth = (obj["max_depth"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0,
+        visualOnly = dual || (display && !prompt),
+        promptOnly = dual || (prompt && !display),
+        runOnEdit = obj.bool("run_on_edit") ?: base.runOnEdit,
+        stSourceId = origin,
+        extraPlacements = if (source == null) base.extraPlacements else buildList {
+            if (source.bool("slash_command") == true) add(3)
+            if (source.bool("world_info") == true) add(5)
+            if (source.bool("reasoning") == true) add(6)
+        },
+        trimStrings = obj.str("trim_strings")?.lines()?.filter { it.isNotEmpty() } ?: base.trimStrings,
+        substituteRegex = obj.str("substitute_regex")?.toIntOrNull() ?: base.substituteRegex,
+        minDepth = (obj["min_depth"] as? JsonPrimitive)?.content?.toIntOrNull() ?: if (origin != null) -2 else 0,
+        maxDepth = (obj["max_depth"] as? JsonPrimitive)?.content?.toIntOrNull() ?: if (origin != null) -1 else 0,
     )
 }
 

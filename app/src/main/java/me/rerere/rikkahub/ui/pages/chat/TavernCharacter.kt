@@ -8,7 +8,8 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.AssistantAffectScope
+import me.rerere.rikkahub.data.datastore.toRegexScriptJson
+import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import me.rerere.rikkahub.data.model.AssistantRegex
 import kotlin.uuid.Uuid
 
@@ -18,44 +19,10 @@ import kotlin.uuid.Uuid
 private fun JsonObject.str(key: String): String? =
     (this[key] as? JsonPrimitive)?.takeUnless { it.content == "null" }?.content
 
-private fun AssistantRegex.toRegexScriptJson(): JsonObject = buildJsonObject {
-    put("id", JsonPrimitive(id.toString()))
-    put("scriptName", JsonPrimitive(name))
-    put("findRegex", JsonPrimitive(findRegex))
-    put("replaceString", JsonPrimitive(replaceString))
-    put("trimStrings", buildJsonArray { })
-    put("placement", buildJsonArray {
-        if (AssistantAffectScope.USER in affectingScope) add(JsonPrimitive(1))
-        if (AssistantAffectScope.ASSISTANT in affectingScope) add(JsonPrimitive(2))
-    })
-    put("disabled", JsonPrimitive(!enabled))
-    put("markdownOnly", JsonPrimitive(visualOnly))
-    put("promptOnly", JsonPrimitive(promptOnly))
-    put("runOnEdit", JsonPrimitive(false))
-    put("substituteRegex", JsonPrimitive(0))
-    put("minDepth", JsonPrimitive(minDepth))
-    put("maxDepth", JsonPrimitive(maxDepth))
-}
-
-private fun JsonObject.toAssistantRegex(): AssistantRegex {
-    val placements = (this["placement"] as? JsonArray)?.mapNotNull { it.toString().toIntOrNull() } ?: emptyList()
-    val scopes = buildSet {
-        if (1 in placements) add(AssistantAffectScope.USER)
-        if (2 in placements) add(AssistantAffectScope.ASSISTANT)
-    }
-    val id = str("id")?.let { runCatching { Uuid.parse(it) }.getOrNull() } ?: Uuid.random()
-    return AssistantRegex(
-        id = id,
-        name = str("scriptName") ?: "",
-        enabled = !(this["disabled"]?.toString() == "true"),
-        findRegex = str("findRegex") ?: "",
-        replaceString = str("replaceString") ?: "",
-        affectingScope = scopes,
-        visualOnly = this["markdownOnly"]?.toString() == "true",
-        promptOnly = this["promptOnly"]?.toString() == "true",
-        minDepth = this["minDepth"]?.toString()?.toIntOrNull() ?: 0,
-        maxDepth = this["maxDepth"]?.toString()?.toIntOrNull() ?: 0,
-    )
+private fun JsonObject.toAssistantRegex(): AssistantRegex? {
+    val rule = SillyTavernRegexImporter.parse(toString()).singleOrNull() ?: return null
+    val id = str("id")?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+    return if (id == null) rule else rule.copy(id = id)
 }
 
 fun assistantToCharacterJson(assistant: Assistant, worldbookName: String?, characterVariables: JsonElement): JsonObject {

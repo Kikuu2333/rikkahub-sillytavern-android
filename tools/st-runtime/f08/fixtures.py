@@ -1,0 +1,107 @@
+"""Compile regex stages with the F06 macro and provider fixtures."""
+if '--baseline' in sys.argv:
+    reference = '697f8544e39935e624ee5d3f4213675460549c22'
+    def read(path):
+        if path.is_relative_to(root):
+            return sp.check_output(['git', 'show', f'{reference}:{path}'], text=True)
+        return path.read_text()
+d = here.parent/'f08'
+model = read(data/'model/Assistant.kt')
+put('Rules.kt','''package me.rerere.rikkahub.data.model
+import kotlinx.serialization.*
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.st.regex.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.utils.SimpleCache
+import java.util.concurrent.TimeUnit
+import kotlin.uuid.Uuid
+'''+between(model,'@Serializable\nenum class AssistantAffectScope','/**\n * 注入位置'))
+put('CacheUtil.kt',read(root/'utils/CacheUtil.kt'))
+put('Records.kt',read(out/'Records.kt').replace('class Assistant(','''class Assistant(
+ val systemPrompt:String="", val regexes:List<AssistantRegex> = emptyList(),val regexesEnabled:Boolean=true,
+''').replace('val tavernData:TavernCharacterData?=null)','''val tavernData:TavernCharacterData?=null){
+'''+between(model,'    val effectiveRegexes:', '\n}')+'\n}').replace('class TavernCharacterData(','''class TavernCharacterData(
+ val nickname:String="",val extensionsRaw:String="", val embeddedBook:Lorebook?=null,'''))
+put('Config.kt',read(out/'Config.kt').replace('data class Settings(','''class Huadeng(val tavernPresets:Map<String,kotlinx.serialization.json.JsonElement> = emptyMap())
+data class Settings(val huadengSettings:Huadeng=Huadeng(),val regexGroups:List<RegexGroup> = emptyList(),
+ val modeInjections:List<PromptInjection.ModeInjection> = emptyList(),''')+'''
+val Settings.activeRules get() = regexGroups.filter { it.enabled }.flatMap { it.regexes }
+'''+between(read(data/'datastore/SettingsExt.kt'),'fun Settings.allRegexesOf','\n\n'))
+put('Config.kt',read(out/'Config.kt').replace('emptyMap())\nclass SettingsStore',
+    'emptyMap()) { val globalRegexes get() = activeRules }\nclass SettingsStore'))
+put('Import.kt','''package me.rerere.rikkahub.data.export
+import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.regex.*
+import kotlin.uuid.Uuid
+'''+between(read(data/'export/ExportSerializer.kt'),'object SillyTavernRegexImporter','/**\n * 酒馆快速回复'))
+for path in [*(data/'st/regex').glob('*.kt'),data/'datastore/TavernRegexScriptMapping.kt',b/'RegexOutputTransformer.kt']:
+    if '--baseline' in sys.argv and path.name == 'RegexStage.kt':
+        continue
+    put(path.name,read(path).replace('import org.koin.core.component.KoinComponent','').replace(', KoinComponent',''))
+put('Mapping.kt','''package me.rerere.rikkahub.data.st.runtime
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.datastore.Settings
+object TavernScriptStore { fun presetGroupsOf(ids:Set<kotlin.uuid.Uuid>)=emptySet<String>() }
+'''+between(read(data/'st/runtime/TavernScripts.kt'),'fun enabledPresetGroups(', '\n}')+'\n}')
+put('Compat.kt','''package me.rerere.rikkahub.data.st.script
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.datastore.Settings
+'''+between(read(data/'st/script/StRuntimeCompat.kt'),'internal fun enabledPresetGroupsCompat','\n\n'))
+display=read(root/'ui/components/richtext/StRegexedText.kt')
+put('Display.kt','''package me.rerere.rikkahub.ui.components.richtext
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
+import me.rerere.rikkahub.data.st.macro.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.regex.*
+import java.util.Collections
+object TavernRuntimeManager {
+    val macrosRegistry=java.util.concurrent.atomic.AtomicReference(emptyMap<String,Pair<String,String>>())
+    fun appendLog(a:String,b:String){}
+    val messageFormatterVersion=0L
+    val hasMessageFormatterHooks=false
+    val customMessageFormatterEvaluator:Any?=null
+    suspend fun runMessageFormatterStageAsync(a:String,b:String,c:String,d:Boolean)=b
+    fun runMessageFormatterStageBlocking(a:String,b:String,c:String,d:Boolean)=b
+}
+object StWorldInfoOutlets { fun snapshot(id:String?)=emptyMap<String,String>() }
+'''+between(display,'private val QUICK_STRIP_BLOCKS_RE','internal fun rememberStRegexedTextWithStatus').rsplit('/**',1)[0])
+if '--baseline' in sys.argv:
+    put('Old.kt','''package fixture
+import me.rerere.ai.ui.*
+import kotlin.uuid.Uuid
+import me.rerere.rikkahub.data.st.regex.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.data.model.*
+'''+between(read(root/'service/ChatService.kt'),'    private fun preprocessUserInputParts','    // ---- 重新生成').replace('private fun','fun'))
+put('F08.kt',read(d/'requests.kt.in').replace('// PIPELINE',read(d/('before.kt.in' if '--baseline' in sys.argv else 'candidate.kt.in'))))
+if '--baseline' not in sys.argv:
+    put("F08.kt",read(out/"F08.kt").replace("package fixture","package fixture\nimport me.rerere.rikkahub.data.st.preset.*\nimport me.rerere.rikkahub.ui.pages.chat.*"))
+    f=here.parent/'f05'
+    for path in [data/'ai/GenerationLoop.kt',b/'Transformer.kt',root/'ui/components/richtext/MixedContentSplitter.kt',
+                 root/'ui/components/richtext/HtmlCardDocument.kt',root/'ui/pages/chat/TavernRegex.kt']:
+        put(path.name,read(path))
+    # Extend the F06 settings shape with the same offline defaults used by ProviderProbe.
+    a=read(f/'stubs/Models.kt')
+    fields=between(a,'    val contextTemplate','\n}').replace('    val tavernData:Card? = null','').replace('    val contextMessageLimit = 100','')
+    put('Records.kt',read(out/'Records.kt').replace('import kotlin.uuid.Uuid','''import kotlin.uuid.Uuid
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.*''').replace('class Assistant(','''class Assistant(
+ val streamOutput:Boolean=false, val temperature:Float?=null,val topP:Float?=null,val topK:Int?=null,
+''').replace('    val effectiveRegexes:',fields+'\n    val effectiveRegexes:'))
+    config=read(out/'Config.kt')
+    s=read(f/'stubs/Settings.kt')
+    put('Config.kt',config.replace('class DisplaySetting(', 'class DisplaySetting(val customThought:CustomThoughtSettings=CustomThoughtSettings(),')
+        .replace('class Huadeng(', 'class Huadeng(val enableProxyFix:Boolean=false,val enableSystemPromptEscape:Boolean=false,val enableAntiEmptyResponse:Boolean=true,val enableToolResultTruncation:Boolean=false,val enableTransientContentPrune:Boolean=false,val enableTavernMode:Boolean=true,val tavernModeKeepTools:Boolean=true,')
+        .replace('class Settings(','''class Settings(
+ val providers:List<me.rerere.ai.provider.ProviderSetting> = emptyList(),
+ val enableSystemPromptEscape:Boolean=true,val enableAntiEmptyResponse:Boolean=true,
+''').replace('val globalRegexes get() = activeRules','''val globalRegexes get() = activeRules
+ val networkSetting get() = this
+ val securitySetting get() = this
+'''+between(s,'    val enableAutoRetry','    val globalRegexes')))
+    put('Wire.kt',between(read(f/'ProviderProbe.kt'),'package fixture','// Synchronous bridge methods').replace('private class Recording','internal class Recording'))
+    for path in [tests/'data/model/AssistantRegexTest.kt',tests/'data/model/CardRegexScriptTest.kt',
+                 tests/'data/ai/transformers/RegexStreamingTailTest.kt',tests/'data/ai/transformers/RegexDisplayLayerTest.kt']:
+        put(path.name,read(path))
+    put('Preset.kt',read(data/'st/preset/StPresetBundleCompat.kt'))

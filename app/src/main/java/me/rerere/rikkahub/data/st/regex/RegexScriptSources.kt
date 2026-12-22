@@ -8,23 +8,28 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlin.uuid.Uuid
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.globalRegexScripts
+import me.rerere.rikkahub.data.datastore.toRegexScript
+import me.rerere.rikkahub.data.model.AssistantRegex
+import me.rerere.rikkahub.data.model.RegexGroupSource
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.st.runtime.enabledPresetGroups
 import me.rerere.rikkahub.data.st.script.enabledPresetGroupsCompat
 
-// 合并全局 → 已启用预设内嵌 → 角色卡内嵌三源正则（对齐 ST getRegexScripts({allowedOnly:true})）
+// Preserve the host's order: editable assistant, global groups/plugins, then
+// active raw presets and card-only scripts. A raw mirror isn't a second registration.
 fun mergeActiveRegexScripts(
     settings: Settings,
     assistant: Assistant?,
     extraModeInjectionIds: Set<kotlin.uuid.Uuid> = emptySet(),
-    global: List<RegexScript>? = null,
 ): List<RegexScript> {
     val activeGroups = enabledPresetGroupsCompat(assistant, settings, extraModeInjectionIds) +
         enabledPresetGroups(assistant, settings, extraModeInjectionIds) +
         presetGroupsFromModeInjections(settings, assistant, extraModeInjectionIds)
+    val groups = settings.regexGroups.filter { it.source == RegexGroupSource.PRESET }.associateBy { it.name }
     val presetScriptsByGroup = LinkedHashMap<String, List<RegexScript>>()
     for (group in activeGroups) {
+        // A persisted folder owns its enabled state, including default-off imports.
+        if (groups[group]?.enabled == false) continue
         val rawPreset = when (val el = settings.huadengSettings.tavernPresets[group]) {
             is JsonPrimitive -> el.contentOrNull
             is JsonObject -> el.toString()
@@ -39,12 +44,40 @@ fun mergeActiveRegexScripts(
             presetScriptsByGroup[group] = scripts
         }
     }
-    val flatPresetScripts = presetScriptsByGroup.values.flatten()
-    return mergeRegexScripts(
-        global = global ?: settings.globalRegexScripts(),
-        card = parseCardRegexScripts(cardExtensionsObject(assistant)),
-        preset = flatPresetScripts,
-        presetByGroup = presetScriptsByGroup,
+    val rawCard = if (assistant?.regexesEnabled == true) {
+        parseCardRegexScripts(cardExtensionsObject(assistant)).toMutableList()
+    } else mutableListOf()
+    val local = assistant?.effectiveRegexes.orEmpty().map { it.resolveMirror(rawCard) }
+    val presetOwners = groups.values.flatMap { group -> group.regexes.map { it.id to group.name } }.toMap()
+    val remaining = presetScriptsByGroup.mapValues { it.value.toMutableList() }
+    val global = settings.globalRegexes.map { rule ->
+        val owner = presetOwners[rule.id]
+        rule.resolveMirror(remaining[owner]).copy(sourcePresetGroup = owner)
+    }
+    return local + mergeRegexScripts(global = global, card = rawCard, presetByGroup = remaining)
+}
+
+// New imports retain the original id. Legacy imports generated a UUID and lost
+// ST-only fields. Recover those fields only from an exact same-source match.
+private fun AssistantRegex.resolveMirror(raw: MutableList<RegexScript>?): RegexScript {
+    val mapped = toRegexScript()
+    if (raw.isNullOrEmpty()) return mapped
+    val index = raw.indexOfFirst {
+        if (!stSourceId.isNullOrBlank()) it.id == stSourceId
+        else it.scriptName == name && it.findRegex == findRegex && it.replaceString == replaceString
+    }
+    if (index < 0) return mapped
+    val original = raw.removeAt(index)
+    if (stSourceId != null) return mapped
+    return original.copy(
+        id = id.toString(),
+        disabled = !enabled,
+        markdownOnly = visualOnly || (promptOnly && original.markdownOnly && original.promptOnly),
+        promptOnly = promptOnly,
+        placement = original.placement.filterNot { it == 1 || it == 2 } +
+            mapped.placement.filter { it in original.placement && (it == 1 || it == 2) },
+        minDepth = minDepth.takeUnless { it == 0 } ?: original.minDepth,
+        maxDepth = maxDepth.takeUnless { it == 0 } ?: original.maxDepth,
     )
 }
 
@@ -70,7 +103,6 @@ fun mergeRegexScripts(
     presetByGroup: Map<String, List<RegexScript>> = emptyMap(),
 ): List<RegexScript> {
     val cardList = card.orEmpty()
-    if (cardList.isEmpty() && preset.isEmpty() && presetByGroup.isEmpty()) return global
     val seenKeys = HashSet<String>(global.size + preset.size + cardList.size)
     return buildList(global.size + preset.size + cardList.size) {
         for (script in global) {
@@ -105,9 +137,9 @@ fun mergeRegexScripts(
 private fun dedupKey(sourceTag: String, script: RegexScript): String {
     val normalizedId = script.id.trim()
     return if (normalizedId.isNotEmpty()) {
-        "$sourceTag#id:$normalizedId#${script.findRegex.hashCode()}#${script.replaceString.hashCode()}"
+        "$sourceTag#id:$normalizedId#${script.findRegex}#${script.replaceString}"
     } else {
-        "$sourceTag#sig:${script.scriptName}#${script.findRegex}#${script.replaceString}#${script.placement.joinToString(",")}"
+        "$sourceTag#sig:$script"
     }
 }
 
@@ -135,8 +167,8 @@ fun parseCardRegexScripts(extensionsObj: JsonObject?): List<RegexScript> {
         ?: return emptyList()
     val arr = raw as? JsonArray ?: return emptyList()
     return arr.mapNotNull { parseRegexScript(it) }
-        .map { if (it.id.isBlank()) it.copy(id = Uuid.random().toString()) else it }
         .filter { it.findRegex.isNotBlank() }
+        .distinct()
 }
 
 // 单条内嵌正则的宽容解析；解析失败返回 null
@@ -190,7 +222,7 @@ internal fun parseRegexScript(element: JsonElement): RegexScript? {
 
     return RegexScript(
         id = stringOf("id"),
-        scriptName = stringOf("scriptName", "script_name", "name"),
+        scriptName = stringOf("scriptName", "script_name", stringOf("name")),
         findRegex = stringOf("findRegex", "find_regex"),
         replaceString = stringOf("replaceString", "replace_string"),
         trimStrings = stringListOf("trimStrings", "trim_strings"),

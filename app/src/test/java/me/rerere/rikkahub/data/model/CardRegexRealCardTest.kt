@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.model
 
+import me.rerere.rikkahub.data.st.regex.RegexStage
+
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,7 +49,7 @@ class CardRegexRealCardTest {
         val report = StringBuilder()
         var expanded = 0
         greetings.forEachIndexed { i, g ->
-            val out = g.replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = true)
+            val out = g.replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY)
             val ok = out.contains("<html") && out.contains("<style")
             if (ok) expanded++
             report.append("  [$i] ${g.length} → ${out.length}  ${if (ok) "已展开" else "未展开"}\n")
@@ -76,7 +78,7 @@ class CardRegexRealCardTest {
     fun `skeleton is injected into the script rather than rendered as text`() {
         val (regexes, greetings) = loadCard() ?: return
         val assistant = Assistant(name = "card", regexes = regexes)
-        val out = greetings[0].replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = true)
+        val out = greetings[0].replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY)
         val scriptStart = out.indexOf("<script")
         assertTrue("应生成完整文档外壳（含 <script>）", scriptStart > 0)
         val injected = out.indexOf("updateContent")
@@ -89,7 +91,7 @@ class CardRegexRealCardTest {
     fun `replacement containing js template literals is applied not skipped`() {
         val (regexes, greetings) = loadCard() ?: return
         val assistant = Assistant(name = "card", regexes = regexes)
-        val out = greetings[0].replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = true)
+        val out = greetings[0].replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY)
         assertTrue(
             "替换必须真的执行（输出应远大于骨架），实际 ${greetings[0].length} → ${out.length}",
             out.length > greetings[0].length * 10,
@@ -100,7 +102,7 @@ class CardRegexRealCardTest {
     fun `prompt layer does not get the visual only expansion`() {
         val (regexes, greetings) = loadCard() ?: return
         val assistant = Assistant(name = "card", regexes = regexes)
-        val prompt = greetings[0].replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = false)
+        val prompt = greetings[0].replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, stage = RegexStage.REQUEST)
         assertTrue("显示层专用脚本不应作用于提示词层", !prompt.contains("<html"))
     }
 }

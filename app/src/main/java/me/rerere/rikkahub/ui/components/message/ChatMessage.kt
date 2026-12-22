@@ -116,6 +116,7 @@ import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 import androidx.compose.foundation.border
 import androidx.compose.ui.draw.shadow
+import me.rerere.rikkahub.data.ai.transformers.isRegexChatRow
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.regex.RegexScript
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
@@ -202,6 +203,7 @@ fun ChatMessage(
                 assistant = assistant,
                 extraModeInjectionIds = extraModeInjectionIds,
                 messageDepth = messageDepth,
+                regexChatRow = message.isRegexChatRow(),
                 role = message.role,
                 parts = message.parts,
                 annotations = message.annotations,
@@ -319,6 +321,7 @@ internal fun MessagePartsBlock(
     assistant: Assistant?,
     extraModeInjectionIds: Set<Uuid> = emptySet(),
     messageDepth: Int,
+    regexChatRow: Boolean,
     role: MessageRole,
     model: Model?,
     parts: List<UIMessagePart>,
@@ -382,15 +385,21 @@ internal fun MessagePartsBlock(
 
     // 三源合并的 ST 正则（全局 + 预设内嵌 + 卡内嵌）：显示层在此统一收口
     val stRegexScripts = remember(
+        regexChatRow,
         assistant?.id,
         assistant?.regexes,
+        assistant?.regexesEnabled,
+        assistant?.modeInjectionIds,
         assistant?.tavernData,
         settings.globalRegexes,
+        settings.regexGroups,
         settings.modeInjections,
         settings.huadengSettings.tavernPresets,
         extraModeInjectionIds,
     ) {
-        mergeActiveRegexScripts(settings, assistant, extraModeInjectionIds)
+        if (regexChatRow) {
+            mergeActiveRegexScripts(settings, assistant, extraModeInjectionIds)
+        } else emptyList()
     }
     val stUserName = remember(settings.personas, settings.activePersonaId, settings.displaySetting.userNickname) {
         settings.personas.firstOrNull { it.id == settings.activePersonaId }?.name
@@ -429,8 +438,9 @@ internal fun MessagePartsBlock(
                                 key(step.reasoning.createdAt) {
                                     ChatMessageReasoningStep(
                                         reasoning = step.reasoning,
+                                        scripts = stRegexScripts,
+                                        depth = messageDepth,
                                         model = model,
-                                        assistant = assistant,
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
                                     )
                                 }

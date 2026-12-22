@@ -135,7 +135,9 @@ import me.rerere.rikkahub.data.ai.transformers.PreRequestMcpHookTransformer
 import me.rerere.rikkahub.data.ai.transformers.SkillAutoTriggerTransformer
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.allRegexesOf
+import me.rerere.rikkahub.data.ai.transformers.MessageRegexes
+import me.rerere.rikkahub.data.ai.transformers.continuationDelta
+import me.rerere.rikkahub.data.ai.transformers.RegexRequestTransformer
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -145,7 +147,6 @@ import me.rerere.rikkahub.data.memory.CrossWindowMemoryStore
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMergedMessageNode
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.st.runtime.MessageChange
 import me.rerere.rikkahub.data.model.bindConfig
@@ -154,10 +155,8 @@ import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.localFileUrls
-import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
-import me.rerere.rikkahub.data.st.regex.getStRegexed
-import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import me.rerere.rikkahub.data.st.runtime.GenerationHooks
 import me.rerere.rikkahub.data.st.runtime.TavernEvents
@@ -253,6 +252,7 @@ enum class ChatErrorSolution {
 
 private val inputTransformers by lazy {
     listOf(
+        RegexRequestTransformer,
         TimeReminderTransformer,
         PromptInjectionTransformer,
         AuthorsNoteTransformer,
@@ -602,8 +602,10 @@ class ChatService(
                 val settings = settingsStore.awaitLoaded()
                 val assistant = settings.getCurrentAssistant()
                 // 开场白不经过生成管线，插入前先替换宏（{{user}}/{{char}} 等），否则界面显示原文
+                val rules = MessageRegexes(settings, assistant, emptySet(), session.id)
                 val presetMessages = assistant.presetMessages.map { msg ->
-                    msg.copy(parts = msg.parts.map { part ->
+                    val stored = rules.parts(msg.parts, msg.role, RegexStage.PERSIST)
+                    msg.copy(parts = stored.map { part ->
                         if (part is UIMessagePart.Text) {
                             part.copy(
                                 text = PlaceholderTransformer.substituteGreetingMacros(
@@ -778,12 +780,9 @@ class ChatService(
                 }
                 val assistant = settings.getAssistantById(currentConversation.assistantId)
                     ?: settings.getCurrentAssistant()
-                val processedContent = preprocessUserInputParts(
-                    content,
-                    assistant,
-                    settings,
-                    currentConversation.modeInjectionIds,
-                )
+                val processedContent = MessageRegexes(
+                    settings, assistant, currentConversation.modeInjectionIds, conversationId,
+                ).parts(content, MessageRole.USER, RegexStage.PERSIST)
 
                 // 添加消息到列表
                 val newConversation = currentConversation.copy(
@@ -858,42 +857,13 @@ class ChatService(
                 finishInterruptedPendingTools(conversationId)
 
                 val currentConversation = session.state.value
-                // 官方：/send 应用 USER_INPUT 正则，/sendas 应用 SLASH_COMMAND 正则（本地无 SLASH_COMMAND placement，映射 ASSISTANT scope），/sys 不应用
-                val scope = when (role) {
-                    MessageRole.USER -> AssistantAffectScope.USER
-                    MessageRole.ASSISTANT -> AssistantAffectScope.ASSISTANT
-                    else -> null
-                }
-                val processedContent = if (scope != null) {
+                // /send uses user placement, /sendas uses slash placement, /sys bypasses both.
+                val processedContent = if (role == MessageRole.USER || role == MessageRole.ASSISTANT) {
                     val settings = settingsStore.settingsFlow.first()
                     val assistant = settings.getAssistantById(currentConversation.assistantId)
                         ?: settings.getCurrentAssistant()
-                    // 按插入位置换算官方深度语义（1 = 最新一条）
-                    val insertDepth = if (at == null) {
-                        1
-                    } else {
-                        val index = when {
-                            at < 0 -> (currentConversation.messageNodes.size + at).coerceIn(0, currentConversation.messageNodes.size)
-                            else -> at.coerceIn(0, currentConversation.messageNodes.size)
-                        }
-                        currentConversation.messageNodes.size + 1 - index
-                    }
-                    val activeScripts = mergeActiveRegexScripts(settings, assistant, currentConversation.modeInjectionIds)
-                    content.map { part ->
-                        if (part is UIMessagePart.Text) {
-                            val afterLegacy = part.text.replaceRegexes(settings.allRegexesOf(assistant), scope, visual = false, depth = insertDepth)
-                            part.copy(
-                                text = afterLegacy.getStRegexed(
-                                    scripts = activeScripts,
-                                    placement = if (scope == AssistantAffectScope.USER) RegexPlacement.USER_INPUT else RegexPlacement.SLASH_COMMAND,
-                                    isPrompt = false,
-                                    depth = insertDepth,
-                                )
-                            )
-                        } else {
-                            part
-                        }
-                    }
+                    MessageRegexes(settings, assistant, currentConversation.modeInjectionIds, conversationId)
+                        .parts(content, role, RegexStage.PERSIST, slash = true)
                 } else {
                     content
                 }
@@ -1040,14 +1010,8 @@ class ChatService(
                 // 官方 /sysgen trim=true：先按最后一个句子边界裁剪（trimToEndSentence），再走 getRegexedString(message, SLASH_COMMAND)
                 val rawNarration = result.message.toText()
                 val trimmed = if (trim) trimToEndSentence(rawNarration) else rawNarration.trim()
-                val narration = trimmed
-                    .replaceRegexes(settings.allRegexesOf(assistant), AssistantAffectScope.ASSISTANT, visual = false, depth = 1)
-                    .getStRegexed(
-                        scripts = mergeActiveRegexScripts(settings, assistant, currentConversation.modeInjectionIds),
-                        placement = RegexPlacement.SLASH_COMMAND,
-                        isPrompt = true,
-                        depth = 1,
-                    )
+                val narration = MessageRegexes(settings, assistant, currentConversation.modeInjectionIds, conversationId)
+                    .apply(trimmed, RegexPlacement.SLASH_COMMAND, RegexStage.PERSIST)
                 if (narration.isBlank()) {
                     addError(
                         IllegalStateException(context.getString(R.string.slash_error_sysgen_empty)),
@@ -1114,40 +1078,6 @@ class ChatService(
         return cp == 0xFE0F || cp in 0x1F300..0x1F5FF || cp in 0x1F600..0x1F64F ||
             cp in 0x1F680..0x1F6FF || cp in 0x1F700..0x1F77F || cp in 0x1F900..0x1F9FF ||
             cp in 0x1FA70..0x1FAFF || cp in 0x2600..0x27BF || cp in 0x2B00..0x2BFF
-    }
-
-    private fun preprocessUserInputParts(
-        parts: List<UIMessagePart>,
-        assistant: Assistant,
-        settings: Settings,
-        conversationModeInjectionIds: Set<Uuid> = emptySet(),
-    ): List<UIMessagePart> {
-        // 提示词层只吃非 promptOnly 脚本；markdownOnly 规则留给显示层（isMarkdown=false 天然不生效）
-        val activeStRegex = mergeActiveRegexScripts(settings, assistant, conversationModeInjectionIds)
-            .filter { !it.promptOnly }
-        return parts.map { part ->
-            when (part) {
-                is UIMessagePart.Text -> {
-                    val afterLegacy = part.text.replaceRegexes(
-                        regexes = settings.allRegexesOf(assistant),
-                        scope = AssistantAffectScope.USER,
-                        visual = false,
-                        // 用户输入即将作为最新消息发出，官方深度语义 1 = 最新
-                        depth = 1
-                    )
-                    part.copy(
-                        text = afterLegacy.getStRegexed(
-                            scripts = activeStRegex,
-                            placement = RegexPlacement.USER_INPUT,
-                            isPrompt = false,
-                            depth = 1,
-                        )
-                    )
-                }
-
-                else -> part
-            }
-        }
     }
 
     // ---- 重新生成消息 ----
@@ -2575,7 +2505,9 @@ class ChatService(
             when (chunk) {
                 is GenerationChunk.Messages -> {
                     val lastMsg = chunk.messages.lastOrNull()
-                    val text = lastMsg?.toText() ?: ""
+                    val text = if (generationType == GenerationType.CONTINUE && prompt.isNotBlank() && lastMsg != null) {
+                        lastMsg.continuationDelta(messages.last())
+                    } else lastMsg?.toText().orEmpty()
                     result = text
                     onChunk?.invoke(text, lastMsg?.parts)
                 }
@@ -3466,12 +3398,8 @@ class ChatService(
         val settings = settingsStore.awaitLoaded()
         val assistant = settings.getAssistantById(currentConversation.assistantId)
             ?: settings.getCurrentAssistant()
-        val processedParts = preprocessUserInputParts(
-            parts,
-            assistant,
-            settings,
-            currentConversation.modeInjectionIds,
-        )
+        val processedParts = MessageRegexes(settings, assistant, currentConversation.modeInjectionIds, conversationId)
+            .parts(parts, original.role, RegexStage.PERSIST, edit = true)
         changeMessages(conversationId, setOf(node.id), edit = true) { it.editBranch(node.id, original, processedParts) }
     }
 

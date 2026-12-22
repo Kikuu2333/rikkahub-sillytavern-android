@@ -26,6 +26,7 @@ import me.rerere.rikkahub.data.ai.transformers.OcrTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
 import me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
+import me.rerere.rikkahub.data.ai.transformers.RegexRequestTransformer
 import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer
@@ -63,6 +64,7 @@ class ChatTurnContext(
     val providerSetting: ProviderSetting,
     val conversationId: Uuid,
     val conversationSystemPrompt: String?,
+    val conversationModeInjectionIds: Set<Uuid> = emptySet(),
     val workspaceCwd: String?,
     val memories: List<MemoryFile>,
     val tools: List<Tool>,
@@ -79,6 +81,7 @@ class ChatRequestFactory(
     workspaceRepository: WorkspaceRepository,
 ) {
     private val inputTransformers: List<InputMessageTransformer> = listOf(
+        RegexRequestTransformer,
         TimeReminderTransformer,
         PromptInjectionTransformer,
         PlaceholderTransformer,
@@ -108,6 +111,7 @@ class ChatRequestFactory(
             providerSetting = provider,
             conversationId = conversation.id,
             conversationSystemPrompt = conversation.customSystemPrompt,
+            conversationModeInjectionIds = conversation.modeInjectionIds,
             workspaceCwd = conversation.workspaceCwd,
             memories = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
             tools = chatToolFactory.createTools(
@@ -147,14 +151,17 @@ class ChatRequestFactory(
 
             override suspend fun previewStep(message: UIMessage, newPartsFrom: Int) =
                 message.transformNewParts(newPartsFrom) {
-                    it.visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
+                    it.visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings, turn.conversationId)
                 }
 
             override suspend fun finishStep(message: UIMessage, newPartsFrom: Int) =
                 message.transformNewParts(newPartsFrom) {
-                    it.transforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
-                        .visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
-                        .onGenerationFinish(outputTransformers, context, turn.model, turn.assistant, turn.settings)
+                    it.transforms(outputTransformers, context, turn.model, turn.assistant, turn.settings, turn.conversationId)
+                        .visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings, turn.conversationId)
+                        .onGenerationFinish(
+                            outputTransformers, context, turn.model, turn.assistant, turn.settings, turn.conversationId,
+                            conversationModeInjectionIds = turn.conversationModeInjectionIds,
+                        )
                 }
         }
         return request to hooks
@@ -234,6 +241,8 @@ class ChatRequestFactory(
             assistant = assistant,
             settings = turn.settings,
             processingStatus = processingStatus,
+            conversationId = turn.conversationId,
+            conversationModeInjectionIds = turn.conversationModeInjectionIds,
             workspaceCwd = turn.workspaceCwd,
         )
         val params = TextGenerationParams(

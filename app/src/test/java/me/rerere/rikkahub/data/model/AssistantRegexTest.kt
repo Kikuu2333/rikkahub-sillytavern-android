@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.model
 
+import me.rerere.rikkahub.data.st.regex.RegexStage
+
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,9 +18,8 @@ class AssistantRegexTest {
     private val sample = "<think>chain</think>你好\n世界 <!-- State: ok -->"
 
     @Test
-    fun `default rule affects both display and prompt layers`() {
+    fun `default rule runs at persistence and both copies inherit the result`() {
         // 酒馆默认导入（markdownOnly=false, promptOnly=false → visualOnly=false）
-        // 官方语义是两层都生效；旧实现 strict equality 导致显示层永远不命中
         val reg = AssistantRegex(
             id = kotlin.uuid.Uuid.random(),
             findRegex = "<think>[\\s\\S]*?</think>",
@@ -26,8 +27,10 @@ class AssistantRegexTest {
             affectingScope = setOf(AssistantAffectScope.ASSISTANT),
         )
         val a = assistant(reg)
-        val display = sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true)
-        val prompt = sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = false)
+        val stored = sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, RegexStage.PERSIST)
+        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, RegexStage.DISPLAY))
+        val display = stored.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY)
+        val prompt = stored.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.REQUEST)
         assertEquals("你好\n世界 <!-- State: ok -->", display)
         assertEquals(display, prompt)
     }
@@ -42,8 +45,8 @@ class AssistantRegexTest {
             visualOnly = true,
         )
         val a = assistant(reg)
-        assertEquals("<think>chain</think>你好\n世界 ", sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true))
-        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = false))
+        assertEquals("<think>chain</think>你好\n世界 ", sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.DISPLAY))
+        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.REQUEST))
     }
 
     @Test
@@ -55,7 +58,7 @@ class AssistantRegexTest {
             affectingScope = setOf(AssistantAffectScope.USER),
         )
         val a = assistant(reg)
-        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true))
+        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.PERSIST))
     }
 
     @Test
@@ -74,7 +77,7 @@ class AssistantRegexTest {
             replaceString = "",
             affectingScope = setOf(AssistantAffectScope.ASSISTANT),
         ))
-        assertEquals("ab", multiLine.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true))
+        assertEquals("ab", multiLine.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.PERSIST))
     }
 
     @Test
@@ -86,7 +89,7 @@ class AssistantRegexTest {
             affectingScope = setOf(AssistantAffectScope.ASSISTANT),
         )
         val a = assistant(reg)
-        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, visual = true))
+        assertEquals(sample, sample.replaceRegexes(a, AssistantAffectScope.ASSISTANT, stage = RegexStage.PERSIST))
     }
 
     // ---- 酒馆正则脚本导入映射 ----
@@ -124,9 +127,8 @@ class AssistantRegexTest {
                "placement":[],"markdownOnly":false,"promptOnly":true}"""
         )
         assertFalse(reg.visualOnly)
-        // placement 为空按官方保守策略映射为两者
-        assertTrue(AssistantAffectScope.USER in reg.affectingScope)
-        assertTrue(AssistantAffectScope.ASSISTANT in reg.affectingScope)
+        assertTrue(reg.promptOnly)
+        assertTrue(reg.affectingScope.isEmpty())
     }
 
     @Test

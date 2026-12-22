@@ -1,0 +1,261 @@
+        fun context(actor:Assistant,config:Settings=Settings(),type:GenerationType=GenerationType.NORMAL,
+                    ids:Set<Uuid> = emptySet(),prev:UIMessage?=null) =
+            TransformerContext(Context(),Model(),actor,config,chat,ids,generationType=type,previousOutput=prev)
+        suspend fun request(ctx:TransformerContext,rows:List<UIMessage>) =
+            wire(PlaceholderTransformer.transform(ctx,RegexRequestTransformer.transform(ctx,rows)))
+        fun store(ctx:TransformerContext,msg:UIMessage,edit:Boolean=false) =
+            msg.copy(parts=ctx.messageRegexes.parts(msg.parts,msg.role,RegexStage.PERSIST,edit=edit))
+        fun display(ctx:TransformerContext,msg:UIMessage,depth:Int=0):String {
+            val user=msg.role==MessageRole.USER
+            val scripts=mergeActiveRegexScripts(ctx.settings,ctx.assistant,ctx.conversationModeInjectionIds)
+            val scope=if(user) AssistantAffectScope.USER else AssistantAffectScope.ASSISTANT
+            val place=if(user) 1 else 2
+            val first=computePureKotlinRegexedText(msg.toText(),scripts,ctx.assistant,scope,place,depth,"User",chat.toString())
+            check(computeStRegexedText(msg.toText(),scripts,ctx.assistant,scope,place,depth,"User",chat.toString())==first)
+            return first
+        }
+        val original=listOf(UIMessage.user("A"),UIMessage.assistant("A"))
+        for (source in listOf("native","raw","global","card")) {
+            for (md in listOf(false,true)) for (prompt in listOf(false,true)) {
+                val json=rule(md,prompt)
+                val copy=Json.decodeFromString<AssistantRegex>(Json.encodeToString(imported(json)))
+                check(copy.visualOnly==md && copy.promptOnly==prompt)
+                val exported=imported(copy.toRegexScriptJson().toString())
+                check(exported.visualOnly==md && exported.promptOnly==prompt)
+                val js=jsonToAssistantRegex(copy.toTavernRegexJson("character"))
+                check(js.visualOnly==md && js.promptOnly==prompt)
+                val actor=when(source) {
+                    "native" -> Assistant(regexes=listOf(copy.copy(stSourceId=null,minDepth=0,maxDepth=0)))
+                    "card" -> Assistant(regexes=listOf(copy),tavernData=card(json))
+                    "raw" -> Assistant(tavernData=card(json))
+                    else -> Assistant()
+                }
+                val ctx=context(actor,if(source=="global") Settings(regexGroups=listOf(RegexGroup(regexes=listOf(copy)))) else Settings())
+                val rows=RegexOutputTransformer.onGenerationFinish(ctx,listOf(store(ctx,original[0]),original[1]))
+                val persisted=if(!md && !prompt) "AA" else "A"
+                val shown=if(md) "AA" else persisted
+                val sent=if(prompt) "AA" else persisted
+                check(rows.all { it.toText()==persisted })
+                repeat(2) {
+                    check(rows.all { display(ctx,it)==shown })
+                    check(RegexVisualTransformer.visualTransform(ctx,rows).all { it.toText()==shown })
+                }
+                val actual=request(ctx,rows)
+                println("$source md=$md prompt=$prompt raw=A stored=$persisted shown=$shown wire=$actual")
+                check(actual==listOf(sent,sent) && original.all { it.toText()=="A" })
+            }
+        }
+        val provider=Recording(api).apply { scenario="wire" }
+        val loop=GenerationLoop(Context(),ProviderManager(provider),Json,MemoryRepository(),ConversationRepository(),
+            PluginToolProvider(),UsageRecorder())
+        val config=Settings(providers=listOf(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1:${server.address.port}",apiKey="fixture")))
+        suspend fun generate(actor:Assistant,rows:List<UIMessage>,type:GenerationType,expected:String):List<UIMessage> {
+            val stages=loop.generateText(settings=config,model=Model(modelId="probe"),messages=rows,
+                inputTransformers=listOf(RegexRequestTransformer,PlaceholderTransformer),
+                outputTransformers=listOf(RegexOutputTransformer),assistant=actor,conversationId=chat,generationType=type)
+                .filterIsInstance<GenerationChunk.Messages>().map { it.messages }.toList()
+            val body=Json.parseToJsonElement(bodies.remove()).jsonObject.getValue("messages").jsonArray
+            println("$type stream=${actor.streamOutput} wire=$body frames=${stages.map{it.last().toText()}}")
+            check(body.last().jsonObject["content"]?.jsonPrimitive?.content==expected)
+            check(stages.all { "<html" !in it.last().toText() })
+            return stages.last()
+        }
+        for (stream in listOf(true,false)) {
+            val actor=Assistant(streamOutput=stream,tavernData=card(rule()+","+rule(prompt=true).replace("AA","AX")))
+            val ctx=context(actor)
+            val input=listOf(store(ctx,original[0]))
+            val first=generate(actor,input,GenerationType.NORMAL,"AXAX")
+            check(first.map { it.toText() }==listOf("AA","AA"))
+            val regen=generate(actor,input,GenerationType.REGENERATE,"AXAX")
+            check(regen.last().toText()=="AA")
+            val more=generate(actor,first,GenerationType.CONTINUE,"AXAX")
+            check(more.last().continuationDelta(first.last())=="AA")
+        }
+        // R03. Execute a tool loop in the production accumulator, observe both provider calls.
+        provider.scenario="tool"
+        provider.calls.clear()
+        val toolsActor=Assistant(regexes=listOf(imported(rule()),imported(rule(prompt=true).replace("AA","AX"))))
+        val frozen=UIMessage.assistant("AA")
+        val toolRows=listOf(frozen,UIMessage.user("AA"))
+        val finished=loop.generateText(settings=config,model=Model(modelId="probe"),messages=toolRows,
+            inputTransformers=listOf(RegexRequestTransformer,PlaceholderTransformer),
+            outputTransformers=listOf(RegexOutputTransformer),assistant=toolsActor,conversationId=chat,
+            tools=listOf(me.rerere.ai.core.Tool("plugin_probe","fixture") { listOf(UIMessagePart.Text("A")) }))
+            .filterIsInstance<GenerationChunk.Messages>().last().messages
+        check(provider.calls.size==2 && finished.take(2)==toolRows)
+        check(provider.calls.all { call -> call.messages.count { it.toText()=="AXAX" }==2 })
+        val withTool=UIMessage.assistant("AA").copy(parts=listOf(UIMessagePart.Text("AA"),UIMessagePart.Tool("call","t","{}")))
+        val appended=withTool.copy(parts=withTool.parts+UIMessagePart.Text("A"))
+        val next=RegexOutputTransformer.onGenerationFinish(context(toolsActor,prev=withTool),listOf(frozen,appended))
+        check(next.first()==frozen && next.last().parts.filterIsInstance<UIMessagePart.Text>().map { it.text }==listOf("AA","AA"))
+        provider.scenario="wire"
+
+        // R04. Import to default-off folder, serialize and rebuild with only persistent preset ownership.
+        val mode=PromptInjection.ModeInjection(presetGroup="p")
+        val preset="""{"extensions":{"regex_scripts":[${rule()}]}}"""
+        val base=Settings(modeInjections=listOf(mode),huadengSettings=Huadeng(tavernPresets=mapOf("p" to Json.parseToJsonElement(preset))))
+        val (off,count)=applyStPresetBundleCompat(base,checkNotNull(parseStPresetBundleCompat(preset,"p")))
+        val folder=off.regexGroups.single()
+        check(count==1 && !folder.enabled)
+        val restored=Json.decodeFromString<RegexGroup>(Json.encodeToString(folder.copy(enabled=true)))
+        val on=off.copy(regexGroups=listOf(restored))
+        val ids=setOf(mode.id)
+        fun persist(actor:Assistant,settings:Settings,bindings:Set<Uuid> = ids) =
+            store(context(actor,settings,ids=bindings),original.first()).toText()
+        check(persist(Assistant(),off)=="A" && persist(Assistant(),on)=="AA")
+        check(persist(Assistant(),base,emptySet())=="A" && persist(Assistant(),base)=="AA")
+        check(persist(Assistant(modeInjectionIds=ids),base,emptySet())=="AA")
+        check(persist(Assistant(),base.copy(modeInjections=listOf(mode.copy(enabled=false))))=="A")
+        val muted=restored.copy(regexes=restored.regexes.map { it.copy(enabled=false) })
+        check(persist(Assistant(),on.copy(regexGroups=listOf(muted)))=="A")
+        val mirror=Assistant(regexes=listOf(imported(rule())),tavernData=card(rule()))
+        check(persist(mirror.copy(regexesEnabled=false),Settings())=="A")
+        check(persist(mirror.copy(regexesEnabled=false),on)=="AA")
+        check(persist(mirror.copy(regexes=mirror.regexes.map { it.copy(enabled=false) }),Settings())=="A")
+        val repeated = rule()+","+rule()
+        val copies = SillyTavernRegexImporter.parse("[$repeated]")
+        check(copies.size==1 && persist(Assistant(regexes=copies,tavernData=card(repeated)),Settings())=="AA")
+        val oldDual=imported(rule(true,true)).copy(stSourceId=null,visualOnly=false)
+        val restoredDual=context(Assistant(regexes=listOf(oldDual),tavernData=card(rule(true,true))))
+        check(store(restoredDual,original.last()).toText()=="A")
+        check(display(restoredDual,original.last())=="AA" && request(restoredDual,original)==listOf("AA","AA"))
+        check(persist(mirror,on)=="AAAA") // two distinct owners
+        check(persist(Assistant(regexes=listOf(imported(rule()).copy(findRegex="A",replaceString="B"))),
+            Settings(regexGroups=listOf(RegexGroup(regexes=listOf(imported(rule()).copy(findRegex="B",replaceString="C"))))))=="C")
+        println("R03/R04 two tool steps, source gates, ordering, mirrors and restart config passed")
+
+        // R05. Distinguish null, zero, -1, history truncation and non-chat rows.
+        val bound=imported(rule(true,true)).copy(minDepth=0,maxDepth=0)
+        val actor=Assistant(regexes=listOf(bound))
+        val rules=context(actor).messageRegexes
+        fun depth(d:Int?)=rules.apply("A",2,RegexStage.REQUEST,d)
+        check(depth(null)=="AA" && depth(-1)=="A" && depth(0)=="AA" && depth(1)=="A")
+        check(display(context(actor),original.last(),0)=="AA" && display(context(actor),original.last(),1)=="A")
+        val range=context(actor.copy(regexes=listOf(bound.copy(minDepth=1,maxDepth=2)))).messageRegexes
+        check((0..3).map { range.apply("A",2,RegexStage.REQUEST,it) }==listOf("A","AA","AA","A"))
+        val injected=UIMessage.user("A")
+        val mixed=listOf(original.first(),UIMessage.system("A"),injected,original.last(),UIMessage.user("A").withHidden())
+        val projection=original.associate { it.id to MacroSource(it.id) }
+        val ctx=TransformerContext(Context(),Model(),actor,Settings(),chat,macroSources=projection)
+        check(RegexRequestTransformer.transform(ctx,mixed).map{it.toText()}==listOf("A","A","A","AA","A"))
+        check(request(context(actor,type=GenerationType.CONTINUE),original)==listOf("AA","A"))
+        val trimmed=(listOf(UIMessage.user("drop"))+original).limitContext(1)
+        check(trimmed.size==1 && request(context(actor),trimmed)==listOf("AA"))
+        val edit=imported(rule()).copy(runOnEdit=true,affectingScope=setOf(AssistantAffectScope.ASSISTANT),minDepth=8)
+        val editing=context(Assistant(regexes=listOf(edit,imported(rule()))))
+        check(original.map { store(editing,it,true).toText() }==listOf("A","AA"))
+        check(store(context(Assistant(regexes=listOf(edit.copy(affectingScope=setOf(AssistantAffectScope.USER))))),original.first(),true).toText()=="AA")
+        check(store(context(actor),original.last(),true).toText()=="A")
+        val reasoning=imported(rule().replace("[1,2]","[6]"))
+        check(context(Assistant(regexes=listOf(reasoning))).messageRegexes
+            .apply("A",6,RegexStage.PERSIST)=="AA")
+        check(store(context(Assistant(regexes=listOf(reasoning))),original.last()).toText()=="A")
+        println("R05 depth, edit and placement passed")
+
+        // R06. An ST slash literal without g is first-match, unlike native Kotlin replacement.
+        val rich=imported("""{"scriptName":"r","findRegex":"/({{char}})(?<tail>xy)/","replaceString":"[$1|$<tail>|{{match}}|{{user}}]","trimStrings":["x"],"substituteRegex":2,"placement":[2]}""")
+        fun replace(r:AssistantRegex,value:String)=context(Assistant(name="B.",regexes=listOf(r))).messageRegexes
+            .apply(value,2,RegexStage.PERSIST)
+        check(replace(rich,"BBxy B.xy B.xy")=="BBxy [B.|y|B.y|User] B.xy")
+        check(replace(rich.copy(substituteRegex=1),"BBxy")=="[BB|y|BBy|User]")
+        val first=imported(rule()).copy(findRegex="/A/")
+        check(replace(first,"AA")=="AAA")
+        check(replace(first.copy(stSourceId=null),"AA")=="AAAA")
+        println("R06 captures, trim, escaped/raw find and replacement passed")
+
+        val tag="BODY<status>7</status>"
+        val html="\n```html\n<!DOCTYPE html><html><body><section id='status'>HP $1</section></body></html>\n```"
+        fun statusRule(md:Boolean)=JsonObject(Json.parseToJsonElement(rule(md,!md)).jsonObject+mapOf(
+            "scriptName" to JsonPrimitive(if(md) "panel" else "hide"),
+            "findRegex" to JsonPrimitive("<status>([0-9]+)</status>"),
+            "replaceString" to JsonPrimitive(if(md) html else "")
+        )).toString()
+        val scripts=listOf(statusRule(false),statusRule(true))
+        response.set(tag)
+        for (stream in listOf(true,false)) {
+            val frontend=Assistant(streamOutput=stream,regexes=scripts.map(::imported),tavernData=card(scripts.joinToString()))
+            val render=context(frontend)
+            val input=listOf(store(render,UIMessage.user(tag)))
+            for (type in listOf(GenerationType.NORMAL,GenerationType.REGENERATE)) {
+                val rows=generate(frontend,input,type,"BODY")
+                check(rows.all { it.toText()==tag } && request(render,rows)==listOf("BODY","BODY"))
+                repeat(2) {
+                    StRegexTextCache.clear()
+                    val compat=display(render,rows.last())
+                    val whole=RegexVisualTransformer.visualTransform(render,rows)
+                    check(whole.all { it.toText()==compat })
+                    val panel=splitMixedMessagePieces(compat).filterIsInstance<MixedContentPiece.HtmlPanel>().single()
+                    val page=splitCardSegments(whole.last().toText()).single { it.first }.second
+                    check(listOf(panel.html,page).all { "HP 7" in it && "</html>" in it })
+                    File(args[0],"panel.html").writeText(panel.html)
+                    File(args[0],"page.html").writeText(page)
+                    check(computeStRegexedTextAsync(tag,mergeActiveRegexScripts(Settings(),frontend),frontend,
+                        AssistantAffectScope.ASSISTANT,2,0,"User",chat.toString())==compat)
+                }
+            }
+        }
+        println("R07 stored=$tag, shown=BODY + HTML HP 7, wire=BODY")
+        val writes="{{setvar::bad::1}}{{incglobalvar::oops}}"
+        val onlyShow=imported(rule(true)).copy(replaceString="DISPLAY$writes")
+        val onlySend=imported(rule(prompt=true)).copy(replaceString="WIRE")
+        val book=Lorebook(entries=listOf("WIRE","DISPLAY","SCAN").map {
+            PromptInjection.RegexInjection(keywords=listOf(it),content="hit-$it",role=MessageRole.SYSTEM)
+        })
+        val wi=onlySend.copy(affectingScope=emptySet(),extraPlacements=listOf(5),findRegex="hit-",replaceString="hit-WI-")
+        val reader=Assistant(regexes=listOf(onlyShow,onlySend,wi),lorebookIds=setOf(book.id))
+        val version=vars.mutationVersion
+        repeat(3) {
+            StRegexTextCache.clear()
+            check(display(context(reader),original.last()).startsWith("DISPLAY"))
+        }
+        for (pos in listOf("chat","none")) {
+            val prefix=if(pos=="none") "SCAN" else "SEND-A"
+            InjectedPromptStore.command(chat.toString(),pos,InjectedPromptStore.InjectedPrompt(
+                pos,pos,0,"user","$prefix$writes",pos=="none",false))
+        }
+        val op=checkNotNull(DynamicPrompts.start(chat.toString(),reader.id.toString(),null,"normal"))
+        val dynamic=TransformerContext(Context(),Model(),reader,Settings(),chat,
+            dynamicPrompts=op,chatIds=listOf(original.first().id))
+        val pre=RegexRequestTransformer.transform(dynamic,original.take(1))
+        PlaceholderTransformer.prepareDynamic(dynamic,pre)
+        var frozenWorld:List<PromptInjection>?=null
+        repeat(2) {
+            val world=transformMessages(pre,reader,emptyList(),listOf(book),dynamicScan=op.scan,
+                worldRegex={ value,d -> dynamic.messageRegexes.apply(value,5,RegexStage.REQUEST,d) },
+                onResolved={ frozenWorld=it },frozenInjections=frozenWorld)
+            val sent=wire(PlaceholderTransformer.transform(dynamic,world))
+            println("R08 $sent")
+            check("WIRE" in sent && sent.any { "hit-WI-SCAN" in it && "hit-WI-WIRE" in it })
+            check(sent.none { "DISPLAY" in it || "WI-WI-" in it || it=="SCAN" } && sent.any { it.startsWith("SEND-A") })
+        }
+        op.close()
+        InjectedPromptStore.clearCommands(chat.toString())
+        check(vars.mutationVersion==version && vars.macroGet(chat.toString(),"bad")==null && vars.macroGet(null,"oops")==null)
+        // R09. Restore the same old row with different rules without patching history.
+        val legacy=Json.decodeFromString<AssistantRegex>("""{"id":"11111111-1111-1111-1111-111111111111","name":"dup","findRegex":"/A/g","replaceString":"AA","affectingScope":["ASSISTANT"]}""")
+        val saved=Json.encodeToString(frozen)
+        for (enabled in listOf(false,true,false)) {
+            val cold=Json.decodeFromString<UIMessage>(saved)
+            val loaded=context(Assistant(regexes=listOf(legacy.copy(enabled=enabled))))
+            check(request(loaded,listOf(cold))==listOf("AA") && display(loaded,cold)=="AA")
+            check(Json.encodeToString(cold)==saved)
+        }
+        println("R09 old row stable, mutationVersion=$version")
+
+        // Same source, two Text parts projected into one continuation row. A prompt
+        // replacement must leave F09's part identity intact, even across the newline.
+        val historical=UIMessage.assistant("A{{incvar::left}}").copy(
+            parts=listOf(UIMessagePart.Text("A{{incvar::left}}"),UIMessagePart.Text("A{{incvar::right}}")))
+        val projected=UIMessage.assistant(historical.toText())
+        val gate=Assistant(regexes=listOf(onlySend))
+        check(request(context(gate),listOf(historical)).joinToString("").count { it=='1' }==2)
+        val afterFirst=vars.mutationVersion
+        val originals=mapOf(projected.id to MacroSource.projected(historical))
+        repeat(2) {
+            val c=TransformerContext(Context(),Model(),gate,Settings(),chat,generationType=GenerationType.CONTINUE,
+                macroSources=originals)
+            check(request(c,listOf(projected))==listOf("WIRE1\nWIRE1"))
+            check(vars.mutationVersion==afterFirst)
+        }
+        check(originals.getValue(projected.id).projection?.first()=="A{{incvar::left}}")
+        println("R08 continuation F09 projected writes stable v=$afterFirst")

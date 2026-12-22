@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +86,7 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             h = 31 * h + book.hashCode()
         }
         h = 31 * h + assistant.tavernData.hashCode()
+        h = 31 * h + ctx.messageRegexes.requestFingerprint
         return h
     }
 
@@ -126,7 +129,9 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
         val anchors = java.util.concurrent.ConcurrentHashMap<String, String>()
         if (frozen != null) anchors.putAll(frozen.anchors)
 
+        val regexes = ctx.messageRegexes
         val result = transformMessages(
+            worldRegex = { text, depth -> regexes.apply(text, RegexPlacement.WORLD_INFO, RegexStage.REQUEST, depth) },
             messages = messages,
             assistant = ctx.assistant,
             modeInjections = ctx.settings.modeInjections,
@@ -441,6 +446,7 @@ internal fun transformMessages(
     outletSink: ((Map<String, String>) -> Unit)? = null,
     dynamicScan: String = "",
     worldInfoEventSink: ((String, String) -> Unit)? = null,
+    worldRegex: ((String, Int?) -> String)? = null,
 ): List<UIMessage> {
     // 收集所有需要注入的内容（按用户轮冻结时直接复用首轮扫描结果）
     val injections = frozenInjections ?: collectInjections(
@@ -484,7 +490,14 @@ internal fun transformMessages(
     }
 
     // 解析 AUTHOR_NOTE 到实际位置（对已解析的冻结注入是幂等的）
-    val resolvedInjections = injections.map { injection ->
+    // Apply placement 5 after activation, before AN remapping. Frozen rows already include it.
+    val resolvedInjections = injections.mapNotNull { source ->
+        val injection = if (frozenInjections == null && source is PromptInjection.RegexInjection && worldRegex != null) {
+            val depth = source.injectDepth.takeIf { source.position == InjectionPosition.AT_DEPTH }
+            val text = worldRegex(source.content, depth)
+            if (text.isEmpty()) return@mapNotNull null
+            source.copy(content = text)
+        } else source
         if (injection.position == InjectionPosition.AUTHOR_NOTE) {
             when (authorNotePosition) {
                 AuthorNotePosition.IN_CHAT -> when (injection) {

@@ -42,9 +42,23 @@ class TransformerContext(
     val mainId: Uuid? = null,
     val chatIds: List<Uuid> = emptyList(),
     /** Request UUID -> original chat source, before template/injection rows are assembled. */
-    val macroSources: Map<Uuid, MacroSource>? = null,
+    macroSources: Map<Uuid, MacroSource>? = null,
     val macroTurnId: Uuid? = null,
-)
+    val previousOutput: UIMessage? = null,
+) {
+    // A continuation's flattened text and its text-part projection must agree after
+    // request regexes. Never mutate GenerationLoop's original identities across steps.
+    private val projected = if (generationType == GenerationType.CONTINUE) macroSources?.toMutableMap() else null
+    val macroSources: Map<Uuid, MacroSource>? = projected ?: macroSources
+
+    internal fun updateProjection(id: Uuid, source: MacroSource) {
+        projected?.put(id, source)
+    }
+
+    internal val messageRegexes by lazy {
+        MessageRegexes(settings, assistant, conversationModeInjectionIds, conversationId)
+    }
+}
 
 interface MessageTransformer {
     /**
@@ -144,6 +158,7 @@ suspend fun List<UIMessage>.visualTransforms(
     settings: Settings,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -152,6 +167,7 @@ suspend fun List<UIMessage>.visualTransforms(
         settings = settings,
         conversationId = conversationId,
         workspaceCwd = workspaceCwd,
+        conversationModeInjectionIds = conversationModeInjectionIds,
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
@@ -170,6 +186,8 @@ suspend fun List<UIMessage>.onGenerationFinish(
     settings: Settings,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
+    previousOutput: UIMessage? = null,
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -178,6 +196,8 @@ suspend fun List<UIMessage>.onGenerationFinish(
         settings = settings,
         conversationId = conversationId,
         workspaceCwd = workspaceCwd,
+        conversationModeInjectionIds = conversationModeInjectionIds,
+        previousOutput = previousOutput,
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
