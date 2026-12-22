@@ -18,6 +18,9 @@ import kotlin.uuid.Uuid
 object TavernBrowserFixture {
     @JvmStatic
     fun main(args: Array<String>) = runBlocking {
+        val variables = VariableStorage(background = false)
+        val dir = java.nio.file.Files.createTempDirectory("mvu").toFile().apply { deleteOnExit() }
+        variables.initialize(dir.resolve("vars.json"), emptyMap(), emptyMap())
         val lab = "lab" in args
         val initial = UIMessage.assistant(if (lab) "变量兼容性实验开始。" else "Welcome").copy(
             mvuData = if (lab) {
@@ -85,6 +88,10 @@ object TavernBrowserFixture {
             val result = when (request[0].jsonPrimitive.content) {
                 "chat" -> inbox.chat
                 "open" -> inbox.open()
+                "variables" -> runCatching {
+                    val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }
+                    variables.request(inbox.chat, parts[1], parts[2]) { inbox.ownsDocument(parts[0]) }
+                }.getOrDefault("")
                 "take" -> inbox.take(payload)
                 "read" -> port.rows(payload, "1")
                 "commit" -> port.write(payload, "1") { attached }.toString()

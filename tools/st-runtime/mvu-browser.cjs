@@ -7,8 +7,9 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const root = path.resolve('app/src/main/assets/st-runtime');
-const origin = 'https://appassets.androidplatform.net';
+const origin = process.argv.includes('--f07-page') ? 'https://rikkahub.local' : 'https://appassets.androidplatform.net';
 const lab = process.argv.includes('--lab');
+const surface = process.argv.includes('--f07-page');
 const reason = process.argv.includes('--reason');
 const before = process.argv.includes('--before');
 
@@ -28,6 +29,11 @@ async function run(page, jvm) {
             return route.fulfill({ body: line.value, contentType: 'text/plain' });
         }
         if (url.pathname === '/version') return route.fulfill({ json: { pkgVersion: '1.19.0' } });
+        if (surface) {
+            const base = path.dirname(root);
+            const file = path.resolve(base, '.' + url.pathname.replace(/^\/assets\//, '/'));
+            return file.startsWith(base + '/') && fs.existsSync(file) ? route.fulfill({path:file}) : route.abort();
+        }
         const asset = decodeURIComponent(url.pathname).replace(/^\/st-runtime\//, '/').replace(/^\/npm\//, '/vendor/npm/');
         const file = path.resolve(root, '.' + asset);
         if (!file.startsWith(root + '/') || !fs.existsSync(file)) return route.abort();
@@ -49,6 +55,8 @@ async function run(page, jvm) {
             emitEvent(name, value) {
                 if (name === 'boot_complete') window.boot = JSON.parse(value);
             },
+            saveThirdPartySettings(json) { window.saved = JSON.parse(json); return true; },
+            variableRequest: (key, type, request) => rpc('variables', JSON.stringify([key, type, request])),
             readMessageRows: request => rpc('read', request),
             commitMessageRows: request => rpc('commit', request) === 'true',
         };
@@ -57,9 +65,12 @@ async function run(page, jvm) {
             RikkaBridge.takeTavernEvent = key => rpc('take', key);
         }
     }, before);
+    if (surface) return require('./f07/browser.cjs')(page, true);
+    if (process.argv.includes('--f07-panel')) return require('./f07/browser.cjs').panel(page);
     await page.goto(origin + '/st-runtime/index.html');
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));
+    if (process.argv.includes('--f07')) return require('./f07/browser.cjs')(page, false);
     if (process.argv.includes('--f05')) return require('./f05/provider.cjs')(page);
     const result = await page.evaluate(async ({ before, lab }) => {
         const bus = SillyTavern.getContext().eventSource;
@@ -218,7 +229,7 @@ async function checkConflicts(page) {
     assert.ok(process.env.MVU_TEST_CP, 'Set MVU_TEST_CP to the compiled JVM test classpath');
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
     const jvm = spawn('java', ['-cp', process.env.MVU_TEST_CP, 'me.rerere.rikkahub.data.st.runtime.TavernBrowserFixture',
-        ...(lab ? ['lab'] : []), ...(reason ? ['reason'] : [])],
+        ...(surface ? ['page'] : []), ...(lab ? ['lab'] : []), ...(reason ? ['reason'] : [])],
         { stdio: ['pipe', 'pipe', 'inherit'] });
     try {
         await run(await browser.newPage(), jvm);

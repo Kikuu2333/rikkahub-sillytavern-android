@@ -27,7 +27,7 @@ for path in [data/'st/runtime/InjectedPromptStore.kt',data/'st/runtime/Injection
              tests/'MacroEngineTest.kt',tests/'data/ai/transformers/AuthorsNoteTransformerTest.kt']:
     put(path.name,read(path))
 # Remove display composables only. Keep the actual resolver lambdas, cache, variable
-# backend, flush, and transform. No device APIs are used by these samples.
+# backend and transform. No device APIs are used by these samples.
 p=read(b/'PlaceholderTransformer.kt')
 p=re.sub(r'^import (androidx\..*|android.os\..*|org.koin\..*|me.rerere.rikkahub.R)$','',p,flags=re.M)
 p=re.sub(r'\{ Text\(.*?\) \}\) \{','{}) {',p)
@@ -35,8 +35,15 @@ p=p.replace('@Composable ','').replace(', KoinComponent','').replace('get<Settin
 p=re.sub(r'    private fun Context.batteryLevel.*?\n    }','    private fun Context.batteryLevel(): Int = error("not available")',p,flags=re.S)
 p=re.sub(r'^ +".*\$\{Build\..*$', '            error("not available")',p,flags=re.M)
 # Observe the real mutable backend (including writes that never reach flush).
-p,n=re.subn(r'(        override fun (?:set|delete)\(chatKey: .*?\) \{)',r'\1\n            fixture.backendMutations++',p)
-assert n==2
+if old:
+    p,n=re.subn(r'(        override fun (?:set|delete)\(chatKey: .*?\) \{)',r'\1\n            fixture.backendMutations++',p)
+    assert n==2
+else:
+    # F07 publishes every edit synchronously. Observe even a write followed by rollback.
+    for path in [data/'st/runtime/TavernVariableStore.kt',*(data/'st/macro').glob('*.kt')]:
+        put('ST'+path.name,read(path))
+
+
 put('PlaceholderTransformer.kt',p)
 put('Counters.kt','package fixture\nvar backendMutations=0\nvar dynamicEvaluations=0\n')
 engine=read(b/'MacroEngine.kt')
@@ -102,7 +109,19 @@ class SettingsStore(initial:Settings) {
 '''+between(read(data/'datastore/SettingsExt.kt'),'fun Settings.authorNoteEntriesOrLegacy()', '\n/**'))
 put('Owner.kt',(here/'owner-probe.kt.in').read_text())
 prepare='' if old else between(t,'        if (ctx.dynamicPrompts?.needsRender','        // A scan-only')
-put('Probe.kt',(here/'macro-probe.kt.in').read_text().replace('BEFORE',str(old).lower()).replace('// PREPARE',prepare))
+probe=(here/'macro-probe.kt.in').read_text().replace('BEFORE',str(old).lower()).replace('// PREPARE',prepare)
+if not old:
+    probe=probe.replace('import android.content.Context','import android.content.Context\nimport me.rerere.rikkahub.data.st.runtime.TavernVariableStore as Vars')
+    probe=probe.replace('fun main()', 'fun main(args:Array<String>)')
+    probe=probe.replace('    expanded()', '    expanded(args)').replace('fun expanded()', 'fun expanded(args:Array<String>)')
+    probe=probe.replace('    val book=Lorebook','''    Vars.initialize(java.io.File(args[0], "f06-vars.json"), emptyMap(), config.macroChatVariables)
+    val initialVersion=Vars.mutationVersion
+    val book=Lorebook''')
+    probe=probe.replace('backendMutations==0','Vars.mutationVersion==initialVersion && Vars.macroGet(chat.toString(),"x")=="7"')
+    if '--f07' in sys.argv:
+        import runpy
+        runpy.run_path(str(here.parent/'f07/fixtures.py'),init_globals=globals())
+put('Probe.kt',probe)
 jar=Path(os.environ['F05_OUT'])
 cp=':'.join([str(jar),*map(str,Path(os.environ['F05_LIB']).glob('*.jar'))])
 sp.run(['java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-nowarn',
@@ -111,6 +130,11 @@ run=['java','-cp',f'{out}/probe.jar:{cp}']
 trace=out/'trace.jsonl'
 sp.run(['node','--test',here/'late.test.mjs'],env=dict(os.environ,F06_TRACE=str(trace),F06_BEFORE=str(int(old))),check=True)
 sp.run(run+['fixture.OwnerKt',trace,str(old).lower()],check=True)
-sp.run(run+['fixture.ProbeKt'],check=True)
+sp.run(run+['fixture.ProbeKt',str(out)],check=True)
 sp.run(run+['org.junit.runner.JUnitCore','me.rerere.rikkahub.MacroEngineTest',
            'me.rerere.rikkahub.data.ai.transformers.AuthorsNoteTransformerTest'],check=True)
+
+if '--f07' in sys.argv:
+    sp.run(run+['org.junit.runner.JUnitCore','me.rerere.rikkahub.MacroVarSlashOpsTest','me.rerere.rikkahub.VariableStorageTest',
+                'me.rerere.rikkahub.data.st.macro.MacroSubstitutionTest','me.rerere.rikkahub.data.st.script.StSlashParserTest'],check=True)
+    sp.run(run+['fixture.CrossKt',str(out),str(here.parent/'f07/cross.mjs')],check=True)

@@ -1,0 +1,130 @@
+package fixture
+
+import android.content.Context
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.lang.reflect.Proxy
+import java.net.InetSocketAddress
+import java.util.concurrent.LinkedBlockingQueue
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import me.rerere.ai.provider.*
+import me.rerere.ai.provider.providers.openai.ChatCompletionsAPI
+import me.rerere.ai.ui.*
+import me.rerere.ai.util.KeyRoulette
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore as vars
+import me.rerere.rikkahub.data.st.script.*
+import me.rerere.rikkahub.ui.components.ai.*
+import okhttp3.OkHttpClient
+
+private val ids = listOf("A","B","C").associateWith { Uuid.random() }
+private val actor = Assistant(name="shared")
+private val other = Assistant(name="other")
+private val config = Settings(macroGlobalVariables=mapOf("x" to "stale"),
+    macroChatVariables=ids.values.associate { it.toString() to mapOf("x" to "stale") })
+
+fun main(args: Array<String>) = runBlocking {
+    vars.initialize(File(args[0],"vars.json"), emptyMap(), emptyMap())
+    SettingsStore.fixture = SettingsStore(config)
+    val process = ProcessBuilder("node",args[1]).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+    val input = process.inputStream.bufferedReader()
+    val output = process.outputStream.bufferedWriter()
+    var owner = RuntimeBinding()
+    var key = ""
+    while (true) {
+        val packet = Json.parseToJsonElement(input.readLine() ?: break).jsonArray.map { it.jsonPrimitive.content }
+        val (method, a, b, c) = packet
+        val chat = owner.chatId.orEmpty()
+        val assistant = if (chat == ids["C"].toString()) other else actor
+        val valid = { a == key && activeConversationId == chat }
+        val response = when(method) {
+            "bind" -> {
+                activeConversationId = ids.getValue(a).toString()
+                owner = owner.bind(activeConversationId, (if (a=="C") other else actor).id.toString())
+                key = Uuid.random().toString()
+                key
+            }
+            "variables" -> runCatching { vars.request(chat,b,c,valid) }.getOrDefault("")
+            "slash" -> {
+                val host = Proxy.newProxyInstance(StSlashHost::class.java.classLoader, arrayOf(StSlashHost::class.java)) { _, method, data ->
+                    when(method.name) {
+                        "varOp" -> vars.slash(chat,data[0] as String,data[1] as String,data[2] as String,valid)
+                        "getChatKey" -> chat
+                        "expandMacros" -> evaluateMacrosFromJs(data[0] as String)
+                        else -> error(method.name)
+                    }
+                } as StSlashHost
+                StSlashExecutor.execute(b,host)
+            }
+            "input" -> applyMacroVarSlash(null,SlashVarOp.valueOf(a),b,c,chat)
+            "display" -> buildMacroSubstitutor("A","B",chat)(a)
+            "js" -> evaluateMacrosFromJs(b,"{}") { valid() && it==chat }
+            "greeting" -> PlaceholderTransformer.substituteGreetingMacros(Context(),config,assistant,a,Uuid.parse(chat))
+            "request" -> {
+                val ctx=TransformerContext(Context(),Model(),assistant,config,Uuid.parse(chat))
+                PlaceholderTransformer.transform(ctx,listOf(UIMessage.user(a))).single().toText()
+            }
+            else -> error(method)
+        }
+        output.write(JsonPrimitive(response).toString()+"\n")
+        output.flush()
+    }
+    check(process.waitFor()==0)
+    val version=vars.mutationVersion
+    val attack="{{setvar::x::leak}}{{.x++}}{{getvar::x}}"
+    check(PlaceholderTransformer.substituteGreetingMacros(Context(),config,actor,attack,null)=="")
+    check(buildMacroSubstitutor("A","B",null)(attack)=="")
+    check(vars.mutationVersion==version)
+    wire(ids.getValue("A"))
+}
+
+// Exercise the actual OpenAI serializer and inspect the loopback request body.
+private suspend fun wire(chat:Uuid) {
+    val bodies=LinkedBlockingQueue<String>()
+    val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+    server.createContext("/chat/completions") { exchange ->
+        bodies.add(exchange.requestBody.bufferedReader().readText())
+        val bytes="""{"choices":[{"message":{"role":"assistant","content":"ok"}}]}""".toByteArray()
+        exchange.responseHeaders.add("Content-Type","application/json")
+        exchange.sendResponseHeaders(200,bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+    server.start()
+    val client=OkHttpClient.Builder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
+    try {
+        val book=Lorebook(entries=listOf(PromptInjection.RegexInjection(keywords=listOf("SCAN-wireA"),content="HIT07")))
+        val assistant=Assistant(name="wire",lorebookIds=setOf(book.id))
+        val user=UIMessage.user("REQUEST-{{getvar::x}}-{{getglobalvar::x}}").copy(mvuData="secret",mvuRevision=11)
+        val writes="{{getvar::x}}/{{incvar::x}}/{{.x++}}/{{setvar::x::oops}}{{getglobalvar::x}}"
+        for (pos in listOf("chat","none")) {
+            val prefix=if(pos=="chat") "SEND" else "SCAN"
+            InjectedPromptStore.command(chat.toString(),pos,InjectedPromptStore.InjectedPrompt(
+                pos,pos,0,"user","$prefix-$writes",true,false))
+        }
+        val revision=vars.mutationVersion
+        val op=checkNotNull(DynamicPrompts.start(chat.toString(),assistant.id.toString(),null,"normal"))
+        val ctx=TransformerContext(Context(),Model(),assistant,config,chat,dynamicPrompts=op,chatIds=listOf(user.id))
+        PlaceholderTransformer.prepareDynamic(ctx,listOf(user))
+        val world=transformMessages(listOf(user),assistant,emptyList(),listOf(book),dynamicScan=op.scan)
+        val messages=PlaceholderTransformer.transform(ctx,world)
+        val api=ChatCompletionsAPI(client,KeyRoulette.default())
+        api.generateText(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1:${server.address.port}",apiKey="fixture"),
+            messages,TextGenerationParams(Model(modelId="probe")))
+        val body=Json.parseToJsonElement(bodies.remove()).jsonObject.getValue("messages").toString()
+        println("V02 request $body")
+        check("SCAN-wireA/wireA/wireA/wireG" in op.scan)
+        check("HIT07" in body && "SCAN-" !in body && "REQUEST-wireA-wireG" in body)
+        check("SEND-wireA/wireA/wireA/wireG" in body && "secret" !in body && "stale" !in body)
+        check(vars.mutationVersion==revision && user.mvuData=="secret" && user.mvuRevision==11L)
+        op.close()
+    } finally {
+        server.stop(0)
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+}
