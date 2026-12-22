@@ -1,6 +1,31 @@
 # HD-4A · F07 变量作用域与同源存储
 
-**HD-4A.1 修订完成，等待独立复审。** 固定正式基线 `1b214b1e2c05ecb26d0f7808e1125d62dc495af2`，修订起点 `f8bf7e8447b128bd6149ca859dc450455d267c77`，业务与测试 [59293454516d908b6dcff29debd26ece5a9cfd20](https://github.com/Kikuu2333/rikkahub-sillytavern-android/commit/59293454516d908b6dcff29debd26ece5a9cfd20)。[仅本轮差异](https://github.com/Kikuu2333/rikkahub-sillytavern-android/compare/f8bf7e8447b128bd6149ca859dc450455d267c77...review/hd-4a)。F07 尚未接受。
+**HD-4A.2 修订完成，等待独立复审。** 正式基线 `1b214b1e2c05ecb26d0f7808e1125d62dc495af2`，修订起点 `7cb25efd8ae45273886e3b8b9acf3f0abab17e8f`，业务与测试 [d6d35a2a9589c3c250a52440fca8efc5ad6bf30e](https://github.com/Kikuu2333/rikkahub-sillytavern-android/commit/d6d35a2a9589c3c250a52440fca8efc5ad6bf30e)。[本轮差异](https://github.com/Kikuu2333/rikkahub-sillytavern-android/compare/7cb25efd8ae45273886e3b8b9acf3f0abab17e8f...review/hd-4a)。未正式接受 F07。
+
+## HD-4A.2 · 直接操作 ST context 的引用
+
+在 7cb25ef 上先以 Node 运行生产 mirror 和 guardVariableContext，使用同一可控同步桥读取提交后的状态。修改后重跑同一探针，并用 Chromium、生产资产和缓存 JVM 存储验证 chat 及 global。
+
+| 场景 | 修订前 | 修订后 |
+| --- | --- | --- |
+| P04 顶层赋值 | 赋值后用原引用增加 y，保存仅得 `{"x":7}` | 得 `{"x":7,"y":3}`，原引用再次保存可更新 y |
+| P04 嵌套赋值 | 已保存的 n.v 通过外部引用从 2 改到 3，再保存仍为 2 | 读回 3。外部数组及元素修改、跨刷新与不同键合并、连续保存通过。同键冲突拒绝，权威值保留 8。修改 JSR 副本不提交 |
+| P05 旧 frame | 主文档仍有效，失效 frame 持有的引用写 y=99，主页面保存后实际读到 99 | 顶层、嵌套、数组、数组项和删除均明确报 Expired variable reference。再改原始赋值对象并由主页面保存，权威树仅增加主页面的 valid 键 |
+
+[variable-port.js](../app/src/main/assets/st-runtime/shims/variable-port.js) 保留普通 JSON 赋值对象，在读取和显式保存边界检查外部引用的修改，沿原版本协议提交顶层差异。每个镜像只保留最近一份有外部对象赋值的已保存草稿。刷新或无外部对象赋值的代理保存不会让其丢失。跨多个版本重新赋入其他外部对象后，不承诺持续追踪过去所有原始别名，建议从当前 context 重新取得引用。无定时复制，不支持循环引用或自定义对象语义。
+
+[runtime.js](../app/src/main/assets/st-runtime/runtime.js) 让 frame 独立持有未提交草稿，读取、修改和保存均校验生命周期。frame 应在有效期内调用自身 context 的保存函数。普通原始对象的直接修改无法由 Proxy 拦截，主页面保存不会读取 frame 草稿。第三方设置仍沿用原有调度。未修改 Kotlin、持久化或迁移协议。
+
+### 本轮测试范围
+
+- 使用缓存 `MVU_TEST_CP=/workspace/f05.jar:/workspace/lib/*` 分别运行 `node tools/st-runtime/mvu-browser.cjs --f07` 和 `--f07-settings`，通过。[浏览器专项](../tools/st-runtime/f07/browser.cjs) 包含 P01、P04、P05 和设置页 global 校验。三个变更 JS 文件的 node --check 及 git diff --check 通过。
+- **完整 cross 未通过**。上轮临时编译产物未保留。现有 /workspace/out/probe.jar 的存储早于 add 协议。优先装载缓存 f05.jar 中的 VariableStorage 后，修订前后均在 cross.mjs 第 81 行失败。缓存 StSlashExecutor 对缺键返回“命令不可用：/getvar”，当前预期为“（未设置）”。仓库原断言保持不变。
+- 仓库外临时副本仅略过依赖新版命令执行器的缺键提示和超限管道两项检查，其余 cross 用例通过，包括 P02、跨会话拒写、冲突和回环请求。此结果仅代表子集。待联合构建使用同版本夹具复跑完整 cross。
+- 未重编 Kotlin，未执行完整 Kotlin 或 Node 矩阵。原 Node 130/131 记录保留。未构建 APK、触发 CI 或执行 Android 仪器、真机、T06。P03 入口与生命周期留联合验收，R01 留 U-R03，F08–F10 未启动。
+
+## HD-4A.1 历史记录
+
+固定正式基线 `1b214b1e2c05ecb26d0f7808e1125d62dc495af2`，修订起点 `f8bf7e8447b128bd6149ca859dc450455d267c77`，业务与测试 [59293454516d908b6dcff29debd26ece5a9cfd20](https://github.com/Kikuu2333/rikkahub-sillytavern-android/commit/59293454516d908b6dcff29debd26ece5a9cfd20)。[仅本轮差异](https://github.com/Kikuu2333/rikkahub-sillytavern-android/compare/f8bf7e8447b128bd6149ca859dc450455d267c77...review/hd-4a)。F07 尚未接受。
 
 ## HD-4A.1 独立审查修订
 
