@@ -1149,23 +1149,26 @@ function pullCharacter() {
     state.characters = char.name ? [char] : [];
     state.characterId = 0;
 
-    // [v208] 世界书名列表 + 全局启用书（P0-3：此前 world_names/selected_world_info 恒为空）
+    state.chatWorld = null;
+    state.worldNames = [];
+    state.selectedWorldInfo = [];
+    state.worldInfo = { globalSelect: [], charLore: [] };
     try {
         const raw = callBridge('getWorldNamesJson');
         const parsed = raw ? JSON.parse(raw) : null;
         if (parsed && typeof parsed === 'object') {
             state.worldNames = Array.isArray(parsed.world_names) ? parsed.world_names : [];
-            state.selectedWorldInfo = Array.isArray(parsed.selected) ? parsed.selected : [];
+            state.chatWorld = typeof parsed.chatWorld === 'string' ? parsed.chatWorld : null;
+            const globalBooks = parsed.globalSelect ?? parsed.selected;
+            state.selectedWorldInfo = Array.isArray(globalBooks) ? globalBooks : [];
             state.worldInfo = {
                 globalSelect: state.selectedWorldInfo.slice(),
                 charLore: Array.isArray(parsed.charLore) ? parsed.charLore : [],
             };
-            // 角色绑定的主世界书（data.extensions.world）也算「可用书」，兜底并入列表
+            // 角色绑定的主世界书（data.extensions.world）也算「可用书」，不自动全局启用
             const w = char.data && char.data.extensions && char.data.extensions.world;
             if (typeof w === 'string' && w) {
                 if (!state.worldNames.includes(w)) state.worldNames.push(w);
-                if (!state.selectedWorldInfo.includes(w)) state.selectedWorldInfo.push(w);
-                if (!state.worldInfo.globalSelect.includes(w)) state.worldInfo.globalSelect.push(w);
             }
         }
     } catch (_e) { /* noop */ }
@@ -1721,6 +1724,7 @@ const stCtx = {
     get world_names() { return state.worldNames; },
     get world_info() { return state.worldInfo; },
     get selected_world_info() { return state.selectedWorldInfo; },
+    get chatWorld() { return state.chatWorld; },
     get name1() { return state.name1; },
     get name2() { return state.name2; },
     get chatId() { return state.chatId; },
@@ -2497,7 +2501,7 @@ const CORE_BARE_GLOBALS = [
     'createWorldbookEntries', 'createLorebookEntry', 'createLorebookEntries', 'setLorebookEntries',
     'replaceLorebookEntries', 'replaceWorldbook', 'updateLorebookEntriesWith', 'deleteWorldbookEntries',
     'deleteLorebookEntries', 'deleteLorebookEntry', 'getLorebooks', 'getWorldbook', 'getWorldbookNames',
-    'getCharWorldbookNames', 'getChatWorldbookName', 'getGlobalWorldbookNames', 'getLorebookEntries',
+    'getLorebookSettings', 'getCharLorebooks', 'getCharWorldbookNames', 'getChatWorldbookName', 'getGlobalWorldbookNames', 'getLorebookEntries',
     'updateWorldbookWith', 'getCurrentCharPrimaryLorebook',
     // [v243 BUGFIX C2] 扩展安装状态 / 角色信息 / 别名（卡脚本按裸全局调用）
     'isInstalledExtension', 'getExtensionType', 'getExtensionStatus', 'getTavernHelperExtensionId',
@@ -3305,7 +3309,10 @@ function buildScriptIframeHtml(script) {
     var p = null;
     try { p = window.parent; } catch (e) { window.__rikkaParentErr = String((e && e.name) || e); }
     try {
-        // 1) 全局库引用（纯对象/函数，跨 realm 安全；jQuery/lodash 由下方标签自加载）
+        // JSR script frames query the host document. Message panels keep their own document.
+        window.$ = p.$;
+        window.jQuery = p.jQuery;
+        window._ = p._;
         window.z = p.z;
         window.YAML = p.YAML;
         window.klona = p.klona;
@@ -3465,8 +3472,6 @@ function buildScriptIframeHtml(script) {
     }
 })();
 <\/script>
-<script src="${parentOrigin}/st-runtime/vendor/lib/jquery-3.5.1.min.js"><\/script>
-<script src="${parentOrigin}/st-runtime/vendor/lib/lodash.min.js"><\/script>
 </head>
 <body>
 <script type="module">
@@ -3492,7 +3497,7 @@ ${content}
 //   判据：真正走 __rikkaDiag('host-verify') 的那条路会带上 tag / thKeys / name 等字段；
 //   日志里只有孤零零一个 eventOn 键 → 必然走的是 null 回退分支。
 // 修法：拆除时统一清定时器；host-verify 自己再区分「iframe 还在 DOM 但窗口为空」与「已拆除」。
-function teardownScriptIframe(frame) {
+function teardownScriptIframe(frame, reason = 'release') {
     if (!frame || frame.__rikkaDisposed) return;
     frame.__rikkaDisposed = true;
     frame.__rikkaStopMvuOwnerWatch?.();
@@ -3507,7 +3512,9 @@ function teardownScriptIframe(frame) {
     try { frame.contentWindow?.__rikkaDisposeInjections?.(); } catch (_e) { /* noop */ }
     try { frame.contentWindow?.__rikkaEventApi?.dispose(); } catch (_e) { /* noop */ }
     try { URL.revokeObjectURL(frame.src); } catch (_e) { /* noop */ }
-    try { frame.remove(); } catch (_e) { /* noop */ }
+    // pagehide can fire synchronously inside another caller's remove().
+    if (reason === 'pagehide') queueMicrotask(() => frame.remove());
+    else frame.remove();
 }
 
 // v218/v221. The inline bootstrap owns the initial API. A short repair
@@ -3813,16 +3820,65 @@ function ensureTavernHelperDom(scriptIds, onRepair) {
         holders = [created];
     }
     for (const holder of holders) {
+        // IDs are arbitrary input. Never interpolate them into a CSS selector.
+        const present = new Map(Array.from(holder.querySelectorAll?.('div[data-script-id]') || holder.children,
+            node => [node.getAttribute?.('data-script-id') ?? node.scriptId, node]));
         for (const sid of scriptIds) {
-            if (!holder.querySelector(`div[data-script-id="${sid}"]`)) {
-                const d = document.createElement('div');
-                d.setAttribute('data-script-id', sid);
-                holder.appendChild(d);
-                onRepair?.();
-            }
+            if (present.has(sid)) continue;
+            const node = document.createElement('div');
+            node.setAttribute('data-script-id', sid);
+            node.style.display = 'none';
+            const later = scriptIds.slice(scriptIds.indexOf(sid) + 1).find(id => present.has(id));
+            const next = present.get(later);
+            if (next?.parentNode === holder) holder.insertBefore(node, next);
+            else holder.appendChild(node);
+            onRepair?.(sid, node);
         }
     }
     return holders.length;
+}
+
+function maintainScriptList(run, ids) {
+    const nodes = new Map(ids.map(id => [id, new Set()]));
+    const repair = () => {
+        if (!isCurrent(run) || !nodes.size) return;
+        let changed = false;
+        ensureTavernHelperDom([...nodes.keys()], (id, node) => {
+            nodes.get(id).add(node);
+            changed = true;
+        });
+        return changed;
+    };
+    const remove = id => {
+        for (const node of nodes.get(id) || []) node.remove?.();
+        nodes.delete(id);
+        if (!nodes.size) observer?.disconnect();
+        // A removed browsing context need not dispatch pagehide.
+        window.th_unique_check?.MVU变量框架?.delete?.(id);
+    };
+    repair();
+    const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => {
+        for (const group of nodes.values()) for (const node of group) {
+            if (node.isConnected === false) group.delete(node);
+        }
+        if (repair() && mvuIframe?.isConnected) announceBundlePreference();
+    }) : null;
+    observer?.observe(document.body, { childList: true, subtree: true });
+    run.controller.signal.addEventListener('abort', () => {
+        observer?.disconnect();
+        for (const id of nodes.keys()) remove(id);
+    }, { once: true });
+    return {
+        add(id) {
+            nodes.set(id, new Set());
+            repair();
+            observer?.observe(document.body, { childList: true, subtree: true });
+        },
+        attach(frame, id) {
+            frame.__rikkaScriptId = id;
+            frame.__rikkaStopIdentityRepair = () => remove(id);
+        },
+    };
 }
 
 // ---------------------------------------------------------------- MVU iframe（blob 宿主）
@@ -4035,11 +4091,53 @@ let extensionsReady = false;
 let activeRun = null;
 let appReadyStarted;
 const retiredMvuInstances = new WeakSet();
+// A plain object created by createMvu() retains its defining realm even
+// when lodash in another window performs the assignment. Keep retired
+// realms recognizable without retaining their documents.
+const publisherRealms = new WeakMap();
+let parentMvu;
+let parentGuardInstalled = false;
+function registerFrameRealm(w, frame) {
+    if (!w.Object || !frame) return;
+    publisherRealms.set(w.Object.prototype, frame);
+    if (parentGuardInstalled) return;
+    const descriptor = Object.getOwnPropertyDescriptor(window, 'Mvu');
+    if (descriptor && (!descriptor.configurable || !descriptor.writable)) return;
+    parentMvu = window.Mvu;
+    Object.defineProperty(window, 'Mvu', {
+        enumerable: true,
+        get: () => parentMvu,
+        set(value) {
+            const source = mvuRealm(value);
+            if (!source) {
+                // Preserve pre-existing host/extension semantics, including replacement.
+                parentMvu = value;
+                return;
+            }
+            if (activeRun && claimMvu(activeRun, value, source)) {
+                source.dispatchEvent(new Event('rikka-mvu-published'));
+            }
+        },
+    });
+    parentGuardInstalled = true;
+}
+
+function mvuRealm(value) {
+    if (!value) return;
+    let proto = Object.getPrototypeOf(value);
+    for (let depth = 0; proto && depth < 32; depth++) {
+        const frame = publisherRealms.get(proto);
+        if (frame) return frame;
+        proto = Object.getPrototypeOf(proto);
+    }
+}
+
 
 window.__rikkaInstallFrameApi = w => {
     const api = installPerIframeEventApi(w, () => shimEvent.createEventApi(true), window.TavernHelper);
     const frame = w.frameElement;
     const run = activeRun;
+    registerFrameRealm(w, frame);
     let released = false;
     w.addEventListener('pagehide', () => api?.dispose(), { once: true });
     const publish = value => {
@@ -4082,7 +4180,10 @@ window.__rikkaInstallFrameApi = w => {
         publish(value);
     };
     const owned = window.__rikkaFrameMessages?.(() =>
-        !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed, run, frame);
+        !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed &&
+        (!run.publishers.has(frame) || !run.mvuOwner || run.mvuOwner === frame), run, frame);
+    if (owned && frame?.__rikkaScriptId) owned.getScriptId = () => frame.__rikkaScriptId;
+    if (owned && run?.publishers.has(frame)) bindMvuInitialization(run, frame, owned, waitForGlobal);
     if (owned && run?.hookKey && window.__rikkaGuardContext) {
         window.__rikkaGuardContext(w, () => !released && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed);
     }
@@ -4109,14 +4210,86 @@ window.__rikkaInstallFrameApi = w => {
     w.__rikkaRestoreMvuAliases();
 };
 
+// Publication wakes schema consumers. Delay only the publisher's initial
+// asynchronous book reads, never waitGlobalInitialized or the load event.
+function bindMvuInitialization(run, frame, owned, waitForGlobal) {
+    const failed = new Set();
+    let enumerating = false;
+    let finish;
+    owned.getCharLorebooks = options => {
+        enumerating = true;
+        return shimLorebook.getCharLorebooks(options);
+    };
+    owned.getLorebookEntries = async (name, options) => {
+        if (!isCurrent(run) || frame.__rikkaDisposed) throw Error('Expired lorebook reader');
+        if (enumerating && !run.ready && (run.mvuOwner === frame || frame.__rikkaOffer)) {
+            if (!run.mvu) await waitForGlobal('Mvu');
+            if (run.mvuOwner !== frame) throw Error('Expired MVU candidate');
+            if (!frame.__rikkaInit) {
+                frame.__rikkaInit = new Promise(resolve => { finish = resolve; });
+                callBridge('log', 'debug', 'mvu_init start generation=' + run.generation);
+            }
+            frame.__rikkaConsumers ??= withDeadline(run.consumers, 2500, run.controller.signal, 'MVU consumers');
+            await frame.__rikkaConsumers;
+            if (!isCurrent(run) || run.mvuOwner !== frame || frame.__rikkaDisposed) throw Error('Expired MVU reader');
+        }
+        try {
+            const result = await shimLorebook.getLorebookEntries(name, options);
+            failed.delete(name);
+            return result;
+        } catch (error) {
+            if (enumerating) {
+                failed.add(name);
+                finish?.('read_failed');
+            }
+            throw error;
+        }
+    };
+    for (const name of ['setChatMessages', 'replaceVariables']) {
+        const write = owned[name];
+        owned[name] = (...args) => {
+            if (run.mvuOwner !== frame) throw Error('Expired MVU writer');
+            const message = name === 'setChatMessages' || args[1]?.type === 'message';
+            if (!message) return write(...args);
+            // MVU marks a book before loading and catches a rejected read.
+            // Never persist a partial initialization as a successful one.
+            if (enumerating && failed.size) throw Error('Incomplete MVU lorebook read');
+            enumerating = false;
+            try {
+                const result = write(...args);
+                if (finish) Promise.resolve(result).then(() => finish('committed'), () => finish('rejected'));
+                return result;
+            } catch (error) {
+                finish?.('rejected');
+                throw error;
+            }
+        };
+    }
+}
+
 function claimMvu(run, value, frame) {
     if (!isCurrent(run) || run.mvuSettled || run.mvu || !value ||
         (typeof value !== 'object' && typeof value !== 'function') || retiredMvuInstances.has(value)) return false;
     if (frame && (!frame.isConnected || frame.__rikkaDisposed || !run.publishers.has(frame))) return false;
+    const source = mvuRealm(value);
+    if (source && source !== frame) return false;
+    const registered = window.th_unique_check?.MVU变量框架;
+    if (frame && registered?.has?.(frame.__rikkaScriptId)) {
+        // unique-script selects the last registered ID in the first helper container.
+        // If a later candidate is still loading, keep this offer until the existing deadline.
+        frame.__rikkaOffer = value;
+        const contenders = [...run.publishers].filter(f => !f.__rikkaDisposed && f.isConnected);
+        const ids = window.$('#tavern_helper').find('div[data-script-id]').toArray()
+            .map(node => node.getAttribute('data-script-id'));
+        const preferred = ids.filter(id => registered.has(id) ||
+            (!run.discoveryEnded && contenders.some(f => f.__rikkaScriptId === id))).at(-1);
+        if (preferred !== frame.__rikkaScriptId) return false;
+    }
     const published = window.Mvu;
     if (published !== value) {
         if (published && !retiredMvuInstances.has(published)) return false;
-        if (!Reflect.set(window, 'Mvu', value)) return false;
+        if (parentGuardInstalled) parentMvu = value;
+        else if (!Reflect.set(window, 'Mvu', value)) return false;
     }
     run.mvu = value;
     run.mvuOwner = frame;
@@ -4127,7 +4300,7 @@ function claimMvu(run, value, frame) {
 
 function watchMvuOwner(frame) {
     const ownerWindow = frame.contentWindow;
-    const invalidate = () => teardownScriptIframe(frame);
+    const invalidate = event => teardownScriptIframe(frame, event?.type || 'owner-lost');
     const bundleError = event => {
         if (event.source === ownerWindow && event.data?.type === 'mvu-standalone-error') invalidate();
     };
@@ -4150,7 +4323,8 @@ function watchMvuOwner(frame) {
 
 function clearPublishedMvu(value) {
     if (!value || window.Mvu !== value) return;
-    if (!Reflect.deleteProperty(window, 'Mvu')) Reflect.set(window, 'Mvu', undefined);
+    if (parentGuardInstalled) parentMvu = undefined;
+    else if (!Reflect.deleteProperty(window, 'Mvu')) Reflect.set(window, 'Mvu', undefined);
 }
 
 function invalidateMvuOwner(frame) {
@@ -4288,7 +4462,7 @@ function waitForMvu(run, frames, timeout) {
                 for (const frame of frames) {
                     if (!frame.isConnected || frame.__rikkaDisposed) continue;
                     try {
-                        if (claimMvu(run, frame.contentWindow?.Mvu, frame)) break;
+                        if (claimMvu(run, frame.__rikkaOffer ?? frame.contentWindow?.Mvu, frame)) break;
                     } catch (_e) { /* iframe navigation can temporarily hide its global */ }
                 }
                 // Direct parent writes provide no trustworthy writer identity.
@@ -4312,7 +4486,6 @@ function waitForMvu(run, frames, timeout) {
             }
             if (d?.type === 'mvu-standalone-loaded' && frame === mvuIframe && !published()) {
                 // The bundle can install its preference listener late (v206).
-                ensureTavernHelperDom(['mvu-standalone']);
                 announceBundlePreference();
             }
             if (d?.type === 'mvu-iframe-log') callBridge('log', d.level, d.text);
@@ -4321,7 +4494,10 @@ function waitForMvu(run, frames, timeout) {
             if (!settled) published();
             if (!settled && isCurrent(run)) probe = setTimeout(tick, 100);
         };
-        const deadline = setTimeout(() => { if (!published()) fail(); }, timeout);
+        const deadline = setTimeout(() => {
+            run.discoveryEnded = true;
+            if (!published()) fail();
+        }, timeout);
         signal.addEventListener('abort', fail, { once: true });
         window.addEventListener('message', message);
         eventSource.on('global_Mvu_initialized', published);
@@ -4340,32 +4516,11 @@ function announceBundlePreference() {
     void eventSource.emit('th_unique_check.MVU变量框架', 'mvu-standalone');
 }
 
-function keepBundleIdentity(run, frame) {
-    // JSR can replace the whole container after extension startup (v206).
-    if (typeof MutationObserver !== 'function') return () => {};
-    const repair = () => {
-        if (!isCurrent(run) || !frame.isConnected || frame.__rikkaDisposed) return;
-        let changed = false;
-        ensureTavernHelperDom(['mvu-standalone'], () => { changed = true; });
-        if (changed) announceBundlePreference();
-    };
-    const observer = new MutationObserver(repair);
-    observer.observe(document.body, { childList: true, subtree: true });
-    const stop = () => {
-        observer.disconnect();
-        clearTimeout(timer);
-        run.controller.signal.removeEventListener('abort', stop);
-    };
-    const timer = setTimeout(stop, 30000);
-    run.controller.signal.addEventListener('abort', stop, { once: true });
-    return stop;
-}
-
 async function loadBundle(run) {
-    ensureTavernHelperDom(['mvu-standalone']);
+    run.identities.add('mvu-standalone');
     const frame = createMvuIframe();
+    run.identities.attach(frame, 'mvu-standalone');
     run.publishers.add(frame);
-    frame.__rikkaStopIdentityRepair = keepBundleIdentity(run, frame);
     const ok = await waitForMvu(run, [frame], 30000);
     if (!isCurrent(run) || ok) return;
     teardownScriptIframe(frame);
@@ -4387,6 +4542,7 @@ function delayCardMount(signal) {
 
 function mountCard(run, script, publisher) {
     const frame = mountScriptIframe(script);
+    run.identities.attach(frame, String(script.id));
     if (publisher) run.publishers.add(frame);
     return { frame, loaded: waitForCardFrame(run, frame).then(status => {
         if (status === 'error' && isCurrent(run)) {
@@ -4400,6 +4556,9 @@ function mountCard(run, script, publisher) {
 async function initializeChat(run) {
     const scripts = readCardScripts();
     if (!isCurrent(run)) return;
+    run.identities = maintainScriptList(run, scripts.map(script => String(script.id)));
+    let consumersLoaded;
+    run.consumers = new Promise(resolve => { consumersLoaded = resolve; });
     const external = scripts.filter(s => /mvu_bundle_full|MVU-offline|MagVarUpdate/i.test(String(s.content || '')));
     // Start MVU discovery before waiting for consumers that may themselves
     // await MVU during top-level module evaluation.
@@ -4420,14 +4579,14 @@ async function initializeChat(run) {
         }
     }
     if (!isCurrent(run)) return;
+    Promise.all(loads).then(consumersLoaded);
     emitToHost('scripts_loaded', { count: scripts.length, mvu_from_scripts: !!loaders.length });
     await mvu;
     if (!isCurrent(run)) return;
     if (loaders.length) {
         // An iframe can fail after the publication promise has resolved.
         const externalReady = !!run.mvu;
-        // First publication wins through the managed API. A direct parent write
-        // has unknown provenance, so keep the candidates if it is accepted.
+        // Drop losing candidates before starting fallback or draining updates.
         for (const { frame } of loaders) {
             if (!externalReady || (run.mvuOwner && run.mvuOwner !== frame)) teardownScriptIframe(frame);
         }
@@ -4458,6 +4617,13 @@ async function initializeChat(run) {
     if (!isCurrent(run)) return;
     await withDeadline(eventSource.emit(event_types.CHAT_CHANGED, run.id), 5000, signal, 'chat_id_changed listener');
     if (!isCurrent(run)) return;
+    const init = run.mvuOwner?.__rikkaInit;
+    if (init) {
+        let outcome = 'timeout';
+        await withDeadline(init.then(result => { outcome = result; }), 5000, signal, 'MVU initial commit');
+        if (!isCurrent(run)) return;
+        callBridge('log', 'debug', 'mvu_init ' + outcome + ' generation=' + run.generation);
+    }
     run.ready = true;
     run.publishHooks?.();
     run.status = run.mvu ? 'ready' : 'degraded';
@@ -6909,7 +7075,6 @@ function installUniversalFloatingAndTtsBridge() {
     if (typeof $ === 'undefined') {
         safeWarn('jQuery missing! shims may break.');
     }
-    ensureTavernHelperDom(['mvu-standalone']);
     refreshAll();
     installUniversalFloatingAndTtsBridge();
     emitToHost('script_ready', { version: '1.1.0' });

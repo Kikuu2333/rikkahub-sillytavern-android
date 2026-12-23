@@ -1,0 +1,223 @@
+// Run with node --test. Only packaged assets may be fetched.
+const { chromium } = require('playwright');
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const root = path.resolve('app/src/main/assets/st-runtime');
+const origin = 'https://appassets.androidplatform.net';
+let browser;
+before(async () => {
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
+});
+after(() => browser.close());
+const script = (id, content, source = 'character') => ({ type: 'script', name: 'Probe', id, content, source });
+
+async function open(t, scripts, mode = '') {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(7000);
+    t.after(() => page.close());
+    page.on('pageerror', error => console.error(error.message));
+    if (process.env.DEBUG_HD) page.on('console', m => console.log(m.text().slice(0, 200)));
+    await page.route('**/*', route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === '/version') return route.fulfill({ json: { pkgVersion: '1.19.0' } });
+        const file = path.resolve(root, '.' + url.pathname.replace(/^\/st-runtime\//, '/').replace(/^\/npm\//, '/vendor/npm/'));
+        if (!file.startsWith(root + '/') || !fs.existsSync(file)) return route.abort();
+        return route.fulfill({ path: file, contentType: file.endsWith('+esm') ? 'application/javascript' : undefined });
+    });
+    await page.addInitScript(({ scripts, mode }) => {
+        if (window !== top) return;
+        const row = {
+            id: 'floor', message_id: 0, name: 'Assistant', swipe_id: 1, swipe_ids: ['a', 'b'],
+            revisions: ['0', '4'], swipes: ['one', 'two'], mes: 'two', variables: [null, null],
+        };
+        const f = window.fixture = {
+            scripts, mode, row, logs: [], events: [], trace: [], commits: [], created: [],
+            generation: '1', chat: 'A', buttons: [], counts: {},
+        };
+        new MutationObserver(records => {
+            for (const record of records) for (const node of record.addedNodes) {
+                if (node.tagName === 'IFRAME') f.created.push(node.id);
+            }
+        }).observe(document, { childList: true, subtree: true });
+        const json = JSON.stringify;
+        window.RikkaBridge = {
+            getRuntimeGeneration: () => f.generation,
+            openTavernEvents: () => f.generation, takeTavernEvent: () => "", saveThirdPartySettings: () => true,
+            getActiveConversationId: () => f.chat,
+            getTavernScriptsJson: () => json({ tavern_helper: { scripts: f.scripts } }),
+            getCharacterJson: () => json({ name: 'Assistant', avatar: 'probe.png', data: { extensions: { world: 'primary' } } }),
+            getWorldNamesJson: () => json({
+                world_names: ['global', 'primary', 'extra', 'chat', 'empty'],
+                selected: ['global', 'primary', 'extra'], globalSelect: ['global'], chatWorld: 'chat',
+                charLore: [{ name: 'probe', extraBooks: ['extra'] }],
+            }),
+            getLorebookJson(name) {
+                f.trace.push('read-' + name);
+                if (name === 'empty') return json({ entries: {} });
+                if (name === 'missing' || (mode === 'fail' && name === 'primary')) return 'null';
+                return json({ entries: { 7: { comment: '[initvar]', disable: true,
+                    content: json({ [name]: name === 'primary' ? '7' : 1 }) } } });
+            },
+            readMessageRows: () => json({ token: f.generation, snapshot: {
+                rows: [row], count: 1, last: row.id, chat: f.chat, offset: 0,
+            } }),
+            commitMessageRows(request) {
+                const { token, chat, patches: [p] } = JSON.parse(request);
+                if (chat !== f.chat || token !== f.generation || p.node !== row.id || p.selected !== row.swipe_id ||
+                    json(p.ids) !== json(row.swipe_ids) || p.changes.some(c => c.revision !== row.revisions[row.swipe_ids.indexOf(c.id)])) return false;
+                for (const c of p.changes) {
+                    const i = row.swipe_ids.indexOf(c.id);
+                    row.variables[i] = c.value;
+                    row.revisions[i] = String(+c.revision + 1);
+                }
+                f.trace.push('commit');
+                f.commits.push(p);
+                return true;
+            },
+            variableRequest: () => json({ version: '1', values: {} }),
+            emitEvent(name, data) { f.events.push([name, JSON.parse(data)]); },
+            log(level, text) { f.logs.push(text); },
+            onScriptButtons(value) { f.buttons = JSON.parse(value); },
+        };
+    }, { scripts, mode });
+    await page.goto(origin + '/st-runtime/index.html');
+    await page.waitForFunction(() => fixture.events.some(([n]) => n === 'boot_complete'));
+    if (process.env.DEBUG_HD) console.log(await page.evaluate(() => [fixture.trace, fixture.events, fixture.logs.slice(-6)]));
+    return page;
+}
+
+// Exercise the actual bundled MVU through the card loader as well as the fallback iframe.
+const loader = script('loader', `/* MagVarUpdate */ import '${origin}/st-runtime/mvu/bundle.js';`);
+const schema = script('schema', `
+    await waitGlobalInitialized('Mvu');
+    const f = parent.fixture;
+    f.trace.push('schema');
+    // StageDog registerMvuSchema initialization contract with deliberately asynchronous parsing.
+    const shape = z.looseObject({ primary: z.coerce.number(), extra: z.number(), global: z.number() });
+    eventOn(Mvu.events.VARIABLE_INITIALIZED, async (data, index) => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const result = await shape.safeParseAsync(data.stat_data);
+        if (!result.success) throw Error('bad initial data');
+        data.stat_data = { ...result.data, index };
+        f.trace.push('parsed-' + index);
+        if (f.mode === 'race' && index === 0) f.row.revisions[1] = '5';
+    });`);
+const ordinary = script('plain', `
+    const f = parent.fixture;
+    f.dom = $('#tavern_helper').find('div[data-script-id]').toArray().map(el => el.dataset.scriptId);
+    f.jquery = $ === parent.$ && jQuery === parent.jQuery;
+    $(() => { f.ready = true; });
+    console.log('single');
+    console.log('same');
+    console.log('same');`);
+
+test('R01 script jQuery, ready, DOM order and duplicate host containers', async t => {
+    const page = await open(t, [ordinary, loader]);
+    await page.waitForFunction(() => fixture.ready);
+    const f = await page.evaluate(() => fixture);
+    assert.deepEqual(f.dom, ['plain', 'loader']);
+    assert.equal(f.jquery, true);
+    assert.equal(f.events.find(([n]) => n === 'mvu_ready')[1].source, 'script');
+    await page.evaluate(() => document.body.prepend(Object.assign(document.createElement('div'), { id: 'tavern_helper' })));
+    await page.waitForFunction(() => $('#tavern_helper').find('div[data-script-id]').length === 2);
+});
+
+test('R08-R10 separate scopes, disabled entry, absent vs empty', async t => {
+    const page = await open(t, [loader]);
+    const result = await page.evaluate(async () => {
+        const w = document.querySelector('iframe').contentWindow;
+        return [w.getLorebookSettings().selected_global_lorebooks, w.getCharLorebooks(),
+            w.getChatWorldbookName('current'), (await w.getLorebookEntries('primary'))[0].enabled,
+            await w.getLorebookEntries('empty'), await w.getLorebookEntries('missing').then(() => false, () => true)];
+    });
+    assert.deepEqual(result, [['global'], { primary: 'primary', additional: ['extra'] }, 'chat', false, [], true]);
+});
+
+for (const card of [true, false]) test('R11-R15 real MVU schema and swipes, card=' + card, async t => {
+    const page = await open(t, [...(card ? [loader] : []), script('first', ''), schema]);
+    await page.waitForFunction(() => fixture.commits.length);
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.events.find(([n]) => n === 'mvu_ready')[1].source, card ? 'script' : 'bundle');
+    assert.equal(f.commits.length, 1);
+    assert.deepEqual(f.commits[0].changes.map(c => [c.id, c.revision]), [['a','0'], ['b','4']]);
+    assert.deepEqual(f.row.variables.map(v => v.stat_data), [0, 1].map(index => ({ primary: 7, extra: 1, global: 1, index })));
+    // A raw character settings lookup also reads primary. The initvar pass starts with global.
+    const start = f.trace.indexOf('read-global');
+    assert.ok(f.trace.indexOf('schema') >= 0 && f.trace.indexOf('schema') < start);
+    assert.deepEqual(f.trace.slice(start, start + 3), ['read-global', 'read-primary', 'read-extra']);
+    assert.ok(f.trace.indexOf('parsed-1') < f.trace.indexOf('commit'));
+    const update = await page.evaluate(async () => {
+        await SillyTavern.getContext().eventSource.emit('generation_started', 'normal', {}, false);
+        const options = { type: 'message', message_id: 0 };
+        const old = Mvu.getMvuData(options);
+        const next = await Mvu.parseMessage('<UpdateVariable>\n<JSONPatch>\n[{"op":"replace","path":"/primary","value":8}]\n</JSONPatch>\n</UpdateVariable>', old);
+        await Mvu.replaceMvuData(next, options);
+        await __rikkaMvuReload('1');
+        return [old.stat_data.primary, fixture.row.variables.map(v => v.stat_data.primary), fixture.row.revisions];
+    });
+    assert.deepEqual(update, [7, [7, 8], ['1', '6']]);
+});
+
+test('R02/R03 two real publishers, later DOM registration wins even if delayed', async t => {
+    const later = script('later', `/* MagVarUpdate */
+        await new Promise(resolve => setTimeout(resolve, 300));
+        await import('${origin}/st-runtime/mvu/bundle.js');`);
+    const page = await open(t, [loader, later, schema]);
+    const result = await page.evaluate(() => [
+        fixture.commits.length, fixture.events.filter(([name]) => name === 'mvu_ready').map(([,e]) => e.source),
+        [...document.querySelectorAll('iframe')].map(el => el.id), [...th_unique_check.MVU变量框架],
+        Object.getPrototypeOf(Mvu) === document.getElementById('TH-script--later').contentWindow.Object.prototype,
+    ]);
+    assert.deepEqual(result, [1, ['script'], ['TH-script--later', 'TH-script--schema'], ['later'], true]);
+});
+
+test('R04/R05 failed loader cannot reclaim parent after fallback', async t => {
+    const page = await open(t, [script('slow', `/* MagVarUpdate */
+        const host = parent; host.late = () => { host.Mvu = { version: 'late' }; };`), schema]);
+    const result = await page.evaluate(() => {
+        const owner = Mvu;
+        late();
+        return [Mvu === owner, fixture.events.find(([n]) => n === 'mvu_ready')[1].source,
+            fixture.row.variables[1].stat_data.primary, fixture.commits.length];
+    });
+    assert.deepEqual(result, [true, 'bundle', 7, 1]);
+});
+
+test('R06/R07 removed direct owner and old realm lose publication and write access', async t => {
+    const page = await open(t, [loader, schema]);
+    const result = await page.evaluate(async () => {
+        const frame = document.getElementById('TH-script--loader');
+        const write = frame.contentWindow.replaceVariables;
+        const publish = frame.contentWindow.Function('host', 'host.Mvu = {version:"retired"}');
+        const host = window;
+        frame.remove();
+        await Promise.resolve();
+        const lost = !window.Mvu && !__rikkaMvuStatus().ready;
+        fixture.generation = '2';
+        fixture.chat = 'B';
+        await __rikkaEmit('active_conversation_changed', {conversation_id: 'B'}, '2');
+        const second = window.Mvu;
+        publish(host);
+        let blocked = false;
+        try { await write({x:1}, {type:'message', message_id:0}); } catch { blocked = true; }
+        return [lost, !!second, window.Mvu === second, blocked, fixture.commits.length];
+    });
+    assert.deepEqual(result, [true, true, true, true, 1]);
+});
+
+for (const [mode, diagnostic] of [['fail', 'read_failed'], ['race', 'rejected']]) {
+    test('R10/R13 no partial commit on ' + mode, async t => {
+        const page = await open(t, [loader, schema], mode);
+        const f = await page.evaluate(() => fixture);
+        assert.ok(f.logs.some(s => s.includes('mvu_init ' + diagnostic)));
+        assert.equal(f.commits.length, 0);
+        assert.deepEqual(f.row.variables, [null, null]);
+        if (mode === 'race') {
+            assert.ok(f.trace.includes('parsed-0') && f.trace.includes('parsed-1'));
+            assert.deepEqual(f.row.revisions, ['0', '5']);
+        }
+    });
+}

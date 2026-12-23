@@ -456,7 +456,8 @@ fun buildLorebookJson(
     onTrimFallback: ((requested: String, stored: String) -> Unit)? = null,
 ): String {
     val tav = assistant?.tavernData
-    val hit = matchLorebook(tav?.embeddedBook, extractWorldName(tav?.extensionsRaw), name, settings)
+    val world = (TavernScriptCompat.cardExtensions(assistant)["world"] as? JsonPrimitive)?.contentOrNull
+    val hit = matchLorebook(tav?.embeddedBook, world, name, settings)
     return when (hit) {
         is LorebookHit.Embedded -> embeddedBookToStJson(hit.book, hit.bookName)
         is LorebookHit.Global -> {
@@ -1160,19 +1161,29 @@ fun parseStMessagesJson(json: String): List<me.rerere.ai.ui.UIMessage>? =
 fun buildWorldNamesJson(settings: Settings?, assistant: Assistant?): String {
     val names = LinkedHashSet<String>()
     val selected = LinkedHashSet<String>()
+    val global = LinkedHashSet<String>()
+    val additional = LinkedHashSet<String>()
+    val chatOnly = LinkedHashSet<String>()
     // ① 宿主世界书库（全局世界书 enabled 的进 selected_world_info；角色卡专属世界书仅在绑定给当前助手时进 selected）
     if (settings != null) {
+        // ChatVM exposes the effective (possibly conversation-bound) assistant.
         val boundIds = assistant?.lorebookIds.orEmpty()
+        val characterIds = settings.assistants.find { it.id == assistant?.id }?.lorebookIds ?: boundIds
         settings.lorebooks.forEach { book ->
             if (book.name.isNotBlank()) {
                 names.add(book.name)
                 if (book.enabled && (!book.isCharacterBook || book.id in boundIds)) {
                     selected.add(book.name)
+                    when {
+                        book.id in boundIds && book.id !in characterIds -> chatOnly.add(book.name)
+                        book.id in boundIds -> additional.add(book.name)
+                        !book.isCharacterBook -> global.add(book.name)
+                    }
                 }
             }
         }
     }
-    // ② 角色绑定的主世界书（data.extensions.world）+ 卡内嵌书名：算可用，也并入全局启用（ST 行为）
+    // ② 角色主书与内嵌书名保留在旧版 selected 汇总中；JSR 全局列表单独投影。
     val tav = assistant?.tavernData
     val embeddedBook = tav?.embeddedBook
     val worldName = (TavernScriptCompat.cardExtensions(assistant)["world"] as? JsonPrimitive)
@@ -1191,8 +1202,24 @@ fun buildWorldNamesJson(settings: Settings?, assistant: Assistant?): String {
         put("selected", buildJsonArray {
             selected.filter { resolvable(it) }.forEach { add(JsonPrimitive(it)) }
         })
-        // charLore：按文件名的角色附加书（ST world_info.charLore: [{name, extraBooks}]），宿主暂无此概念 → 空数组保形
-        put("charLore", buildJsonArray {})
+        // Keep the legacy aggregate above for existing bridge clients. JSR reads separate scopes.
+        fun separate(n: String) = n != worldName && n != embeddedBook?.name && resolvable(n)
+        // The chat API accepts one name. Do not pick an arbitrary book from a multi-binding.
+        chatOnly.filter(::separate).singleOrNull()?.let { put("chatWorld", it) }
+        put("globalSelect", buildJsonArray {
+            global.filter(::separate).forEach { add(JsonPrimitive(it)) }
+        })
+        put("charLore", buildJsonArray {
+            if (assistant != null && additional.isNotEmpty()) {
+                add(buildJsonObject {
+                    put("name", assistant.id.toString()) // buildCharacterJson avatar without .png
+                    put("extraBooks", buildJsonArray {
+                        additional.filter(::separate)
+                            .forEach { add(JsonPrimitive(it)) }
+                    })
+                })
+            }
+        })
     }.toString()
 }
 
@@ -1218,7 +1245,8 @@ fun buildCharacterJson(assistant: Assistant?): String {
     // 走兼容层：旧持久化 Map、旧 TavernHelper_scripts、旧 ScriptTree 都要能还原给 JSR 自身 UI。
     val extensionMap = TavernScriptCompat.cardExtensions(assistant).toMutableMap()
     val world = (extensionMap["world"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-    if (world != null) extensionMap["world"] = JsonPrimitive(world)
+    val primary = world ?: tav.embeddedBook?.name?.takeIf { it.isNotBlank() }
+    if (primary != null) extensionMap["world"] = JsonPrimitive(primary)
     TavernScriptCompat.tavernHelper(JsonObject(extensionMap))?.let { helper ->
         extensionMap["tavern_helper"] = helper
     }

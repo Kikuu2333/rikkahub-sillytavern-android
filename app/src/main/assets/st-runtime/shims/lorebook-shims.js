@@ -127,32 +127,27 @@ function toLorebookEntry(uid, entry) {
 export async function getLorebookEntries(lorebook, option = {}) {
     const ctx = getCtx();
 
-    try {
-        // 使用 SillyTavern 的 loadWorldInfo
-        const data = await ctx.loadWorldInfo(lorebook);
-        if (!data || !data.entries) return [];
+    // 使用 SillyTavern 的 loadWorldInfo
+    const data = await ctx.loadWorldInfo(lorebook);
+    if (!data?.entries || typeof data.entries !== 'object') throw Error('Missing or unreadable lorebook');
 
-        let entries = Object.entries(data.entries).map(([uid, entry]) => {
-            const projected = toLorebookEntry(Number(uid), entry);
-            // 旧接口的 comment 与现有 name 均来自宿主 comment；JSR 要求 comment 为字符串。
-            return { ...projected, comment: typeof projected.name === 'string' ? projected.name : '' };
+    let entries = Object.entries(data.entries).map(([uid, entry]) => {
+        const projected = toLorebookEntry(Number(uid), entry);
+        // 旧接口的 comment 与现有 name 均来自宿主 comment；JSR 要求 comment 为字符串。
+        return { ...projected, comment: typeof projected.name === 'string' ? projected.name : '' };
+    });
+
+    // 过滤
+    if (option.filter && option.filter !== 'none') {
+        entries = entries.filter(entry => {
+            for (const [key, value] of Object.entries(option.filter)) {
+                if (entry[key] !== value) return false;
+            }
+            return true;
         });
-
-        // 过滤
-        if (option.filter && option.filter !== 'none') {
-            entries = entries.filter(entry => {
-                for (const [key, value] of Object.entries(option.filter)) {
-                    if (entry[key] !== value) return false;
-                }
-                return true;
-            });
-        }
-
-        return deepClone(overlayBookEntries(lorebook, entries));
-    } catch (error) {
-        console.error('[MVU-Standalone] getLorebookEntries failed:', error);
-        return [];
     }
+
+    return deepClone(overlayBookEntries(lorebook, entries));
 }
 
 export function getCurrentCharPrimaryLorebook() {
@@ -174,7 +169,7 @@ export function getLorebookSettings() {
         // SillyTavern 在 world-info.js 中维护全局设置变量
         // 通过 jQuery 读取 DOM 元素的值（与 JSR 兼容）
         return deepClone({
-            selected_global_lorebooks: [],
+            selected_global_lorebooks: getGlobalWorldbookNames(),
             scan_depth: Number($('#world_info_depth').val()) || 2,
             context_percentage: Number($('#world_info_budget').val()) || 25,
             budget_cap: Number($('#world_info_budget_cap').val()) || 0,
@@ -191,6 +186,7 @@ export function getLorebookSettings() {
     } catch (e) {
         console.warn('[MVU-Standalone] getLorebookSettings fallback:', e);
         return {
+            selected_global_lorebooks: getGlobalWorldbookNames(),
             scan_depth: 2,
             context_percentage: 25,
             budget_cap: 0,
@@ -231,7 +227,6 @@ export function setLorebookSettings(settings) {
  * 角色卡绑定的世界书名。语义对齐 JS-Slash-Runner：
  * 返回 { primary: string|null, additional: string[] }；
  * 'current'（或无角色）返回空结构；显式指定名字未找到则抛错（与 JSR 行为一致）。
- * 注：rikkaST 的角色卡/角色世界书存储尚未接入，additional 暂为空。
  */
 export function getCharLorebooks({ name = 'current' } = {}) {
     const books = { primary: null, additional: [] };
@@ -246,7 +241,7 @@ export function getCharLorebooks({ name = 'current' } = {}) {
     if (name === 'current') {
         if (charId !== null && characters[charId]) character = characters[charId];
     } else {
-        character = characters.find((c) => c && c.name === name) || null;
+        character = characters.find((c) => c && (c.name === name || c.avatar === name)) || null;
     }
     if (!character) {
         if (name === 'current') return books;
@@ -254,6 +249,10 @@ export function getCharLorebooks({ name = 'current' } = {}) {
     }
     const world = character && character.data && character.data.extensions ? character.data.extensions.world : null;
     if (typeof world === 'string' && world) books.primary = world;
+    const filename = String(character.avatar || '').replace(/\.[^/.]+$/, '');
+    const lore = getCtx().world_info?.charLore;
+    const extra = Array.isArray(lore) && lore.find(item => item?.name === filename)?.extraBooks;
+    if (Array.isArray(extra)) books.additional = extra.slice();
     return books;
 }
 
@@ -301,7 +300,7 @@ export function getChatWorldbookName(chat_name) {
     }
     try {
         const ctx = getCtx();
-        const bound = ctx && ctx.chatMetadata ? ctx.chatMetadata.world_info : null;
+        const bound = ctx?.chatMetadata?.world_info ?? ctx?.chatWorld;
         if (typeof bound === 'string' && bound) {
             const names = Array.isArray(ctx.world_names) ? ctx.world_names : [];
             if (names.includes(bound)) return bound;

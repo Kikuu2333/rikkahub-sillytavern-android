@@ -1,0 +1,34 @@
+import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.*
+
+fun main() {
+    val global = Lorebook(name = "global")
+    val extra = Lorebook(name = "extra")
+    val chat = Lorebook(name = "chat")
+    val off = Lorebook(name = "off", enabled = false)
+    val hidden = Lorebook(name = "other", isCharacterBook = true)
+    val book = TavernEmbeddedBook(name = "primary", entries = listOf(
+        TavernBookEntry(id = 7, comment = "[initvar]", content = "count: 7", disable = true),
+    ))
+    val owner = Assistant(lorebookIds = setOf(extra.id, off.id), tavernData = TavernCharacterData(
+        name = "Probe", embeddedBook = book,
+    ))
+    val current = owner.copy(lorebookIds = owner.lorebookIds + chat.id)
+    val settings = Settings(listOf(owner), listOf(global, extra, chat, off, hidden))
+    fun parse(raw: String) = Json.parseToJsonElement(raw).jsonObject
+    val names = parse(buildWorldNamesJson(settings, current))
+    check(names["globalSelect"] == JsonArray(listOf(JsonPrimitive("global"))))
+    check(names["chatWorld"] == JsonPrimitive("chat"))
+    check(parse(buildWorldNamesJson(settings, owner))["chatWorld"] == null)
+    val character = parse(buildCharacterJson(current))
+    val binding = names.getValue("charLore").jsonArray.single().jsonObject
+    check(binding["name"] == JsonPrimitive(character.getValue("avatar").jsonPrimitive.content.removeSuffix(".png")))
+    check(binding["extraBooks"] == JsonArray(listOf(JsonPrimitive("extra"))))
+    check(character.getValue("data").jsonObject.getValue("extensions").jsonObject["world"] == JsonPrimitive("primary"))
+    val entry = parse(buildLorebookJson(current, "primary", settings)).getValue("entries").jsonObject.values.single().jsonObject
+    check(entry["disable"] == JsonPrimitive(true) && entry["comment"] == JsonPrimitive("[initvar]"))
+    check(buildLorebookJson(current, "missing", settings) == "null")
+    println("R08-R10 native bridge OK")
+}
