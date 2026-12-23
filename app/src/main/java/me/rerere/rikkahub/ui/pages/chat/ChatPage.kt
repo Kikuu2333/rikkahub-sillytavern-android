@@ -520,13 +520,15 @@ private fun ChatPageContent(
             buildTavernScriptsJson(vm.assistant.value, vm.latestSettingsSnapshot())
         }
         TavernRuntimeManager.tavernLorebookSupplier = { name ->
-            buildLorebookJson(vm.assistant.value, name, vm.latestSettingsSnapshot()) { requested, stored ->
+            val snapshot = vm.latestSettingsSnapshot()
+            buildLorebookJson(snapshot.getAssistantOf(vm.conversation.value), name, snapshot) { requested, stored ->
                 TavernRuntimeManager.appendLog("warn", "[lorebook] trim-match '$requested' -> '$stored'")
             }
         }
         TavernRuntimeManager.tavernCharacterSupplier = { buildCharacterJson(vm.assistant.value) }
         TavernRuntimeManager.worldNamesSupplier = {
-            buildWorldNamesJson(vm.latestSettingsSnapshot(), vm.assistant.value)
+            val snapshot = vm.latestSettingsSnapshot()
+            buildWorldNamesJson(snapshot, snapshot.getAssistantOf(vm.conversation.value))
         }
         TavernRuntimeManager.thirdPartyExtensionsSupplier = {
             buildRuntimeExtensionsJson(

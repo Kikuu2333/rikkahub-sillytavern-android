@@ -1174,34 +1174,42 @@ fun buildWorldNamesJson(settings: Settings?, assistant: Assistant?): String {
     val global = LinkedHashSet<String>()
     val additional = LinkedHashSet<String>()
     val chatOnly = LinkedHashSet<String>()
-    // ① 宿主世界书库（全局世界书 enabled 的进 selected_world_info；角色卡专属世界书仅在绑定给当前助手时进 selected）
+    // 可读取的书库与本次请求生效的书分开。assistant 已应用 ConversationConfig 的绑定开关。
+    val tav = assistant?.tavernData
+    val embeddedBook = tav?.embeddedBook
+    val worldName = (TavernScriptCompat.cardExtensions(assistant)["world"] as? JsonPrimitive)
+        ?.contentOrNull?.takeIf { it.isNotBlank() }
+    fun resolve(name: String) = matchLorebook(embeddedBook, worldName, name, settings)
+    val boundIds = assistant?.lorebookIds.orEmpty()
     if (settings != null) {
         // ChatVM exposes the effective (possibly conversation-bound) assistant.
-        val boundIds = assistant?.lorebookIds.orEmpty()
         val characterIds = settings.assistants.find { it.id == assistant?.id }?.lorebookIds ?: boundIds
         settings.lorebooks.forEach { book ->
             if (book.name.isNotBlank()) {
                 names.add(book.name)
-                if (book.enabled && (!book.isCharacterBook || book.id in boundIds)) {
+                // ST 按名称读书。重名时不能通过绑定书的名字读到另一本未绑定的书。
+                if (book.enabled && book.id in boundIds && (resolve(book.name) as? LorebookHit.Global)?.book?.id == book.id) {
                     selected.add(book.name)
                     when {
-                        book.id in boundIds && book.id !in characterIds -> chatOnly.add(book.name)
-                        book.id in boundIds -> additional.add(book.name)
-                        !book.isCharacterBook -> global.add(book.name)
+                        book.id !in characterIds -> chatOnly.add(book.name)
+                        book.isCharacterBook -> additional.add(book.name)
+                        else -> global.add(book.name)
                     }
                 }
             }
         }
     }
-    // ② 角色主书与内嵌书名保留在旧版 selected 汇总中；JSR 全局列表单独投影。
-    val tav = assistant?.tavernData
-    val embeddedBook = tav?.embeddedBook
-    val worldName = (TavernScriptCompat.cardExtensions(assistant)["world"] as? JsonPrimitive)
-        ?.contentOrNull?.takeIf { it.isNotBlank() }
-    if (tav != null) {
-        worldName?.let { if (it.isNotBlank()) { names.add(it); selected.add(it) } }
-        embeddedBook?.name?.takeIf { it.isNotBlank() }?.let { names.add(it); selected.add(it) }
+    val primary = worldName ?: embeddedBook?.name?.takeIf { it.isNotBlank() }
+    val activePrimary = primary?.takeIf { name ->
+        when (val hit = resolve(name)) {
+            is LorebookHit.Embedded -> true
+            is LorebookHit.Global -> hit.book.enabled && hit.book.id in boundIds
+            null -> false
+        }
     }
+    worldName?.let(names::add)
+    activePrimary?.let(selected::add)
+    embeddedBook?.name?.takeIf { it.isNotBlank() }?.let { names.add(it); selected.add(it) }
     // [v216] 只下发「可解析」的书名：卡侧 M() 用 Promise.all 且无 per-book 容错，
     // 用户全局库里任何一本坏书（含脏名）都会让整个开关面板报废（见交接文档 §11.6）。
     fun resolvable(n: String): Boolean = matchLorebook(embeddedBook, worldName, n, settings) != null
@@ -1215,7 +1223,10 @@ fun buildWorldNamesJson(settings: Settings?, assistant: Assistant?): String {
         // Keep the legacy aggregate above for existing bridge clients. JSR reads separate scopes.
         fun separate(n: String) = n != worldName && n != embeddedBook?.name && resolvable(n)
         // The chat API accepts one name. Do not pick an arbitrary book from a multi-binding.
-        chatOnly.filter(::separate).singleOrNull()?.let { put("chatWorld", it) }
+        val chatBooks = chatOnly.filter(::separate)
+        put("primaryWorld", JsonPrimitive(activePrimary))
+        put("chatBooks", buildJsonArray { chatBooks.forEach { add(JsonPrimitive(it)) } })
+        chatBooks.singleOrNull()?.let { put("chatWorld", it) }
         put("globalSelect", buildJsonArray {
             global.filter(::separate).forEach { add(JsonPrimitive(it)) }
         })

@@ -1150,6 +1150,7 @@ function pullCharacter() {
     state.characterId = 0;
 
     state.chatWorld = null;
+    state.chatBooks = [];
     state.worldNames = [];
     state.selectedWorldInfo = [];
     state.worldInfo = { globalSelect: [], charLore: [] };
@@ -1159,6 +1160,10 @@ function pullCharacter() {
         if (parsed && typeof parsed === 'object') {
             state.worldNames = Array.isArray(parsed.world_names) ? parsed.world_names : [];
             state.chatWorld = typeof parsed.chatWorld === 'string' ? parsed.chatWorld : null;
+            state.chatBooks = Array.isArray(parsed.chatBooks) ? parsed.chatBooks : [];
+            if ('primaryWorld' in parsed && char.data?.extensions) {
+                char.data.extensions.world = parsed.primaryWorld;
+            }
             const globalBooks = parsed.globalSelect ?? parsed.selected;
             state.selectedWorldInfo = Array.isArray(globalBooks) ? globalBooks : [];
             state.worldInfo = {
@@ -4272,7 +4277,11 @@ function bindMvuInitialization(run, frame, owned, waitForGlobal) {
     let finish;
     owned.getCharLorebooks = options => {
         enumerating = true;
-        return shimLorebook.getCharLorebooks(options);
+        const books = shimLorebook.getCharLorebooks(options);
+        // MVU enumerates global + primary + additional only. Expose effective chat
+        // bindings to its current-character reader without changing public JSR scopes.
+        if (!options && state.chatBooks.length) books.additional.push(...state.chatBooks);
+        return books;
     };
     owned.getLorebookEntries = async (name, options) => {
         if (!isCurrent(run) || frame.__rikkaDisposed) throw Error('Expired lorebook reader');

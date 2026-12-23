@@ -75,7 +75,10 @@ async function open(t, scripts, mode = '') {
             getActiveConversationId: () => f.chat,
             getTavernScriptsJson: () => json({ tavern_helper: { scripts: f.scripts } }),
             getCharacterJson: () => json({ name: 'Assistant', avatar: 'probe.png', data: { extensions: { world: 'primary' } } }),
-            getWorldNamesJson: () => json({
+            getWorldNamesJson: () => json(mode === 'snapshot' ? {
+                world_names: ['primary', 'chat', 'other', 'second'], globalSelect: [], charLore: [],
+                chatBooks: ['chat', 'second'], primaryWorld: 'primary',
+            } : {
                 world_names: ['global', 'primary', 'extra', 'chat', 'empty'],
                 selected: ['global', 'primary', 'extra'], globalSelect: ['global'], chatWorld: 'chat',
                 charLore: [{ name: 'probe', extraBooks: ['extra'] }],
@@ -359,4 +362,12 @@ test('R01 slow static dependency reaches module evaluation before the publicatio
     assert.deepEqual(f.events.filter(([name]) => name === 'mvu_ready').map(([,e]) => e.source), ['script']);
     assert.deepEqual(f.row.variables.map(v => v?.stat_data?.primary), [7, 7]);
     assert.ok(!f.created.includes('mvu-runtime-iframe'));
+});
+
+test('P01 MVU consumes only effective snapshot books, public scopes stay separate', async t => {
+    const page = await open(t, [loader, script('public', 'parent.fixture.public = getCharLorebooks()')], 'snapshot');
+    const f = await page.evaluate(() => fixture);
+    assert.deepEqual(f.public, { primary: 'primary', additional: [] });
+    assert.deepEqual(f.row.variables.map(v => v.stat_data), [0, 1].map(() => ({ primary: '7', chat: 1, second: 1 })));
+    assert.ok(!f.trace.includes('read-other'));
 });
