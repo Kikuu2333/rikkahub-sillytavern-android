@@ -32,7 +32,7 @@ async function open(t, scripts, mode = '') {
     });
     page.on('pageerror', error => errors.push(error.message));
     if (process.env.DEBUG_HD) page.on('console', m => console.log(m.text().slice(0, 200)));
-    await page.route('**/*', route => {
+    await page.route('**/*', async route => {
         const url = new URL(route.request().url());
         if (beta && url.origin === cdn) {
             if (url.href !== betaUrl && !url.pathname.startsWith('/npm/')) return route.abort();
@@ -43,6 +43,10 @@ async function open(t, scripts, mode = '') {
             return route.fulfill({path: file, contentType: 'application/javascript', headers: {'Access-Control-Allow-Origin': '*'}});
         }
         if (url.origin !== origin) return route.abort();
+        if (url.pathname === '/delayed.js') {
+            await new Promise(resolve => setTimeout(resolve, 2700));
+            return route.fulfill({ body: 'export {};', contentType: 'application/javascript' });
+        }
         if (url.pathname === '/version') return route.fulfill({ json: { pkgVersion: '1.19.0' } });
         const file = path.resolve(root, '.' + url.pathname.replace(/^\/st-runtime\//, '/').replace(/^\/npm\//, '/vendor/npm/'));
         if (!file.startsWith(root + '/') || !fs.existsSync(file)) return route.abort();
@@ -346,4 +350,13 @@ test('R11 schema registered from a jQuery ready callback in the last consumer', 
     const f = await page.evaluate(() => fixture);
     assert.deepEqual(f.row.variables.map(v => v?.stat_data?.primary), [7, 7]);
     assert.ok(f.trace.includes('schema') && f.trace.indexOf('schema') < f.trace.indexOf('read-global'));
+});
+
+test('R01 slow static dependency reaches module evaluation before the publication deadline', async t => {
+    const slow = script('cold', `import '${origin}/delayed.js';\n` + loader.content);
+    const page = await open(t, [slow, schema]);
+    const f = await page.evaluate(() => fixture);
+    assert.deepEqual(f.events.filter(([name]) => name === 'mvu_ready').map(([,e]) => e.source), ['script']);
+    assert.deepEqual(f.row.variables.map(v => v?.stat_data?.primary), [7, 7]);
+    assert.ok(!f.created.includes('mvu-runtime-iframe'));
 });

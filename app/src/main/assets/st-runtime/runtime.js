@@ -3483,6 +3483,7 @@ function buildScriptIframeHtml(script) {
 <body>
 <script type="module">
 // [v218] 卡片脚本执行前最后一道自检：eventOn 缺失时立刻上报（而不是等卡自己抛「is not defined」）
+window.__rikkaModuleStarted = true;
 try { if (typeof window.__rikkaDiag === 'function') window.__rikkaDiag('module-start'); } catch (_e) { /* noop */ }
 ${content}
 <\/script>
@@ -4488,7 +4489,7 @@ function waitForCardFrame(run, frame) {
     });
 }
 
-function waitForMvu(run, frames, timeout) {
+function waitForMvu(run, frames, timeout, loaders = []) {
     return new Promise(resolve => {
         const signal = run.controller.signal;
         let probe;
@@ -4547,9 +4548,28 @@ function waitForMvu(run, frames, timeout) {
             if (!settled) published();
             if (!settled && isCurrent(run)) probe = setTimeout(tick, 100);
         };
-        const deadline = setTimeout(() => {
+        const expire = () => {
             run.discoveryEnded = true;
             if (!published()) fail();
+        };
+        let deadline = setTimeout(async () => {
+            if (published()) return;
+            // A static import delays module evaluation. Only a live, bootstrapped
+            // document still loading its graph can use the existing frame-load
+            // budget. A module that ran without publishing gets no second chance.
+            const pending = loaders.filter(({ frame }) => {
+                try {
+                    const w = frame.contentWindow;
+                    return frame.__rikkaCancelLoad && frame.isConnected && w?.__rikkaEventApi &&
+                        !w.__rikkaModuleStarted && frame.contentDocument?.readyState === 'interactive';
+                } catch (_e) { return false; }
+            });
+            if (!pending.length) return expire();
+            callBridge('log', 'debug', 'mvu_module_pending generation=' + run.generation);
+            const states = await Promise.all(pending.map(loader => loader.loaded));
+            if (settled || published()) return;
+            if (!states.includes('loaded')) return expire();
+            deadline = setTimeout(expire, timeout);
         }, timeout);
         signal.addEventListener('abort', fail, { once: true });
         window.addEventListener('message', message);
@@ -4619,7 +4639,7 @@ async function initializeChat(run) {
     if (!loaders.length && !run.mvu) await loadBundle(run);
     if (!isCurrent(run)) return;
     const mvu = loaders.length && !run.mvu
-        ? waitForMvu(run, loaders.map(loader => loader.frame), 2500)
+        ? waitForMvu(run, loaders.map(loader => loader.frame), 2500, loaders)
         : Promise.resolve(!!run.mvu);
 
     const loads = [];
