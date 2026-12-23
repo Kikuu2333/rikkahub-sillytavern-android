@@ -128,7 +128,7 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
     };
     async function bootstrap(frame) {
         const html = await resolveObjectURL(frame.src).text();
-        const w = Object.assign(frame.contentWindow, { frameElement: frame, parent: h.window });
+        const w = Object.assign(frame.contentWindow, { frameElement: frame, parent: window });
         const logger = { log() {}, warn() {}, error() {} };
         const head = html.slice(0, html.indexOf('<script type="module">'));
         for (const [, js] of head.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
