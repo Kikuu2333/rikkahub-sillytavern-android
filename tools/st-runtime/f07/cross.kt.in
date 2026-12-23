@@ -8,6 +8,7 @@ import java.net.InetSocketAddress
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
 import kotlinx.serialization.json.*
 import me.rerere.ai.provider.*
 import me.rerere.ai.provider.providers.openai.ChatCompletionsAPI
@@ -29,6 +30,7 @@ private val config = Settings(macroGlobalVariables=mapOf("x" to "stale"),
     macroChatVariables=ids.values.associate { it.toString() to mapOf("x" to "stale") })
 
 fun main(args: Array<String>) = runBlocking {
+    slashReceipts()
     vars.initialize(File(args[0],"vars.json"), emptyMap(), emptyMap())
     SettingsStore.fixture = SettingsStore(config)
     val process = ProcessBuilder("node",args[1]).redirectError(ProcessBuilder.Redirect.INHERIT).start()
@@ -127,4 +129,47 @@ private suspend fun wire(chat:Uuid) {
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
     }
+}
+
+private suspend fun slashReceipts() = kotlinx.coroutines.coroutineScope {
+    for (cmd in listOf("send", "sendas", "sys", "nar", "comment")) {
+        for (mode in listOf("solo", "pipe", "expired", "failed")) {
+            val pending = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val trace = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val host = Proxy.newProxyInstance(StSlashHost::class.java.classLoader, arrayOf(StSlashHost::class.java)) { _, method, args ->
+                when (method.name) {
+                    "insertMessage" -> {
+                        check(args!![1] == "choice" && args[3] == -1)
+                        pending.complete(Unit)
+                        runBlocking { gate.await() }
+                        if (mode == "failed") error("SQL")
+                        if (mode == "expired") "(slash error: expired)" else {
+                            trace.add("commit")
+                            ""
+                        }
+                    }
+                    "trigger" -> { trace.add("request"); "" }
+                    "setInput" -> { trace.add(args!![0].toString()); args[0] }
+                    else -> null
+                }
+            } as StSlashHost
+            val pipe = async(kotlinx.coroutines.Dispatchers.IO) {
+                StSlashExecutor.execute("/$cmd at=-1 choice" + if (mode == "solo") "" else "|/trigger", host)
+            }
+            kotlinx.coroutines.withTimeout(3000) { pending.await() }
+            check(trace.isEmpty() && !pipe.isCompleted)
+            gate.complete(Unit)
+            val result = pipe.await()
+            when (mode) {
+                "solo" -> check(result == "" && trace == listOf("commit"))
+                "pipe" -> check(result == "" && trace == listOf("commit","request"))
+                else -> check(result.isNotBlank() && trace.isEmpty())
+            }
+            trace.clear()
+            StSlashExecutor.execute("/setinput hello|/fill world", host)
+            check(trace == listOf("hello", "world"))
+        }
+    }
+    println("M01-M04 slash receipts and I03 OK")
 }

@@ -600,9 +600,14 @@ private fun ChatPageContent(
     // 输入框里未被 ChatInput 内置命令命中的 / 文本走完整 StSlashExecutor
     fun runSlashScript(script: String) {
         val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
-        val result = runCatching { StSlashExecutor.execute(script.trim(), host) }
-            .getOrElse { e -> "(slash error: " + (e.message ?: e.javaClass.simpleName) + ")" }
-        if (result.isNotBlank()) toaster.show(result)
+        scope.launch {
+            val result = runCatching {
+                kotlinx.coroutines.runInterruptible(kotlinx.coroutines.Dispatchers.IO) {
+                    StSlashExecutor.execute(script.trim(), host)
+                }
+            }.getOrElse { e -> "(slash error: " + (e.message ?: e.javaClass.simpleName) + ")" }
+            if (result.isNotBlank()) toaster.show(result)
+        }
     }
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
@@ -815,7 +820,13 @@ private fun ChatPageContent(
                         toaster.show(context.getString(R.string.slash_toast_char_duplicated, dup.name))
                     },
                     onSlashInsert = { role, text, name, at ->
-                        vm.handleInsertMessage(role, text, name, at)
+                        val draft = inputState.textContent.text.toString()
+                        scope.launch {
+                            runCatching { vm.handleInsertMessage(role, text, name, at).await() }.onFailure {
+                                if (!inputState.isEditing() && inputState.textContent.text.isEmpty()) inputState.setMessageText(draft)
+                                toaster.show(it.message.orEmpty(), type = ToastType.Error)
+                            }
+                        }
                     },
                     onSlashPersona = { query, mode ->
                         val personas = setting.personas
@@ -876,7 +887,9 @@ private fun ChatPageContent(
                         } else if (vm.conversation.value.currentMessages.isEmpty()) {
                             toaster.show(context.getString(R.string.slash_toast_trigger_no_messages), type = ToastType.Warning)
                         } else {
-                            vm.handleTriggerGeneration()
+                            runCatching { vm.handleTriggerGeneration() }.onFailure {
+                                toaster.show(it.message.orEmpty(), type = ToastType.Error)
+                            }
                         }
                     },
                     onSlashContinue = { prompt ->

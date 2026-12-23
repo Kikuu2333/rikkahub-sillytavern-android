@@ -204,6 +204,8 @@ object TavernRuntimeManager {
     private val activeJavaBridgeBlockingCalls = java.util.concurrent.atomic.AtomicInteger(0)
 
     /** 判断当前是否处于 WebView @JavascriptInterface 同步调用栈内（含内部启动的 runBlocking 子协程）。 */
+    fun onBridgeThread(): Boolean = inJavaBridgeCall.get() == true
+
     fun isInJavaBridgeCall(): Boolean = (inJavaBridgeCall.get() == true) || activeJavaBridgeBlockingCalls.get() > 0
 
     /** 判断指定命令名是否已在 JS 侧注册（O(1) 无锁查询）。 */
@@ -2430,7 +2432,7 @@ object TavernRuntimeManager {
      * 面板命令总线（问题 2）：所有命令都带 requestId，宿主处理完广播 ack；
      * JS 侧 4 秒超时并显示明确错误，绝不允许「只变颜色、没有动作」。
      */
-    private fun dispatchPanelCommand(payloadJson: String, variables: (String) -> Boolean): Boolean {
+    private fun dispatchPanelCommand(payloadJson: String, source: WebView, variables: (String) -> Boolean): Boolean {
         val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
         val requestId = obj.optString("requestId", "").ifBlank { return false }
         val kind = obj.optString("kind", "").trim()
@@ -2447,10 +2449,13 @@ object TavernRuntimeManager {
                 put("error", error)
                 if (result.isNotBlank()) put("result", result)
             }.toString()
-            broadcast(
-                "window.__rikkaPanelCommandResult && window.__rikkaPanelCommandResult(" +
-                    JSONObject.quote(requestId) + "," + JSONObject.quote(ackJson) + ");"
-            )
+            val js = "window.__rikkaPanelCommandResult && window.__rikkaPanelCommandResult(" +
+                JSONObject.quote(requestId) + "," + JSONObject.quote(ackJson) + ");"
+            mainHandler.post {
+                if (source === webView || auxWebViews.containsKey(source)) {
+                    runCatching { source.evaluateJavascript(js, null) }
+                }
+            }
         }
 
         when (kind) {
@@ -2520,8 +2525,12 @@ object TavernRuntimeManager {
                     ack(false, "slash 脚本为空")
                     return true
                 }
+                val runner = slashRunner
                 runtimeScope.launch {
-                    val runner = slashRunner
+                    if (!variables(activeConversationId.orEmpty()) || runner !== slashRunner) {
+                        ack(false, "expired document")
+                        return@launch
+                    }
                     if (runner == null) {
                         ack(false, "slash runner 未接线（当前不在聊天页）")
                         return@launch
@@ -3426,7 +3435,12 @@ object TavernRuntimeManager {
         @JavascriptInterface
         fun panelCommand(payloadJson: String): Boolean {
             val key = runCatching { JSONObject(payloadJson).optString("variableKey") }.getOrDefault("")
-            return dispatchPanelCommand(payloadJson, variableAccess(key))
+            val access = variableAccess(key)
+            val deadline = android.os.SystemClock.elapsedRealtime() +
+                runCatching { JSONObject(payloadJson).optLong("timeoutMs", 5000L) }.getOrDefault(5000L).coerceIn(1000L, 120000L)
+            return dispatchPanelCommand(payloadJson, host ?: return false) { chat ->
+                android.os.SystemClock.elapsedRealtime() < deadline && access(chat)
+            }
         }
 
         /** 面板事件转发到主运行时（避免 panel 独立 eventSource realm 丢失事件）。 */

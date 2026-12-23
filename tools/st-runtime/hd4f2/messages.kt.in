@@ -1,0 +1,99 @@
+fun main() = runBlocking {
+    val actor = Uuid.random()
+    val key = Uuid.random()
+    val greeting = UIMessage.assistant("<form>choose</form>").copy(mvuData = "saved", mvuRevision = 7)
+    val alternate = UIMessage.assistant("other").copy(mvuData = "other", mvuRevision = 2)
+    val node = me.rerere.rikkahub.data.model.MessageNode(messages = listOf(greeting, alternate), selectIndex = 0)
+    val chat = me.rerere.rikkahub.data.model.Conversation(id = key, assistantId = actor, messageNodes = listOf(node))
+    val session = me.rerere.rikkahub.service.ConversationSession(key, chat, this, {})
+    // Negative control. Hold the insertion at the old host's fire-and-forget boundary.
+    val hold = CompletableDeferred<Unit>()
+    var writes = 0
+    val insertion = launch(start = CoroutineStart.UNDISPATCHED) { hold.await(); writes++ }
+    session.setJob(insertion)
+    session.getJob()!!.cancelAndJoin()
+    check(insertion.isCancelled && writes == 0 && session.state.value.currentMessages == listOf(greeting))
+    println("M02 old trigger cancelled the pending job, writes=$writes")
+    val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    for (outcome in listOf("failed", "expired", "sql", "committed")) {
+        val inbox = TavernInbox(key.toString()) {}
+        TavernEvents.host = inbox
+        val token = inbox.open()
+        val hooks = GenerationHooks(token, RuntimeBinding().bind(key.toString(), actor.toString()), { true }, { true })
+        hooks.listening = false
+        inbox.attach(token, hooks)
+        val events = TavernEvents.operation(key)
+        val waiting = CompletableDeferred<Unit>()
+        val atSql = CompletableDeferred<Unit>()
+        val commit = CompletableDeferred<Unit>()
+        val user = me.rerere.rikkahub.data.model.MessageNode(messages = listOf(UIMessage.user("choice")))
+        val receipt = session.startCommand(worker) {
+            events.awaitMvu { waiting.complete(Unit); true }
+            val edit = session.prepareEdit(chat, setOf(user.id)) { it.copy(messageNodes = it.messageNodes + user) }
+            atSql.complete(Unit)
+            commit.await()
+            check(outcome != "sql")
+            check(session.reserveCommit(edit))
+            try { check(session.publishEdit(edit)) } finally { session.releaseCommit(edit) }
+            writes++
+            events.insert(user, "command")
+        }
+        waiting.await()
+        check(!atSql.isCompleted && session.state.value == chat)
+        if (outcome == "expired") inbox.close() else inbox.initialization(token, if (outcome == "failed") "failed" else "committed")
+        if (outcome == "sql" || outcome == "committed") {
+            atSql.await()
+            check(session.state.value == chat && !receipt.isCompleted && writes == 0)
+            check(runCatching { session.startCommand(worker) { error("collision") } }.isFailure)
+            commit.complete(Unit)
+        }
+        check(runCatching { receipt.await() }.isSuccess == (outcome == "committed"))
+        if (outcome == "committed") {
+            session.startCommand(worker) {
+                check(session.state.value.messageNodes == listOf(node,user) && writes == 1)
+            }.await()
+        } else check(session.state.value == chat && writes == 0)
+        println("M02-M05 outcome=$outcome writes=$writes")
+        inbox.close()
+    }
+    worker.cancel()
+    TavernEvents.host = null
+    val client = OkHttpClient()
+    val provider = Recording(ChatCompletionsAPI(client, KeyRoulette.default()))
+    val loop = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
+        PluginToolProvider(), UsageRecorder())
+    val settings = Settings(listOf(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1", apiKey="fixture")))
+    for (stream in listOf(false, true)) for (kind in listOf("NORMAL","CONTINUE","REGENERATE","SWIPE")) {
+        provider.calls.clear()
+        provider.scenario = "retry"
+        val mode = me.rerere.rikkahub.data.model.GenerationType.valueOf(kind)
+        val targets = me.rerere.rikkahub.service.GenerationMessageTargets(chat)
+        var live = chat
+        val frames = loop.generateText(settings=settings, model=Model(modelId="probe"), messages=listOf(greeting),
+            assistant=Assistant(actor,stream), conversationId=key, generationType=mode)
+            .filterIsInstance<GenerationChunk.Messages>().map {
+                live = targets.merge(live, it.messages)
+                it.messages.last()
+            }.toList()
+        val last = frames.last()
+        println("M06-M09 stream=$stream mode=$mode calls=${provider.calls.size} rows=${live.messageNodes.size} output=${last.toText()}")
+        check(frames.all { it.id == last.id })
+        if (kind=="CONTINUE") {
+            check(live.messageNodes.size==1 && last.id==greeting.id && last.toText()==greeting.toText() + (if (stream) "\nok" else "ok"))
+            check(live.currentMessages.first().mvuRevision==7L)
+        } else {
+            check(live.messageNodes.first()==node && live.messageNodes.size==2)
+            check(last.id!=greeting.id && last.mvuData==null && last.toText()=="ok")
+        }
+        check(provider.calls.size==3)
+    }
+    // Regeneration supplies a truncated input, while target slots include the old reply.
+    val original = chat.copy(messageNodes = listOf(node, node.copy(id=Uuid.random(),messages=listOf(UIMessage.assistant("old")))))
+    val branch = UIMessage.assistant("new")
+    val result = me.rerere.rikkahub.service.GenerationMessageTargets(original).merge(original,listOf(greeting,branch))
+    check(result.messageNodes.size == 2 && result.messageNodes.first()==node)
+    check(result.messageNodes.last().messages == original.messageNodes.last().messages + branch)
+    check(result.currentMessages.last() == branch)
+    println("M08 target slot preserved")
+    Unit
+}

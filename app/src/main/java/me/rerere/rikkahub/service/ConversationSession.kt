@@ -2,6 +2,9 @@ package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -356,6 +359,14 @@ class ConversationSession(
         job?.start()
     }
 
+    @Synchronized
+    internal fun startCommand(owner: CoroutineScope, block: suspend () -> Unit): Deferred<Unit> {
+        check(!rescuing && getJob()?.isCompleted != false) { "Conversation busy" }
+        val receipt = owner.async(start = CoroutineStart.LAZY) { block() }
+        setJob(receipt, cancelPrevious = false)
+        return receipt
+    }
+
     fun getJob(): Job? = _generationJob.value
 
     @Synchronized
@@ -452,10 +463,13 @@ internal class NativeEdit(
     private val old = before.messageNodes.filter { it.id in targets }.associateBy { it.id }
     private val byId = saved.messageNodes.filter { it.id in targets }.associateBy { it.id }
 
+    private val inserts = saved.messageNodes.withIndex().filter { it.value.id in byId && it.value.id !in old }
+
     // Conflicting structural edits or changes to a branch being removed abort the open transaction.
     fun compatible(live: Conversation): Boolean {
         if (live.id != before.id || live.rescueEpoch != before.rescueEpoch) return false
         if (live === before) return true
+        if (inserts.isNotEmpty() && live.messageNodes.map { it.id } != before.messageNodes.map { it.id }) return false
         val current = live.messageNodes.filter { it.id in old }.associateBy { it.id }
         return old.all { (id, prior) ->
             val node = current[id] ?: return@all false
@@ -492,7 +506,9 @@ internal class NativeEdit(
                 .takeIf { it >= 0 } ?: node.selectIndex.coerceAtMost(messages.lastIndex))
         }
         return live.copy(
-            messageNodes = checkpoints + nodes,
+            messageNodes = checkpoints + if (inserts.isEmpty()) nodes else nodes.toMutableList().apply {
+                for ((index, node) in inserts) add(index, node)
+            },
             chatSuggestions = if (live.chatSuggestions == before.chatSuggestions) saved.chatSuggestions else live.chatSuggestions,
             config = live.config ?: saved.config,
             historyOwner = saved.historyOwner,

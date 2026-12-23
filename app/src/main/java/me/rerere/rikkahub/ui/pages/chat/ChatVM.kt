@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import kotlinx.coroutines.Deferred
 import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.Composable
@@ -354,16 +355,20 @@ class ChatVM(
     /**
      * 插入指定角色消息（/sys、/sendas，不触发生成）
      */
-    fun handleInsertMessage(role: MessageRole, text: String, name: String? = null, at: Int? = null) {
-        if (text.isBlank()) return
-        chatService.insertMessage(_conversationId, role, listOf(UIMessagePart.Text(text)), name, at)
+    fun handleInsertMessage(
+        role: MessageRole, text: String, name: String? = null, at: Int? = null,
+        valid: () -> Boolean = { true },
+    ): Deferred<Unit> {
+        return chatService.insertMessage(_conversationId, role, listOf(UIMessagePart.Text(text)), name, at) {
+            !cleared && conversationReady.value && valid()
+        }
     }
 
     /**
      * 触发一次 AI 回复（/trigger，不添加新消息）
      */
-    fun handleTriggerGeneration() {
-        chatService.triggerGeneration(_conversationId)
+    fun handleTriggerGeneration(valid: () -> Boolean = { true }) {
+        chatService.triggerGeneration(_conversationId) { !cleared && conversationReady.value && valid() }
     }
 
     /**

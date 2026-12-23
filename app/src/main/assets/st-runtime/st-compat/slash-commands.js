@@ -107,7 +107,7 @@ export async function executeSlashCommandsWithOptions(text, options) {
             }
         }
         if (window.RikkaBridge && typeof window.RikkaBridge.triggerSlash === 'function') {
-            return toExecutionResult(window.RikkaBridge.triggerBoundSlash(window.__rikkaVariables?.key || '', cmdStr), cmdStr);
+            return toExecutionResult(await (window.__rikkaBoundSlash || ((key, text) => window.RikkaBridge.triggerBoundSlash(key, text)))(window.__rikkaVariables?.key || '', cmdStr), cmdStr);
         }
     } catch (e) {
         return toExecutionResult('(slash error: ' + String((e && e.message) || e) + ')', cmdStr);

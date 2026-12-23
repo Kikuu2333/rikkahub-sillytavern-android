@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai
 
+import me.rerere.rikkahub.data.model.GenerationType
 import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import android.content.Context
 import android.util.Log
@@ -410,6 +411,7 @@ class GenerationLoop(
             if (pendingTools.isEmpty()) {
                 val previous = messages.lastOrNull()
                 generateInternal(
+                    firstStep = stepIndex == 0,
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
@@ -702,6 +704,7 @@ class GenerationLoop(
     }.flowOn(Dispatchers.IO)
 
     private suspend fun generateInternal(
+        firstStep: Boolean,
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
@@ -1173,21 +1176,19 @@ class GenerationLoop(
             providerImpl,
             UsageTag(UsageSource.CHAT, assistant.id, conversationId),
         )
+        // Select an output slot only after request construction. Reuse this UUID for every
+        // attempt, but never treat a historical assistant (including a greeting) as new output.
+        val freshReply = firstStep && when (generationType) {
+            GenerationType.NORMAL, GenerationType.REGENERATE, GenerationType.SWIPE -> true
+            else -> false
+        }
+        val responseBaseMessages = if (messages.lastOrNull()?.role == MessageRole.ASSISTANT && !freshReply) {
+            messages
+        } else {
+            messages + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
+        }
         try {
             if (stream) {
-                // 每次重试都从本次模型调用开始前的消息快照重新合并，避免将重试响应
-                // 追加到已经展示的半截回复后面。预先创建助手消息可让所有尝试复用同一 ID，
-                // ChatService 因而会覆盖当前分支，而不是创建新的候选消息。
-                val responseBaseMessages =
-                    if (messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
-                        messages
-                    } else {
-                        messages + UIMessage(
-                            role = MessageRole.ASSISTANT,
-                            parts = emptyList(),
-                            modelId = model.id,
-                        )
-                    }
                 var retryCount = 0
                 var emptyRetryCount = 0
                 // 本步只统计自己的用量：先清掉继承的累计值，结束后再与之前步骤相加
@@ -1238,7 +1239,9 @@ class GenerationLoop(
                         // 防空回复：无文本、无工具调用的空回复自动微扰重试（Gemini 常见）
                         if (settings.huadengSettings.enableAntiEmptyResponse &&
                             emptyRetryCount < MAX_EMPTY_RESPONSE_RETRIES &&
-                            messages.lastOrNull().isBlankAssistantReply()
+                            (messages.lastOrNull().isBlankAssistantReply() ||
+                                (generationType == GenerationType.CONTINUE && firstStep &&
+                                    messages.last().parts == responseBaseMessages.last().parts))
                         ) {
                             emptyRetryCount++
                             processingStatus.value = context.getString(
@@ -1267,7 +1270,7 @@ class GenerationLoop(
             } else {
                 var emptyRetryCount = 0
                 // 每次空回复重试都基于同一快照合并结果，避免把空回复消息残留在历史里
-                val baseMessages = messages
+                val baseMessages = responseBaseMessages
                 while (true) {
                     val stepMark = TimeSource.Monotonic.markNow()
                     val generationBase = baseMessages.lastOrNull()
@@ -1293,7 +1296,9 @@ class GenerationLoop(
                         .let { it.dropLast(1) + it.last().withStepStats(generationBase, generationTime) }
                     if (settings.huadengSettings.enableAntiEmptyResponse &&
                         emptyRetryCount < MAX_EMPTY_RESPONSE_RETRIES &&
-                        messages.lastOrNull().isBlankAssistantReply()
+                        (messages.lastOrNull().isBlankAssistantReply() ||
+                                (generationType == GenerationType.CONTINUE && firstStep &&
+                                    messages.last().parts == responseBaseMessages.last().parts))
                     ) {
                         emptyRetryCount++
                         processingStatus.value = context.getString(

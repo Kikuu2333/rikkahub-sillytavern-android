@@ -62,6 +62,10 @@ internal fun buildChatSlashHost(
     variableAccess: (String) -> Boolean = { true },
 ): StSlashHost {
     fun conversationKey(): String = vm.conversation.value.id.toString()
+    val origin = conversationKey()
+    fun active() = origin == conversationKey() && vm.conversationReady.value && variableAccess(origin)
+    fun worker() = android.os.Looper.myLooper() != android.os.Looper.getMainLooper() &&
+        !TavernRuntimeManager.onBridgeThread()
     var workingSettings: Settings = vm.latestSettingsSnapshot()
     fun latestSettings(): Settings = workingSettings
     fun commitSettings(transform: (Settings) -> Settings) {
@@ -134,7 +138,14 @@ internal fun buildChatSlashHost(
         }
 
         override fun insertMessage(role: MessageRole, text: String, name: String?, at: Int?): String? {
-            vm.handleInsertMessage(role, text, name, at)
+            if (!worker() || !active()) return slashError("需要有效会话与异步命令通道")
+            val receipt = vm.handleInsertMessage(role, text, name, at, ::active)
+            try {
+                kotlinx.coroutines.runBlocking { receipt.await() }
+            } finally {
+                if (!receipt.isCompleted) receipt.cancel()
+            }
+            if (!active()) return slashError("会话已失效")
             return ""
         }
 
@@ -154,7 +165,8 @@ internal fun buildChatSlashHost(
                 "info",
                 "[slash] /trigger → handleTriggerGeneration conv=" + vm.conversation.value.id,
             )
-            vm.handleTriggerGeneration()
+            if (!active()) return slashError("会话已失效")
+            vm.handleTriggerGeneration(::active)
             return ""
         }
 

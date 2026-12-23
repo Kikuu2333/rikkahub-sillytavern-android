@@ -803,7 +803,7 @@ let panelCommandSeq = 0;
 function panelCommand(kind, fields, timeoutMs) {
     const timeout = Math.max(1000, Number(timeoutMs) || 5000);
     return new Promise((resolve) => {
-        const requestId = 'panel-' + Date.now().toString(36) + '-' + (++panelCommandSeq);
+        const requestId = 'panel-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36) + '-' + (++panelCommandSeq);
         let settled = false;
         const finish = (ok, result, error) => {
             if (settled) return;
@@ -818,7 +818,7 @@ function panelCommand(kind, fields, timeoutMs) {
         panelPendingCommands.set(requestId, finish);
         let accepted = false;
         try {
-            const payload = Object.assign({ requestId: requestId, kind: kind }, fields || {});
+            const payload = Object.assign({ requestId, kind, timeoutMs: timeout, variableKey: window.__rikkaVariables?.key }, fields || {});
             accepted = callBridge('panelCommand', JSON.stringify(payload));
         } catch (e) {
             finish(false, '', '桥接调用失败: ' + String((e && e.message) || e));
@@ -829,6 +829,14 @@ function panelCommand(kind, fields, timeoutMs) {
         }
     });
 }
+
+// Never wait for Room/MVU on WebView's synchronous JavaBridge thread.
+window.__rikkaBoundSlash = async (key, script) => {
+    if (!window.RikkaBridge?.panelCommand) return callBridge('triggerBoundSlash', key, script);
+    const reply = await panelCommand('trigger_slash', { variableKey: key, script }, 120000);
+    if (!reply.ok) throw Error(reply.error);
+    return reply.result;
+};
 
 window.__rikkaPanelCommandResult = function (requestId, json) {
     try {
@@ -1772,7 +1780,7 @@ const stCtx = {
     get extension_prompts() { return stCtx.extensionPrompts; },
     executeSlashCommandsWithOptions: async (text, _options) => {
         try {
-            const raw = callBridge('triggerBoundSlash', window.__rikkaVariables?.key || '', String(text ?? ''));
+            const raw = await window.__rikkaBoundSlash(window.__rikkaVariables?.key || '', String(text ?? ''));
             const pipe = raw == null ? '' : String(raw);
             const isErr = pipe.startsWith('命令执行失败：') || pipe.startsWith('(slash error:') || pipe === '(slash runner not ready)';
             return {

@@ -298,6 +298,13 @@ object StSlashExecutor {
                 "命令执行失败：/${seg.command}（${e.message ?: e.javaClass.simpleName}）"
             }
             debugLogger?.invoke("[slash] /${seg.command} resultLength=${output.length}")
+            if (seg.command in setOf("send", "sendas", "sys", "nar", "comment", "trigger", "fill", "setinput") &&
+                (output.startsWith("(slash error:") || output.startsWith("命令执行失败") ||
+                    output.startsWith("命令不可用") || output.startsWith("命令缺少"))) {
+                scope.abort = true
+                scope.abortReason = output
+                return output
+            }
             pipe = output
             cmdIndex++
         }

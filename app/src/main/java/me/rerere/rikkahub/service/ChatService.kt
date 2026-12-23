@@ -849,77 +849,68 @@ class ChatService(
         content: List<UIMessagePart>,
         name: String? = null,
         at: Int? = null,
-    ) {
-        if (content.isEmptyInputMessage()) return
+        valid: () -> Boolean = { true },
+    ): Deferred<Unit> {
+        require(!content.isEmptyInputMessage())
         val events = TavernEvents.operation(conversationId)
-
         val session = sessionManager.getOrCreate(conversationId)
-        val previousJob = session.getJob()
-        previousJob?.cancel()
-
-        val job = appScope.launch {
+        return session.startCommand(appScope) {
             try {
-                runCatching { previousJob?.join() }
+                check(valid())
+                val settings = settingsStore.awaitLoaded()
+                events.awaitMvu { needsMvuStartup(settings, settings.getAssistantOf(session.state.value)) }
+                check(valid())
                 finishInterruptedPendingTools(conversationId)
-
-                val currentConversation = session.state.value
-                // /send uses user placement, /sendas uses slash placement, /sys bypasses both.
-                val processedContent = if (role == MessageRole.USER || role == MessageRole.ASSISTANT) {
-                    val settings = settingsStore.settingsFlow.first()
-                    val assistant = settings.getAssistantById(currentConversation.assistantId)
-                        ?: settings.getCurrentAssistant()
-                    MessageRegexes(settings, assistant, currentConversation.modeInjectionIds, conversationId)
+                val current = session.state.value
+                val parts = if (role == MessageRole.USER || role == MessageRole.ASSISTANT) {
+                    MessageRegexes(settings, settings.getAssistantOf(current), current.modeInjectionIds, conversationId)
                         .parts(content, role, RegexStage.PERSIST, slash = true)
-                } else {
-                    content
-                }
-                val node = UIMessage(
-                    role = role,
-                    parts = processedContent,
-                    name = name,
-                ).toMessageNode()
-                val messageNodes = if (at == null) {
-                    currentConversation.messageNodes + node
-                } else {
-                    // 官方 at 语义：非负按索引插入，负数从末尾往前（-1 = 最后一条之前），越界安全截断
+                } else content
+                val node = UIMessage(role = role, parts = parts, name = name).toMessageNode()
+                var published = false
+                saveCurrent(conversationId, editNodes = setOf(node.id), valid = valid, committed = { _, saved ->
+                    check(saved.messageNodes.any { it.id == node.id })
+                    events.insert(node, "command")
+                    published = true
+                }) { live ->
+                    check(valid() && sessionManager.get(conversationId) === session)
+                    val size = live.messageNodes.size
                     val index = when {
-                        at < 0 -> (currentConversation.messageNodes.size + at).coerceIn(0, currentConversation.messageNodes.size)
-                        else -> at.coerceIn(0, currentConversation.messageNodes.size)
+                        at == null -> size
+                        at < 0 -> (size + at).coerceAtLeast(0)
+                        else -> at.coerceAtMost(size)
                     }
-                    currentConversation.messageNodes.toMutableList().apply { add(index, node) }
+                    live.copy(messageNodes = live.messageNodes.toMutableList().apply { add(index, node) })
                 }
-                val newConversation = currentConversation.copy(messageNodes = messageNodes)
-                persistConversation(conversationId, newConversation) { events.insert(node, "command") }
+                check(published && valid()) { "Insertion expired" }
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
-                e.printStackTrace()
-                addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
+                if (e !is CancellationException) addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
+                throw e
             }
         }
-        session.setJob(job)
     }
 
-    /**
-     * 触发一次 AI 回复（/trigger，不添加新消息）
-     */
-    fun triggerGeneration(conversationId: Uuid, generationType: GenerationType = GenerationType.NORMAL) {
+    /** /trigger starts a single new step. Never preempt an unrelated active operation. */
+    fun triggerGeneration(
+        conversationId: Uuid,
+        generationType: GenerationType = GenerationType.NORMAL,
+        valid: () -> Boolean = { true },
+    ) {
         val session = sessionManager.getOrCreate(conversationId)
         val events = TavernEvents.operation(conversationId)
-        val previousJob = session.getJob()
-        previousJob?.cancel()
-
-        val job = appScope.launch {
+        session.startCommand(appScope) {
             try {
-                runCatching { previousJob?.join() }
+                check(valid())
                 finishInterruptedPendingTools(conversationId)
+                check(valid())
                 handleMessageComplete(conversationId, generationType = generationType, events = events)
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
-                e.printStackTrace()
-                addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
+                if (e !is CancellationException) addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
+                throw e
             }
         }
-        session.setJob(job)
     }
 
     /** 后台子代理跑完：等本次生成让出对话，把结果作为系统消息写回，并让助手接着说。 */
@@ -3118,11 +3109,12 @@ class ChatService(
         allowShrink: Boolean = false,
         committed: ((Conversation, Conversation) -> Unit)? = null,
         editNodes: Set<Uuid>? = null,
+        valid: () -> Boolean = { true },
         change: (Conversation) -> Conversation,
     ) {
         sessionManager.withSession(id) { session ->
             session.saveMutex.withLock {
-                check(saveConversationLocked(id, session.state.value, allowShrink, change = change, committed = committed, editNodes = editNodes)) {
+                check(saveConversationLocked(id, session.state.value, allowShrink, change = change, committed = committed, editNodes = editNodes, valid = valid)) {
                     "Conversation change rejected"
                 }
             }
@@ -3137,6 +3129,7 @@ class ChatService(
         change: ((Conversation) -> Conversation)? = null,
         committed: ((Conversation, Conversation) -> Unit)? = null,
         editNodes: Set<Uuid>? = null,
+        valid: () -> Boolean = { true },
         shrinkFrom: Conversation? = null,
     ): Boolean {
         // 防线 0（最强）：session 内容不可信就一律不写。
@@ -3287,6 +3280,7 @@ class ChatService(
                             check(sessionManager.get(conversationId) === owner && owner.contentTrusted &&
                                 owner.reserveCommit(edit)) { "Concurrent edit, please retry" }
                         }
+                        check(valid()) { "Expired edit" }
                         caller.ensureActive()
                         stamp
                     }

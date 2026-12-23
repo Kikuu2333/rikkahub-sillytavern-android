@@ -160,11 +160,13 @@ export function registerMacroLike(_name, _fn) {
 export function triggerSlash(command) {
     const port = window.__rikkaVariables;
     const valid = window.__rikkaVariableGuard;
-    return Promise.resolve().then(() => {
+    return Promise.resolve().then(async () => {
         const cmd = String(command ?? '');
         if (valid && !valid()) throw Error('Expired slash frame');
         if (port) {
-            const result = window.RikkaBridge.triggerBoundSlash(port.key, cmd);
+            const result = window.__rikkaBoundSlash
+                ? await window.__rikkaBoundSlash(port.key, cmd)
+                : window.RikkaBridge.triggerBoundSlash(port.key, cmd);
             if (result == null || result === '(slash runner not ready)' || /^(\(slash error:|命令执行失败)/.test(String(result))) throw Error(result || 'Slash rejected');
             return String(result);
         }

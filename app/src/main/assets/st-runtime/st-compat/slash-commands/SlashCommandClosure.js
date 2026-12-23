@@ -40,7 +40,7 @@ export class SlashCommandClosure {
         const raw = String(this.rawText || '').trim();
         if (raw && typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.triggerSlash === 'function') {
             try {
-                const pipe = String(window.RikkaBridge.triggerBoundSlash(window.__rikkaVariables?.key || '', raw) ?? '');
+                const pipe = String(await (window.__rikkaBoundSlash || ((key, text) => window.RikkaBridge.triggerBoundSlash(key, text)))(window.__rikkaVariables?.key || '', raw) ?? '');
                 if (pipe.startsWith('(slash error:') || pipe.startsWith('命令执行失败') || pipe === '(slash runner not ready)') {
                     return { pipe: '', isError: true, errorMessage: pipe, isAborted: false };
                 }

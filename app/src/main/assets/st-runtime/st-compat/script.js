@@ -495,7 +495,7 @@ export async function processCommands(commandText) {
             return await c.executeSlashCommandsWithOptions(cmd);
         }
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.triggerSlash === 'function') {
-            return window.RikkaBridge.triggerBoundSlash(window.__rikkaVariables?.key || '', cmd);
+            return await (window.__rikkaBoundSlash || ((key, text) => window.RikkaBridge.triggerBoundSlash(key, text)))(window.__rikkaVariables?.key || '', cmd);
         }
     } catch (_e) { /* noop */ }
     return '';
