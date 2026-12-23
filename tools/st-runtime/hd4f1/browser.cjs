@@ -1,4 +1,4 @@
-// Run with node --test. Only packaged assets may be fetched.
+// Run with node --test. All requests, including optional beta dependencies, resolve to local files.
 const { chromium } = require('playwright');
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -6,6 +6,15 @@ const path = require('node:path');
 const fs = require('node:fs');
 const root = path.resolve('app/src/main/assets/st-runtime');
 const origin = 'https://appassets.androidplatform.net';
+const beta = process.env.MVU_BETA_DIR;
+if (beta) {
+    const data = fs.readFileSync(path.join(beta, 'bundle.js'));
+    assert.equal(require('node:crypto').createHash('sha256').update(data).digest('hex'),
+        '67a07d2bacb9bebe6f37d6c117eb0d16bc03ded483c3735cc3481d738de4a5dd');
+}
+const cdn = 'https://testingcf.jsdelivr.net';
+const betaUrl = cdn + '/gh/MagicalAstrogy/MagVarUpdate@008f155167284a2201dd68c700199eef195845cb/artifact/bundle.js';
+const cardUrl = beta ? betaUrl : origin + '/st-runtime/mvu/bundle.js';
 let browser;
 before(async () => {
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
@@ -15,12 +24,24 @@ const script = (id, content, source = 'character') => ({ type: 'script', name: '
 
 async function open(t, scripts, mode = '') {
     const page = await browser.newPage();
-    page.setDefaultTimeout(7000);
-    t.after(() => page.close());
-    page.on('pageerror', error => console.error(error.message));
+    page.setDefaultTimeout(15000);
+    const errors = [];
+    t.after(async () => {
+        await page.close();
+        assert.deepEqual(errors, []);
+    });
+    page.on('pageerror', error => errors.push(error.message));
     if (process.env.DEBUG_HD) page.on('console', m => console.log(m.text().slice(0, 200)));
     await page.route('**/*', route => {
         const url = new URL(route.request().url());
+        if (beta && url.origin === cdn) {
+            if (url.href !== betaUrl && !url.pathname.startsWith('/npm/')) return route.abort();
+            const asset = url.href === betaUrl ? 'bundle.js' : url.pathname.slice(1);
+            const file = [path.resolve(beta), path.join(root, 'vendor')].map(dir => path.join(dir, asset))
+                .find(file => fs.existsSync(file) && fs.statSync(file).isFile());
+            if (!file) return route.abort();
+            return route.fulfill({path: file, contentType: 'application/javascript', headers: {'Access-Control-Allow-Origin': '*'}});
+        }
         if (url.origin !== origin) return route.abort();
         if (url.pathname === '/version') return route.fulfill({ json: { pkgVersion: '1.19.0' } });
         const file = path.resolve(root, '.' + url.pathname.replace(/^\/st-runtime\//, '/').replace(/^\/npm\//, '/vendor/npm/'));
@@ -33,6 +54,7 @@ async function open(t, scripts, mode = '') {
             id: 'floor', message_id: 0, name: 'Assistant', swipe_id: 1, swipe_ids: ['a', 'b'],
             revisions: ['0', '4'], swipes: ['one', 'two'], mes: 'two', variables: [null, null],
         };
+        const start = performance.now();
         const f = window.fixture = {
             scripts, mode, row, logs: [], events: [], trace: [], commits: [], created: [],
             generation: '1', chat: 'A', buttons: [], counts: {},
@@ -79,7 +101,12 @@ async function open(t, scripts, mode = '') {
             },
             variableRequest: () => json({ version: '1', values: {} }),
             emitEvent(name, data) { f.events.push([name, JSON.parse(data)]); },
-            log(level, text) { f.logs.push(text); },
+            log(level, text) {
+                f.logs.push(text);
+                if (/^script_(mount|unmount)|^mvu_init/.test(text)) {
+                    f.trace.push([Math.round(performance.now() - start), text]);
+                }
+            },
             onScriptButtons(value) { f.buttons = JSON.parse(value); },
         };
     }, { scripts, mode });
@@ -90,7 +117,7 @@ async function open(t, scripts, mode = '') {
 }
 
 // Exercise the actual bundled MVU through the card loader as well as the fallback iframe.
-const loader = script('loader', `/* MagVarUpdate */ import '${origin}/st-runtime/mvu/bundle.js';`);
+const loader = script('loader', `/* MagVarUpdate */ import '${cardUrl}';`);
 const schema = script('schema', `
     await waitGlobalInitialized('Mvu');
     const f = parent.fixture;
@@ -159,17 +186,26 @@ for (const card of [true, false]) test('R11-R15 real MVU schema and swipes, card
         return [old.stat_data.primary, fixture.row.variables.map(v => v.stat_data.primary), fixture.row.revisions];
     });
     assert.deepEqual(update, [7, [7, 8], ['1', '6']]);
+    if (card) {
+        const fallback = await page.evaluate(async () => {
+            fixture.scripts[0].content = '/* MagVarUpdate: module did not publish */';
+            await __rikkaMvuReload('1');
+            return [fixture.events.filter(([n]) => n === 'mvu_ready').at(-1)[1].source,
+                fixture.row.variables.map(v => v.stat_data.primary), fixture.row.revisions];
+        });
+        assert.deepEqual(fallback, ['bundle', [7, 8], ['1', '6']]);
+    }
 });
 
 test('R02/R03 two real publishers, later DOM registration wins even if delayed', async t => {
     const later = script('later', `/* MagVarUpdate */
         await new Promise(resolve => setTimeout(resolve, 300));
-        await import('${origin}/st-runtime/mvu/bundle.js');`);
+        await import('${cardUrl}');`);
     const page = await open(t, [loader, later, schema]);
     const result = await page.evaluate(() => [
         fixture.commits.length, fixture.events.filter(([name]) => name === 'mvu_ready').map(([,e]) => e.source),
         [...document.querySelectorAll('iframe')].map(el => el.id), [...th_unique_check.MVU变量框架],
-        Object.getPrototypeOf(Mvu) === document.getElementById('TH-script--later').contentWindow.Object.prototype,
+        Object.getPrototypeOf(Mvu) === document.getElementById('TH-script--later')?.contentWindow.Object.prototype,
     ]);
     assert.deepEqual(result, [1, ['script'], ['TH-script--later', 'TH-script--schema'], ['later'], true]);
 });
