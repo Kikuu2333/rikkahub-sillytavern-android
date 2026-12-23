@@ -43,6 +43,12 @@ async function open(t, scripts, mode = '') {
             return route.fulfill({path: file, contentType: 'application/javascript', headers: {'Access-Control-Allow-Origin': '*'}});
         }
         if (url.origin !== origin) return route.abort();
+        if (url.pathname === '/gate.js') {
+            // Hold dynamic import until discovery expires or the host reports an active evaluation.
+            await page.waitForFunction(() => fixture.logs.some(s => s.includes('mvu_module_pending')) ||
+                fixture.created.includes('mvu-runtime-iframe') || fixture.logs.some(s => s.includes('script_unmount id=B')));
+            return route.fulfill({ body: 'export {};', contentType: 'application/javascript' });
+        }
         if (url.pathname === '/delayed.js') {
             await new Promise(resolve => setTimeout(resolve, 2700));
             return route.fulfill({ body: 'export {};', contentType: 'application/javascript' });
@@ -65,6 +71,17 @@ async function open(t, scripts, mode = '') {
             vars: { chat: { version: '1', values: { keep: 3 } }, global: { version: '1', values: {} } },
             edits: [],
         };
+        if (mode.startsWith('gate-')) {
+            const gates = new Map();
+            window.gate = name => {
+                if (!gates.has(name)) gates.set(name, Promise.withResolvers());
+                return gates.get(name);
+            };
+            window.stage = name => {
+                f.trace.push([Math.round(performance.now() - start), name]);
+                gate(name).resolve();
+            };
+        }
         new MutationObserver(records => {
             for (const record of records) for (const node of record.addedNodes) {
                 if (node.tagName === 'IFRAME') f.created.push(node.id);
@@ -149,7 +166,7 @@ async function open(t, scripts, mode = '') {
             },
             log(level, text) {
                 f.logs.push(text);
-                if (/^script_(mount|unmount)|^mvu_init/.test(text)) {
+                if (/^script_(mount|unmount)|^mvu_(init|offer|claim|module_pending)/.test(text)) {
                     f.trace.push([Math.round(performance.now() - start), text]);
                 }
             },
@@ -509,4 +526,65 @@ test('P02 all reads fail without an init write, ordinary updates and a fresh enu
     assert.deepEqual(result, ['read_failed', {
         keep: 3, count: 2, initialized_lorebooks: { primary: [] }, stat_data: { primary: '7' },
     }]);
+});
+
+// Keep the competing publisher in its own realm. A gated offer is intentionally
+// not a complete MVU. Only the genuine winning module/bundle can commit the row.
+const offer = `
+    const group = (parent.th_unique_check ??= {}).MVU变量框架 ??= new Set();
+    group.add(getScriptId());
+    parent.stage('A registered');
+    const host = parent;
+    host.lateOffer = () => { host.Mvu = {version:'stale'}; };
+    host.lateOffer();
+    host.stage('A offered');
+`;
+const afterA = "await parent.gate('A offered').promise;";
+const loadReal = "await import('" + cardUrl + "');";
+const candidate = (id, code) => script(id, '/* MagVarUpdate */\n' + code);
+for (const [n, a, b, winner] of [
+    ['01', offer, afterA + loadReal, 'B'],
+    ['02', "parent.held = window.Function('host', 'host.Mvu={version:1}'); parent.stage('A held'); await parent.gate('release').promise;",
+        "await parent.gate('A held').promise;" + loadReal, 'B'],
+    ['03', loadReal, "parent.stage('B failed before registration');", 'A'],
+    ['04', offer, afterA + "parent.th_unique_check.MVU变量框架.add(getScriptId()); parent.stage('B registered without publication');", 'bundle'],
+    ['05', "const host=parent; host.lateOffer=()=>{host.Mvu={version:'late'}}; await host.gate('never').promise;", "parent.stage('B failed');", 'bundle'],
+    ['07', "parent.stage('A failed');", "parent.stage('B failed');", 'bundle'],
+    ['08', offer, afterA + "await import('" + origin + "/gate.js');" + loadReal, 'B'],
+]) test('R02-' + n + ' gated owner ' + winner, async t => {
+    const page = await open(t, [candidate('A', a), candidate('B', b), schema], 'gate-' + n);
+    const actual = await page.evaluate(() => {
+        const owner = window.Mvu;
+        window.lateOffer?.();
+        window.held?.(window);
+        return {
+            source: fixture.events.filter(([n]) => n === 'mvu_ready').map(([,e]) => e.source),
+            live: ['A','B'].filter(id => document.getElementById('TH-script--' + id)),
+            stable: owner === window.Mvu, commits: fixture.commits.length,
+            trace: fixture.trace,
+        };
+    });
+    console.log(n, JSON.stringify(actual));
+    assert.deepEqual(actual.source, [winner === 'bundle' ? 'bundle' : 'script']);
+    assert.deepEqual(actual.live, winner === 'bundle' ? [] : [winner]);
+    assert.ok(actual.stable);
+    assert.equal(actual.commits, 1);
+});
+
+test('R02-06 binding changes while a second publisher is pending', async t => {
+    const switcher = afterA + `
+        const host = parent;
+        host.fixture.generation = '2';
+        host.fixture.chat = 'B';
+        host.fixture.scripts = [];
+        host.switched = host.__rikkaEmit('active_conversation_changed', {conversation_id:'B'}, '2');
+    `;
+    const page = await open(t, [candidate('A', offer), candidate('B', switcher)], 'gate-06');
+    await page.waitForFunction(() => fixture.events.some(([n,e]) => n === 'mvu_ready' && e.generation === '2'));
+    assert.deepEqual(await page.evaluate(async () => {
+        await window.switched;
+        const owner = window.Mvu;
+        window.lateOffer();
+        return [owner === window.Mvu, fixture.commits.length, fixture.events.filter(([n]) => n === 'mvu_ready').length];
+    }), [true, 1, 1]);
 });

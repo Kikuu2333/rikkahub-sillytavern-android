@@ -3497,8 +3497,11 @@ function buildScriptIframeHtml(script) {
 <script type="module">
 // [v218] 卡片脚本执行前最后一道自检：eventOn 缺失时立刻上报（而不是等卡自己抛「is not defined」）
 window.__rikkaModuleStarted = true;
+window.__rikkaEvaluating = true;
+window.addEventListener('error', () => { window.__rikkaEvaluating = false; }, {once:true});
 try { if (typeof window.__rikkaDiag === 'function') window.__rikkaDiag('module-start'); } catch (_e) { /* noop */ }
 ${content}
+;window.__rikkaEvaluating = false;
 <\/script>
 </body>
 </html>`;
@@ -4404,12 +4407,19 @@ function claimMvu(run, value, frame) {
     if (frame && registered?.has?.(frame.__rikkaScriptId)) {
         // unique-script selects the last registered ID in the first helper container.
         // If a later candidate is still loading, keep this offer until the existing deadline.
+        if (!frame.__rikkaOffer) callBridge('log', 'debug', 'mvu_offer ' + frame.__rikkaIdentity);
         frame.__rikkaOffer = value;
         const contenders = [...run.publishers].filter(f => !f.__rikkaDisposed && f.isConnected);
         const ids = window.$('#tavern_helper').find('div[data-script-id]').toArray()
             .map(node => node.getAttribute('data-script-id'));
         const preferred = ids.filter(id => registered.has(id) ||
             (!run.discoveryEnded && contenders.some(f => f.__rikkaScriptId === id))).at(-1);
+        // Once another registered instance took priority the old instance may have
+        // disabled itself. A disappearing ID does not reactivate its old offer.
+        if (ids.filter(id => registered.has(id)).at(-1) !== frame.__rikkaScriptId) {
+            retiredMvuInstances.add(value);
+            return false;
+        }
         if (preferred !== frame.__rikkaScriptId) return false;
     }
     const published = window.Mvu;
@@ -4420,7 +4430,10 @@ function claimMvu(run, value, frame) {
     }
     run.mvu = value;
     run.mvuOwner = frame;
-    if (frame) watchMvuOwner(frame);
+    if (frame) {
+        callBridge('log', 'debug', 'mvu_claim ' + frame.__rikkaIdentity);
+        watchMvuOwner(frame);
+    }
     for (const settle of run.mvuWaiters) settle(value);
     return true;
 }
@@ -4627,9 +4640,9 @@ function waitForMvu(run, frames, timeout, loaders = []) {
         };
         let deadline = setTimeout(async () => {
             if (published()) return;
-            // A static import delays module evaluation. Only a live, bootstrapped
-            // document still loading its graph can use the existing frame-load
-            // budget. A module that ran without publishing gets no second chance.
+            // Static imports delay load. Top-level await (including dynamic import)
+            // may continue after load. Only unfinished evaluations get one grace
+            // window, shared with the static loader's post-load publication budget.
             const pending = loaders.filter(({ frame }) => {
                 try {
                     const w = frame.contentWindow;
@@ -4637,8 +4650,17 @@ function waitForMvu(run, frames, timeout, loaders = []) {
                         !w.__rikkaModuleStarted && frame.contentDocument?.readyState === 'interactive';
                 } catch (_e) { return false; }
             });
-            if (!pending.length) return expire();
+            const evaluating = loaders.some(({frame}) => {
+                try {
+                    return frame.isConnected && !frame.__rikkaDisposed && frame.contentWindow?.__rikkaEvaluating;
+                } catch (_e) { return false; }
+            });
+            if (!pending.length && !evaluating) return expire();
             callBridge('log', 'debug', 'mvu_module_pending generation=' + run.generation);
+            if (!pending.length) {
+                deadline = setTimeout(expire, timeout);
+                return;
+            }
             const states = await Promise.all(pending.map(loader => loader.loaded));
             if (settled || published()) return;
             if (!states.includes('loaded')) return expire();
