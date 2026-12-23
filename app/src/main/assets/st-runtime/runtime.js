@@ -4632,7 +4632,13 @@ async function initializeChat(run) {
         }
     }
     if (!isCurrent(run)) return;
-    Promise.all(loads).then(consumersLoaded);
+    Promise.all(loads).then(() => {
+        // jQuery schedules $(fn) asynchronously even on an already ready host.
+        // Queue behind the last module's ready callbacks, without delaying publication.
+        if (loads.length && isCurrent(run) && typeof window.jQuery === 'function') {
+            window.jQuery(() => consumersLoaded());
+        } else consumersLoaded();
+    });
     emitToHost('scripts_loaded', { count: scripts.length, mvu_from_scripts: !!loaders.length });
     await mvu;
     if (!isCurrent(run)) return;

@@ -339,3 +339,11 @@ test('R22 resolve enabled IDs before mounting and keep distinct same-name script
     assert.match(conflicts[0], /id=dup.*global.*character/);
     assert.match(conflicts[1], /id=dup.*character.*preset/);
 });
+
+test('R11 schema registered from a jQuery ready callback in the last consumer', async t => {
+    const readySchema = script('ready-schema', '$(async () => {\n' + schema.content + '\n});');
+    const page = await open(t, [script('first', ''), readySchema]);
+    const f = await page.evaluate(() => fixture);
+    assert.deepEqual(f.row.variables.map(v => v?.stat_data?.primary), [7, 7]);
+    assert.ok(f.trace.includes('schema') && f.trace.indexOf('schema') < f.trace.indexOf('read-global'));
+});
