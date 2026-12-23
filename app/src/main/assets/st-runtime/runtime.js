@@ -4890,6 +4890,38 @@ function ensurePanelChatDomStubs() {
                 el.__rikkaHideTimer = setTimeout(() => { el.style.display = 'none'; }, 4200);
             } catch (_e) { /* noop */ }
         };
+        const input = document.getElementById('send_textarea');
+        if (input && !input.__rikkaDraft && window.__rikkaVariables?.key && bridge?.panelCommand) {
+            // Read only a revision on mount. Assignment alone stays local, like jQuery.val().
+            const version = () => panelCommand('draft_version', {});
+            const state = input.__rikkaDraft = { tail: version(), last: undefined };
+            const change = () => {
+                const text = input.value;
+                if (state.last === text) return;
+                state.last = text;
+                const next = state.tail.then(async previous => {
+                    const result = previous.ok
+                        ? await panelCommand('set_draft', { text, version: previous.result })
+                        : previous;
+                    if (!result.ok) {
+                        if (state.tail === next) {
+                            state.last = undefined;
+                            // Refresh only the token. Never replay the rejected text.
+                            state.tail = version();
+                        }
+                        panelToast(result.error);
+                    }
+                    return result;
+                });
+                state.tail = next;
+            };
+            input.addEventListener('input', change);
+            input.addEventListener('change', change);
+            // jQuery synthetic events do not pass through addEventListener.
+            window.jQuery?.(input).on('input.rikkaDraft change.rikkaDraft', e => {
+                if (!e.originalEvent) change();
+            });
+        }
         const submitPanelSend = async (source) => {
             const ta = document.getElementById('send_textarea');
             const btn = document.getElementById('send_but');
@@ -4898,9 +4930,19 @@ function ensurePanelChatDomStubs() {
             if (btn && btn.dataset.rikkaBusy === '1') return false;
             if (btn) btn.dataset.rikkaBusy = '1';
             try {
-                const result = await stCtx.sendMessage(text);
+                const draft = ta.__rikkaDraft;
+                const pending = draft?.last === text ? draft.tail : null;
+                const revision = pending && await pending;
+                if (pending && (!revision.ok || pending !== draft.tail || ta.value !== text)) return false;
+                const result = revision
+                    ? await panelCommand('send_message', { text, draftVersion: revision.result })
+                    : await stCtx.sendMessage(text);
                 if (result && result.ok) {
-                    if (ta) ta.value = '';
+                    if (pending && draft.tail === pending) {
+                        draft.last = undefined;
+                        draft.tail = panelCommand('draft_version', {});
+                    }
+                    if (ta && ta.value === text) ta.value = '';
                     try { if (window.RikkaPanel && RikkaPanel.log) RikkaPanel.log('debug', '[panel] ' + source + ' → host ok len=' + text.length); } catch (_e) { /* noop */ }
                     return true;
                 }

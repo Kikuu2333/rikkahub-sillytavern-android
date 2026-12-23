@@ -1,0 +1,55 @@
+const { chromium } = require('playwright');
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const root = 'app/src/main/assets/st-runtime/';
+const src = fs.readFileSync(root + 'runtime.js', 'utf8');
+test('I01-I09 actual DOM, jQuery, form and slash command envelopes', async t => {
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.addScriptTag({ path: root + 'vendor/lib/jquery-3.5.1.min.js' });
+    await page.addScriptTag({ content: `
+        let revision=1, draft='', sends=[], writes=0, fail=false, owner='A';
+        window.__rikkaVariables = { key:'A' };
+        const bridge = window.RikkaBridge = {
+            panelCommand(payload) {
+                const p = JSON.parse(payload);
+                queueMicrotask(() => {
+                    let ok = owner === p.variableKey, result = '';
+                    if (ok && p.kind === 'draft_version') result = String(revision);
+                    if (ok && p.kind === 'set_draft') {
+                        ok = p.version === String(revision);
+                        if (ok) { draft = p.text; writes++; result = String(++revision); }
+                    }
+                    if (ok && p.kind === 'send_message') {
+                        ok = !fail;
+                        if (ok) sends.push(p.text);
+                    }
+                    if (ok && p.kind === 'trigger_slash') result = p.script;
+                    window.__rikkaPanelCommandResult(p.requestId, {ok,result,error:ok?'':'rejected'});
+                });
+                return true;
+            }
+        };
+        function callBridge(method, ...args) { return bridge[method](...args); }
+        ${src.slice(src.indexOf("const panelPendingCommands"),src.indexOf("window.__rikkaPanelPing ="))}
+        const stCtx = { sendMessage: text => panelCommand('send_message',{text}) };
+        ${src.slice(src.indexOf('function ensurePanelChatDomStubs'), src.indexOf('function convertPanelVh'))}
+        ensurePanelChatDomStubs();
+        ensurePanelChatDomStubs();
+    ` });
+    const run = body => page.evaluate('(async()=>{const ta=document.querySelector("#send_textarea");' + body +
+        ';await new Promise(r=>setTimeout(r,0));return [draft,ta.value,writes,sends]})()');
+    assert.deepEqual(await run("ta.value='choice'"), ['', 'choice', 0, []]);
+    assert.deepEqual(await run("ta.dispatchEvent(new Event('input',{bubbles:true}))"), ['choice','choice',1,[]]);
+    assert.deepEqual(await run("$(ta).val('中文').trigger('input').trigger('change')"), ['中文','中文',2,[]]);
+    assert.deepEqual(await run("$(ta).val('changed').trigger('change')"), ['changed','changed',3,[]]);
+    assert.deepEqual(await run("draft='manual'; revision++; $(ta).val('late').trigger('input')"), ['manual','late',3,[]]);
+    assert.deepEqual(await run("fail=true;ta.value='recover';send_but.click()"), ['manual','recover',3,[]]);
+    assert.deepEqual(await run("fail=false;send_form.requestSubmit();send_but.click()"), ['manual','',3,['recover']]);
+    assert.deepEqual(await run("ta.value='next';send_form.submit()"), ['manual','',3,['recover','next']]);
+    assert.equal(await page.evaluate(() => __rikkaBoundSlash('A','/send choice|/trigger')), '/send choice|/trigger');
+    assert.deepEqual(await run("owner='B';ensurePanelChatDomStubs();$(ta).val('old').trigger('input');send_but.click()"),
+        ['manual','old',3,['recover','next']]);
+});

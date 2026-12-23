@@ -464,6 +464,20 @@ private fun ChatPageContent(
     val openSlashConversation: (Uuid) -> Unit = remember(navController, scope) {
         { id -> scope.launch { navigateToChatPage(navController, chatId = id) } }
     }
+    DisposableEffect(vm, inputState, conversation.id) {
+        val draft = me.rerere.rikkahub.data.st.runtime.PanelDraft(
+            conversation.id.toString(),
+            read = {
+                if (!vm.conversationReady.value || inputState.isEditing()) null
+                else inputState.textContent.text.toString()
+            },
+            write = inputState::setMessageText,
+        )
+        TavernRuntimeManager.panelDraft = draft
+        onDispose {
+            if (TavernRuntimeManager.panelDraft === draft) TavernRuntimeManager.panelDraft = null
+        }
+    }
     DisposableEffect(vm) {
         StSlashExecutor.debugLogger = { msg -> TavernRuntimeManager.appendLog("info", msg) }
         TavernRuntimeManager.slashRunner = { script, variables ->

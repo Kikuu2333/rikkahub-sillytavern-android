@@ -814,10 +814,14 @@ internal fun buildChatSlashHost(
         }
 
         override fun setInput(text: String): String? {
-            runOnUiThread {
-                inputState?.setMessageText(text)
+            val input = inputState ?: return slashError("输入框不可用")
+            if (!worker()) return slashError("需要异步命令通道")
+            // Explicit /fill replaces the draft. Check ownership on Main at the actual edit.
+            return kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                if (!active() || input.isEditing()) return@runBlocking slashError("输入框已失效或正在编辑消息")
+                input.setMessageText(text)
+                text
             }
-            return text
         }
 
         override fun getMessages(spec: String, includeNames: Boolean): String? {

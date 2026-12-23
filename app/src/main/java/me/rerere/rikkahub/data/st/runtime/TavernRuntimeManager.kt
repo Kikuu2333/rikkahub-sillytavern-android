@@ -728,6 +728,7 @@ object TavernRuntimeManager {
     @Volatile var onJsEvent: ((name: String, payloadJson: String) -> Unit)? = null
 
     /** 由 UI 层注入：STscript 执行入口（JS `triggerSlash` / 快速回复共用；返回管道值）。 */
+    @Volatile internal var panelDraft: PanelDraft? = null
     @Volatile var slashRunner: ((String, (String) -> Boolean) -> String)? = null
 
     /** 由 UI 层注入：静默生成直连通道（prompt, raw, systemPrompt -> 生成文本），不受管道符 `|` 切分干扰。 */
@@ -2458,7 +2459,18 @@ object TavernRuntimeManager {
             }
         }
 
+        val draft = panelDraft
+        fun current() = draft != null && panelDraft === draft && variables(draft.chat)
         when (kind) {
+            "draft_version", "set_draft" -> mainHandler.post {
+                val revision = runCatching {
+                    if (!current()) null
+                    else if (kind == "draft_version") draft?.version()
+                    else draft?.replace(obj.optString("version"), text)
+                }.getOrNull()
+                if (revision == null) ack(false, "草稿已更改或面板已失效")
+                else ack(true, result = revision)
+            }
             "send_message", "send_as_user" -> {
                 if (text.isBlank()) {
                     ack(false, "消息内容为空")
@@ -2471,12 +2483,17 @@ object TavernRuntimeManager {
                     else -> obj.optBoolean("answer", true)
                 }
                 val asyncSender = userMessageSenderWithReceipt
+                val expected = obj.optString("draftVersion")
                 if (asyncSender != null) {
                     mainHandler.post {
+                        if (!current() || (expected.isNotEmpty() && draft?.version() != expected)) {
+                            ack(false, "草稿已更改或面板已失效")
+                            return@post
+                        }
                         val accepted = runCatching {
                             // [P0 修复] ack 语义 = 「宿主已受理」，不再等落库。
                             // 生成中入队时落库会等上几十秒，旧实现必然 5 秒超时 -> 卡片误判失败 -> 可能重复发送。
-                            asyncSender(text, wantsAnswer) { persisted ->
+                            current() && asyncSender === userMessageSenderWithReceipt && asyncSender(text, wantsAnswer) { persisted ->
                                 if (!persisted) {
                                     appendLog(
                                         "warn",
@@ -2486,6 +2503,7 @@ object TavernRuntimeManager {
                             }
                         }.getOrDefault(false)
                         if (accepted) {
+                            if (expected.isNotEmpty()) draft?.consume(expected, text)
                             ack(true, result = "accepted")
                         } else {
                             ack(false, "宿主未受理发送请求（当前会话未就绪）")
@@ -2497,7 +2515,7 @@ object TavernRuntimeManager {
                         ack(false, "发送桥未接线（当前不在聊天页）")
                     } else {
                         mainHandler.post {
-                            val accepted = runCatching { sender(text) }.getOrDefault(false)
+                            val accepted = runCatching { current() && sender === userMessageSender && sender(text) }.getOrDefault(false)
                             if (accepted) ack(true, result = "accepted") else ack(false, "宿主拒绝发送")
                         }
                     }
@@ -2514,7 +2532,7 @@ object TavernRuntimeManager {
                     ack(false, "助手消息插入桥未接线")
                 } else {
                     mainHandler.post {
-                        val ok = runCatching { inserter(text) }.getOrDefault(false)
+                        val ok = runCatching { current() && inserter === assistantMessageInserter && inserter(text) }.getOrDefault(false)
                         ack(ok, if (ok) "" else "插入助手消息失败")
                     }
                 }
@@ -3057,6 +3075,17 @@ object TavernRuntimeManager {
         private val panel: Boolean = false,
         variableChat: String? = null,
     ) {
+        // Parking detaches the same WebView. Work queued before detach never regains authority.
+        @Volatile private var attachment: Any? = null
+        init {
+            if (panel) {
+                if (host?.isAttachedToWindow == true) attachment = Any()
+                host?.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: android.view.View) { attachment = Any() }
+                    override fun onViewDetachedFromWindow(v: android.view.View) { attachment = null }
+                })
+            }
+        }
         private var panelBinding: RuntimeBinding? = null
         private val settingsDocument = SettingsVariableDocument()
 
@@ -3436,10 +3465,12 @@ object TavernRuntimeManager {
         fun panelCommand(payloadJson: String): Boolean {
             val key = runCatching { JSONObject(payloadJson).optString("variableKey") }.getOrDefault("")
             val access = variableAccess(key)
+            val lease = attachment
             val deadline = android.os.SystemClock.elapsedRealtime() +
                 runCatching { JSONObject(payloadJson).optLong("timeoutMs", 5000L) }.getOrDefault(5000L).coerceIn(1000L, 120000L)
             return dispatchPanelCommand(payloadJson, host ?: return false) { chat ->
-                android.os.SystemClock.elapsedRealtime() < deadline && access(chat)
+                (!panel || (lease != null && lease === attachment)) &&
+                    android.os.SystemClock.elapsedRealtime() < deadline && access(chat)
             }
         }
 
