@@ -8,6 +8,8 @@ import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.ComposeFoundationFlags
 import androidx.compose.runtime.Composer
+import androidx.compose.ui.ComposeUiFlags
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.runtime.tooling.ComposeStackTraceMode
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
@@ -70,8 +72,11 @@ class RikkaHubApp : Application() {
         } catch (_: Exception) {}
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate() {
         super.onCreate()
+        // Avoid focus search re-entering LazyColumn subcomposition during AndroidView detach.
+        ComposeUiFlags.isBypassUnfocusableComposeViewEnabled = false
         trace("onCreate start")
         // 插件解密密钥依赖 APK 签名，必须在任何插件读取之前完成初始化
         me.rerere.rikkahub.plugin.crypto.PluginCrypto.init(this)
