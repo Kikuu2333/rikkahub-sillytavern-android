@@ -62,6 +62,8 @@ async function open(t, scripts, mode = '') {
         const f = window.fixture = {
             scripts, mode, row, logs: [], events: [], trace: [], commits: [], created: [],
             generation: '1', chat: 'A', buttons: [], counts: {},
+            vars: { chat: { version: '1', values: { keep: 3 } }, global: { version: '1', values: {} } },
+            edits: [],
         };
         new MutationObserver(records => {
             for (const record of records) for (const node of record.addedNodes) {
@@ -75,9 +77,12 @@ async function open(t, scripts, mode = '') {
             getActiveConversationId: () => f.chat,
             getTavernScriptsJson: () => json({ tavern_helper: { scripts: f.scripts } }),
             getCharacterJson: () => json({ name: 'Assistant', avatar: 'probe.png', data: { extensions: { world: 'primary' } } }),
+            getThirdPartySettingsJson: () => json({ mvu_settings: { 兼容性: { 更新到聊天变量: mode.startsWith('mirror') } } }),
             getWorldNamesJson: () => json(mode === 'snapshot' ? {
                 world_names: ['primary', 'chat', 'other', 'second'], globalSelect: [], charLore: [],
                 chatBooks: ['chat', 'second'], primaryWorld: 'primary',
+            } : mode.startsWith('mirror') ? {
+                world_names: ['global', 'primary'], globalSelect: ['global'], charLore: [],
             } : {
                 world_names: ['global', 'primary', 'extra', 'chat', 'empty'],
                 selected: ['global', 'primary', 'extra'], globalSelect: ['global'], chatWorld: 'chat',
@@ -86,7 +91,7 @@ async function open(t, scripts, mode = '') {
             getLorebookJson(name) {
                 f.trace.push('read-' + name);
                 if (name === 'empty') return json({ entries: {} });
-                if (name === 'missing' || (mode === 'fail' && name === 'primary')) return 'null';
+                if (name === 'missing' || (['fail','mirror-fail'].includes(f.mode) && name === 'primary')) return 'null';
                 return json({ entries: { 7: { comment: '[initvar]', disable: true,
                     content: json({ [name]: name === 'primary' ? '7' : 1 }) } } });
             },
@@ -106,7 +111,20 @@ async function open(t, scripts, mode = '') {
                 f.commits.push(p);
                 return true;
             },
-            variableRequest: () => json({ version: '1', values: {} }),
+            variableRequest(key, type, edit) {
+                const doc = f.vars[type];
+                if (key !== f.generation || !doc) return '';
+                if (edit) {
+                    const patch = JSON.parse(edit);
+                    if (patch.version !== doc.version) return '';
+                    if (patch.replace) doc.values = {};
+                    Object.assign(doc.values, patch.values);
+                    for (const name of patch.delete) delete doc.values[name];
+                    doc.version = String(+doc.version + 1);
+                    f.edits.push([type, patch]);
+                }
+                return json(doc);
+            },
             emitEvent(name, data) { f.events.push([name, JSON.parse(data)]); },
             log(level, text) {
                 f.logs.push(text);
@@ -370,4 +388,35 @@ test('P01 MVU consumes only effective snapshot books, public scopes stay separat
     assert.deepEqual(f.public, { primary: 'primary', additional: [] });
     assert.deepEqual(f.row.variables.map(v => v.stat_data), [0, 1].map(() => ({ primary: '7', chat: 1, second: 1 })));
     assert.ok(!f.trace.includes('read-other'));
+});
+
+for (const mode of ['mirror-fail', 'mirror']) test('P02 chat compatibility ' + mode, async t => {
+    const page = await open(t, [loader], mode);
+    if (mode === 'mirror-fail') {
+        const f = await page.evaluate(() => fixture);
+        assert.deepEqual(f.vars.chat.values, { keep: 3 });
+        assert.deepEqual(f.row.variables, [null, null]);
+        assert.equal(f.commits.length, 0);
+        assert.ok(f.logs.some(s => s.includes('mvu_init read_failed')));
+        await page.evaluate(async () => {
+            const w = document.getElementById('TH-script--loader').contentWindow;
+            await w.updateVariablesWith(v => ({ ...v, other: true }), { type: 'chat' });
+            fixture.mode = 'mirror';
+            // beta subscribes to generation_started only after initCheck returns.
+            await __rikkaMvuReload('1');
+        });
+    }
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.commits.length, 1);
+    assert.equal(f.vars.chat.values.keep, 3);
+    if (mode === 'mirror-fail') assert.equal(f.vars.chat.values.other, true);
+    for (const data of [f.vars.chat.values, ...f.row.variables]) {
+        assert.deepEqual(data.stat_data, { global: 1, primary: '7' });
+        assert.deepEqual(data.initialized_lorebooks, { global: [], primary: [] });
+    }
+    assert.equal(await page.evaluate(async () => {
+        const w = document.getElementById('TH-script--loader').contentWindow;
+        await w.updateVariablesWith(v => ({...v, after: 9}), {type: 'chat'});
+        return fixture.vars.chat.values.after;
+    }), 9);
 });

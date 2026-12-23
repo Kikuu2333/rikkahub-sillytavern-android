@@ -3521,6 +3521,7 @@ function teardownScriptIframe(frame, reason = 'release') {
     delete frame.__rikkaStopMvuOwnerWatch;
     invalidateMvuOwner(frame);
     if (frame === mvuIframe) mvuIframe = null;
+    frame.__rikkaCancelInit?.();
     frame.__rikkaCancelLoad?.();
     frame.__rikkaStopRepair?.();
     frame.__rikkaStopIdentityRepair?.();
@@ -4272,11 +4273,20 @@ window.__rikkaInstallFrameApi = w => {
 // Publication wakes schema consumers. Delay only the publisher's initial
 // asynchronous book reads, never waitGlobalInitialized or the load event.
 function bindMvuInitialization(run, frame, owned, waitForGlobal) {
-    const failed = new Set();
-    let enumerating = false;
+    let attempt;
     let finish;
+    const settle = result => {
+        finish?.(result);
+        finish = undefined;
+    };
+    frame.__rikkaCancelInit = () => {
+        settle('cancelled');
+        attempt = undefined;
+    };
     owned.getCharLorebooks = options => {
-        enumerating = true;
+        // A new enumeration can follow a pass where all reads failed (no write).
+        // Never let a failed book poison the next pass or unrelated updates.
+        if (!options) attempt = { failed: new Set(), read: false };
         const books = shimLorebook.getCharLorebooks(options);
         // MVU enumerates global + primary + additional only. Expose effective chat
         // bindings to its current-character reader without changing public JSR scopes.
@@ -4285,7 +4295,9 @@ function bindMvuInitialization(run, frame, owned, waitForGlobal) {
     };
     owned.getLorebookEntries = async (name, options) => {
         if (!isCurrent(run) || frame.__rikkaDisposed) throw Error('Expired lorebook reader');
-        if (enumerating && !run.ready && (run.mvuOwner === frame || frame.__rikkaOffer)) {
+        const pass = attempt;
+        if (pass) pass.read = true;
+        if (pass && !run.ready && (run.mvuOwner === frame || frame.__rikkaOffer)) {
             if (!run.mvu) await waitForGlobal('Mvu');
             if (run.mvuOwner !== frame) throw Error('Expired MVU candidate');
             if (!frame.__rikkaInit) {
@@ -4298,32 +4310,56 @@ function bindMvuInitialization(run, frame, owned, waitForGlobal) {
         }
         try {
             const result = await shimLorebook.getLorebookEntries(name, options);
-            failed.delete(name);
+            pass?.failed.delete(name);
             return result;
         } catch (error) {
-            if (enumerating) {
-                failed.add(name);
-                finish?.('read_failed');
+            if (pass && pass === attempt) {
+                pass.failed.add(name);
+                settle('read_failed');
             }
             throw error;
         }
+    };
+    function checkData(pass, data) {
+        // initCheck marks the book before reading it, catches the rejection
+        // and can mirror the result to chat before writing any message.
+        for (const name of pass.failed) {
+            if (Object.prototype.hasOwnProperty.call(data?.initialized_lorebooks ?? {}, name)) {
+                if (pass === attempt) attempt = undefined;
+                throw Error('Incomplete MVU lorebook read');
+            }
+        }
+        return data;
+    }
+    const update = owned.updateVariablesWith;
+    owned.updateVariablesWith = (updater, options) => {
+        const pass = attempt;
+        if (!pass?.failed.size || (options?.type ?? 'chat') !== 'chat') return update(updater, options);
+        // variablePort.update passes a detached draft. Reject before commit,
+        // retaining its original revision and frame guard for accepted writes.
+        return update(data => {
+            const result = updater(data);
+            return result?.then ? result.then(value => checkData(pass, value)) : checkData(pass, result);
+        }, options);
     };
     for (const name of ['setChatMessages', 'replaceVariables']) {
         const write = owned[name];
         owned[name] = (...args) => {
             if (run.mvuOwner !== frame) throw Error('Expired MVU writer');
-            const message = name === 'setChatMessages' || args[1]?.type === 'message';
-            if (!message) return write(...args);
-            // MVU marks a book before loading and catches a rejected read.
-            // Never persist a partial initialization as a successful one.
-            if (enumerating && failed.size) throw Error('Incomplete MVU lorebook read');
-            enumerating = false;
+            const pass = attempt;
+            if (!pass?.read) return write(...args);
+            const values = name === 'setChatMessages'
+                ? args[0].flatMap(row => row.swipes_data ?? [row.data]) : [args[0]];
+            for (const value of values) checkData(pass, value);
+            if (name === 'replaceVariables' && args[1]?.type !== 'message') return write(...args);
+            if (!values.some(value => value?.initialized_lorebooks)) return write(...args);
+            attempt = undefined;
             try {
                 const result = write(...args);
-                if (finish) Promise.resolve(result).then(() => finish('committed'), () => finish('rejected'));
+                if (finish) Promise.resolve(result).then(() => settle('committed'), () => settle('rejected'));
                 return result;
             } catch (error) {
-                finish?.('rejected');
+                settle('rejected');
                 throw error;
             }
         };
@@ -4712,6 +4748,7 @@ async function initializeChat(run) {
         let outcome = 'timeout';
         await withDeadline(init.then(result => { outcome = result; }), 5000, signal, 'MVU initial commit');
         if (!isCurrent(run)) return;
+        if (run.mvuOwner?.__rikkaInit === init) delete run.mvuOwner.__rikkaInit;
         callBridge('log', 'debug', 'mvu_init ' + outcome + ' generation=' + run.generation);
     }
     run.ready = true;
