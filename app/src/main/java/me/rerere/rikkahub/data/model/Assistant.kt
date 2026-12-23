@@ -304,13 +304,24 @@ internal fun replaceWithRegex(
     val template = if (storedReplacement != null && "{{" in replacement) {
         namedReplacement.replace(replacement) { "\u0001${it.groupValues[1]}\u0002" }
     } else replacement
+    // Native replace quotes any character after a backslash. A template
+    // rejected by Matcher instead uses the legacy JS/HTML escape rules.
+    // Probe syntax only when needed, never retry an evaluated template.
+    val nativeEscapes by lazy(LazyThreadSafetyMode.NONE) {
+        compiled != null && '\\' in replacement && runCatching {
+            val matcher = compiled.toPattern().matcher(input)
+            val matched = matcher.find()
+            if (matched) matcher.appendReplacement(StringBuffer(), replacement)
+            matched
+        }.getOrDefault(false)
+    }
     val render = storedReplacement?.takeIf { onReplace != null || "{{" in template }?.let { consume ->
         { match: MatchResult, offset: Int ->
             val result = consume(template) { part ->
                 val tokens = if (template === replacement) part else namedSlot.replace(part) {
                     "\${" + it.groupValues[1] + "}"
                 }
-                VariableLookbehind.applyReplacement(match, tokens)
+                VariableLookbehind.applyReplacement(match, tokens, nativeEscapes)
             }
             onReplace?.invoke(offset, match.value.length, result)
             result
@@ -501,7 +512,7 @@ private object VariableLookbehind {
     }
 
     /** 手动应用替换字符串：$N、${name}、$&（=$0）、\$ 与 \\ 转义。 */
-    internal fun applyReplacement(m: MatchResult, replacement: String): String {
+    internal fun applyReplacement(m: MatchResult, replacement: String, nativeEscapes: Boolean = false): String {
         val sb = StringBuilder()
         var i = 0
         while (i < replacement.length) {
@@ -514,7 +525,7 @@ private object VariableLookbehind {
                 // 直接 SyntaxError，卡片内容渲染为空。
                 // 酒馆跑在 JS 上，只有 \$ 与 \\ 是真转义，其它反斜杠原样透传。
                 c == '\\' && i + 1 < replacement.length &&
-                    (replacement[i + 1] == '$' || replacement[i + 1] == '\\') -> {
+                    (nativeEscapes || replacement[i + 1] == '$' || replacement[i + 1] == '\\') -> {
                     sb.append(replacement[i + 1])
                     i += 2
                 }
@@ -540,10 +551,22 @@ private object VariableLookbehind {
                 }
                 c == '$' -> {
                     var j = i + 1
-                    while (j < replacement.length && replacement[j].isDigit()) j++
-                    if (j > i + 1) {
-                        val g = replacement.substring(i + 1, j).toIntOrNull() ?: 0
-                        sb.append(if (g < m.groupValues.size) m.groupValues[g] else "")
+                    if (j < replacement.length && replacement[j] in '0'..'9') {
+                        // Matcher consumes the first digit, then extends only
+                        // while the group exists. The tail is literal text.
+                        var group = replacement[j++] - '0'
+                        if (group < m.groupValues.size) {
+                            while (j < replacement.length && replacement[j] in '0'..'9') {
+                                val next = group * 10 + (replacement[j] - '0')
+                                if (next >= m.groupValues.size) break
+                                group = next
+                                j++
+                            }
+                            sb.append(m.groupValues[group])
+                        } else {
+                            // Preserve the legacy fallback for an unknown group.
+                            while (j < replacement.length && replacement[j] in '0'..'9') j++
+                        }
                         i = j
                     } else {
                         sb.append('$')

@@ -16,5 +16,26 @@
                 check(macro==if(prior) "" else "A2")
                 check(get("digits")==if(prior) "" else "A2")
             }
+            if (!original && !prior) {
+                fun tracedCase(pattern:String, replacement:String, input:String) {
+                    val expected=Regex(pattern).replace(input,replacement)
+                    val item=rule.copy(findRegex=pattern,replaceString=replacement)
+                    check(submit(item,input+"{{getvar::absent}}")==expected) { "$replacement / $expected" }
+                    check(submit(item.copy(replaceString=replacement+"{{setvar::hit::yes}}"),
+                        input,true)==expected && get("hit")=="yes")
+                }
+                for (token in listOf("$12","$0123","$01","$0","$00","$19","\\$1","\\\\$1","\\q","\${letter}2")) {
+                    tracedCase("(?<letter>A)",token,"AA")
+                }
+                tracedCase("(A)".repeat(12),"$123","A".repeat(12))
+                check(submit(rule.copy(replaceString="{{match}}/$&/\${i + 4}/$/.\\d/{{setvar::js::$12}}"),"A",true)
+                    =="A/A//$/.\\d/" && get("js")=="A2")
+                val second=rule.copy(id=Uuid.random(),findRegex="A2",replaceString="{{getvar::digits}}!")
+                check(store(context(Assistant(regexes=listOf(rule.copy(replaceString="$12{{setvar::digits::$12}}"),second))),
+                    UIMessage.assistant("AA")).toText()=="A2!A2!")
+                check(submit(rule.copy(findRegex="(?<=(?:ab)+)(A)",replaceString="$12{{setvar::behindE::$12}}"),
+                    "abA",true)=="abA2" && get("behindE")=="A2")
+                println("HD4E replacement parity OK")
+            }
             if (prior) return@runBlocking
         }
