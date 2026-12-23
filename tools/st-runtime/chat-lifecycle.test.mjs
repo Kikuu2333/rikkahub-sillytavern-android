@@ -3,6 +3,7 @@ import { resolveObjectURL } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { eventSource, event_types } from '../../app/src/main/assets/st-runtime/vendor/st/events.js';
+import * as shimButton from '../../app/src/main/assets/st-runtime/shims/button-shims.js';
 import * as shimEvent from '../../app/src/main/assets/st-runtime/shims/event-shims.js';
 
 const source = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
@@ -48,7 +49,7 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
     });
     const binding = { id: 'A', generation: '1', scripts: [] };
     const dependencies = {
-        window, eventSource, event_types, shimEvent, shimUtil: {}, state, extT0: 0, LOG_PREFIX: '', CORE_BARE_GLOBALS: [],
+        window, eventSource, event_types, shimEvent, shimButton, shimUtil: {}, state, extT0: 0, LOG_PREFIX: '', CORE_BARE_GLOBALS: [],
         document: {
             createElement(tag) {
                 if (tag === 'div') return Object.assign(makeHolder(), {
@@ -171,8 +172,13 @@ test('same binding coalesces both pending and completed work, real switches and 
 test('A → B → A rejects delayed host events, reload, old iframe messages and canceled waits', async t => {
     const h = host(t);
     const first = h.boot();
+    shimButton.replaceButtons('script', 'card', [{name: 'count'}]);
     const second = h.select('B', '2');
+    assert.deepEqual(shimButton.allEnabledButtons(), []);
     const last = h.select('A', '3');
+    shimButton.replaceButtons('script', 'card', [{name: 'count'}]);
+    assert.equal(h.window.__rikkaFireScriptButton('1', 'script', 'count'), false);
+    assert.equal(h.window.__rikkaFireScriptButton('3', 'script', 'count'), true);
     await Promise.all([first, second]);
     h.window.__rikkaEmit('active_conversation_changed', { conversation_id: 'A' }, '1');
     h.window.__rikkaMvuReload('1');
