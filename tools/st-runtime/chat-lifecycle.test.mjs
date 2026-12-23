@@ -126,7 +126,20 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
         flushObservers();
         return holder;
     };
-    return { ...runtime, window, binding, frames, select, events, publish, state, reports, timers,
+    async function bootstrap(frame) {
+        const html = await resolveObjectURL(frame.src).text();
+        const w = Object.assign(frame.contentWindow, { frameElement: frame, parent: h.window });
+        const logger = { log() {}, warn() {}, error() {} };
+        const head = html.slice(0, html.indexOf('<script type="module">'));
+        for (const [, js] of head.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+            Function('window', 'console', js)(w, logger);
+        }
+        assert.equal(w.__rikkaEventApi?.__perIframe, true);
+        assert.equal(w.eventOn, w.TavernHelper.eventOn);
+        assert.notEqual(w.eventOn, shimEvent.eventOn);
+        return w;
+    }
+    return { ...runtime, bootstrap, window, binding, frames, select, events, publish, state, reports, timers,
         fireTimers, replaceHolder, flushObservers, observers, warnings };
 
 }
@@ -328,25 +341,12 @@ test('both generated iframe documents install private APIs before module executi
     h.window.__mvu_shims__ = h.window.TavernHelper;
     h.binding.scripts = [{ type: 'script', id: 'ordinary', content: '' }];
     const ready = h.boot();
-    async function bootstrap(frame) {
-        const html = await resolveObjectURL(frame.src).text();
-        const w = Object.assign(frame.contentWindow, { frameElement: frame, parent: h.window });
-        const logger = { log() {}, warn() {}, error() {} };
-        const head = html.slice(0, html.indexOf('<script type="module">'));
-        for (const [, js] of head.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
-            Function('window', 'console', js)(w, logger);
-        }
-        assert.equal(w.__rikkaEventApi?.__perIframe, true);
-        assert.equal(w.eventOn, w.TavernHelper.eventOn);
-        assert.notEqual(w.eventOn, shimEvent.eventOn);
-        return w;
-    }
-    const bundle = await bootstrap(h.frames[0]);
+    const bundle = await h.bootstrap(h.frames[0]);
     const seen = [];
     bundle.eventOn('chat_id_changed', id => seen.push(id));
     await h.publish();
     await new Promise(setImmediate);
-    const card = await bootstrap(h.frames[1]);
+    const card = await h.bootstrap(h.frames[1]);
     assert.notEqual(bundle.eventOn, card.eventOn);
     card.eventClearAll();
     h.frames[1].dispatchEvent(new Event('load'));
@@ -745,3 +745,78 @@ test('bundle failure from the claimed iframe retires it after the publication wa
     fail(w);
     assert.equal([...h.timers.values()].filter(ms => ms === 4000).length, 1);
 });
+
+test('legacy button listeners are private, void and disposed on reload and switch', async t => {
+    const h = host(t);
+    h.window.__rikkaButtonHub = shimButton.buttonHub;
+    h.window.Mvu = { version: 'parent' };
+    h.binding.scripts = ['a', 'b'].map(id => ({ id, type: 'script', content: '' }));
+    const counts = [0, 0];
+    const click = h.window.__rikkaFireScriptButton;
+    async function mount(done) {
+        h.fireTimers(80);
+        await new Promise(setImmediate);
+        const pair = h.frames.slice(-2);
+        const a = await h.bootstrap(pair[0]);
+        const b = await h.bootstrap(pair[1]);
+        assert.equal(a.eventOnButton, a.TavernHelper.eventOnButton);
+        assert.equal(a.eventOnButton, a.TavernHelper._bind._eventOnButton);
+        assert.equal(a.eventOnButton('count', () => counts[0]++), undefined);
+        b.TavernHelper.eventOnButton('count', () => counts[1]++);
+        b.eventOn(b.getButtonEvent('modern'), () => counts[1]++);
+        assert.deepEqual(shimButton.allEnabledButtons(), []);
+        a.replaceScriptButtons([{ name: 'count' }]);
+        b.replaceScriptButtons([{ name: 'count' }, { name: 'modern' }]);
+        for (const frame of pair) frame.dispatchEvent(new Event('load'));
+        await done;
+    }
+    await mount(h.boot());
+    assert.equal(click('1', 'a', 'count'), true);
+    assert.deepEqual(counts, [1, 0]);
+    assert.equal(click('1', 'b', 'count'), true);
+    assert.deepEqual(counts, [1, 1]);
+    assert.equal(click('1', 'b', 'modern'), true);
+    assert.deepEqual(counts, [1, 2]);
+    await mount(h.window.__rikkaMvuReload('1'));
+    assert.equal(click('1', 'a', 'count'), true);
+    assert.deepEqual(counts, [2, 2]);
+    await mount(h.select('B', '2'));
+    assert.equal(click('1', 'a', 'count'), false);
+    assert.equal(click('2', 'a', 'count'), true);
+    assert.deepEqual(counts, [3, 2]);
+});
+
+for (const mode of ['log only', 'timely', 'late']) {
+    test('MVU ownership and single update: ' + mode, async t => {
+        const h = host(t);
+        h.binding.scripts = [{ type: 'script', id: 'loader', content: 'MVU-offline' }];
+        const ready = h.boot();
+        const card = await h.bootstrap(h.frames[0]);
+        const commits = [];
+        const api = version => ({ version, update: () => commits.push(version) });
+        const external = api('card');
+        card.eventOn('probe-update', external.update);
+        h.frames[0].dispatchEvent(new Event('load'));
+        if (mode === 'timely') card.initializeGlobal('Mvu', external);
+        h.fireTimers(2500);
+        await new Promise(setImmediate);
+        if (mode !== 'timely') {
+            assert.equal(h.frames[0].isConnected, false);
+            const bundle = await h.bootstrap(h.frames[1]);
+            if (mode === 'late') card.Mvu = external;
+            assert.equal(h.window.Mvu, undefined);
+            const fallback = api('bundle');
+            bundle.eventOn('probe-update', fallback.update);
+            bundle.Mvu = fallback;
+            h.frames[1].dispatchEvent(new Event('load'));
+        }
+        await ready;
+        const expected = mode === 'timely' ? 'card' : 'bundle';
+        assert.equal(h.frames.length, mode === 'timely' ? 1 : 2);
+        assert.equal(h.window.Mvu.version, expected);
+        assert.deepEqual(h.reports.filter(([n]) => n === 'mvu_ready').map(([, r]) => r.source),
+            [mode === 'timely' ? 'script' : 'bundle']);
+        await eventSource.emit('probe-update');
+        assert.deepEqual(commits, [expected]);
+    });
+}
