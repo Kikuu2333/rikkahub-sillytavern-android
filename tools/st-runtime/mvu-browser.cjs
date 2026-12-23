@@ -39,7 +39,8 @@ async function run(page, jvm) {
         if (!file.startsWith(root + '/') || !fs.existsSync(file)) return route.abort();
         return route.fulfill({ path: file, contentType: file.endsWith('+esm') ? 'application/javascript' : undefined });
     });
-    await page.addInitScript(before => {
+    await page.addInitScript(({before,card}) => {
+        if (window !== window.top) return;
         window.rpc = (method, payload = '') => {
             const req = new XMLHttpRequest();
             req.open('POST', '/fixture', false);
@@ -64,7 +65,12 @@ async function run(page, jvm) {
             RikkaBridge.openTavernEvents = () => rpc('open');
             RikkaBridge.takeTavernEvent = key => rpc('take', key);
         }
-    }, before);
+        if (card) {
+            window.testCard = card;
+            RikkaBridge.getTavernScriptsJson = () => JSON.stringify(card.data.extensions);
+            RikkaBridge.onScriptButtons = json => { window.reported = JSON.parse(json); };
+        }
+    }, {before, card:process.argv.includes('--buttons') ? require('./hd4e/button-card.json') : null});
     if (process.argv.includes('--f07-settings')) return require('./f07/browser.cjs').settings(page);
     if (surface) return require('./f07/browser.cjs')(page, true);
     if (process.argv.includes('--f07-panel')) return require('./f07/browser.cjs').panel(page);
@@ -72,6 +78,7 @@ async function run(page, jvm) {
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));
     if (process.argv.includes('--f07')) return require('./f07/browser.cjs')(page, false);
+    if (process.argv.includes('--buttons')) return require('./hd4e/buttons.cjs')(page);
     if (process.argv.includes('--f10')) return require('./f10/floors.cjs')(page);
     if (process.argv.includes('--f05')) return require('./f05/provider.cjs')(page);
     const result = await page.evaluate(async ({ before, lab }) => {

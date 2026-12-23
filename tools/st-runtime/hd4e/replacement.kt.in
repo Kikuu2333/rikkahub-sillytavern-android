@@ -1,0 +1,20 @@
+        if (stage != "restore") {
+            val rule = AssistantRegex(id=Uuid.random(), findRegex="(A)", replaceString="$12",
+                affectingScope=setOf(AssistantAffectScope.USER,AssistantAffectScope.ASSISTANT))
+            fun submit(rule: AssistantRegex, input: String, ai: Boolean=false): String {
+                val c=context(Assistant(regexes=listOf(rule)))
+                return store(c, if(ai) UIMessage.assistant(input) else UIMessage.user(input)).toText()
+            }
+            val prior = System.getenv("HD4E_BASE")=="1"
+            val raw = submit(rule,"A")
+            val traced = submit(rule,"A{{getvar::absent}}")
+            val macro = submit(rule.copy(replaceString="$12{{setvar::digits::$12}}"),"A",true)
+            println("HD4E stage=$stage raw=[$raw] traced=[$traced] template=[$macro] digits=${get("digits")}")
+            check(raw=="A2")
+            check(traced==when { original -> "A2{{getvar::absent}}"; prior -> ""; else -> "A2" })
+            if (!original) {
+                check(macro==if(prior) "" else "A2")
+                check(get("digits")==if(prior) "" else "A2")
+            }
+            if (prior) return@runBlocking
+        }

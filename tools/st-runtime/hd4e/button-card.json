@@ -1,0 +1,30 @@
+{
+  "spec": "chara_card_v2",
+  "spec_version": "2.0",
+  "data": {
+    "name": "HD-4E Counter",
+    "description": "Local button test",
+    "personality": "",
+    "scenario": "",
+    "first_mes": "请点击一次「计数 +1」，然后在查看变量中搜索 counter。",
+    "mes_example": "",
+    "creator_notes": "",
+    "system_prompt": "",
+    "post_history_instructions": "",
+    "alternate_greetings": [],
+    "tags": [],
+    "creator": "HD-4E",
+    "character_version": "1",
+    "extensions": {
+      "tavern_helper": {
+        "scripts": [{
+          "id": "hd4e-counter",
+          "name": "HD-4E",
+          "type": "script",
+          "enabled": true,
+          "content": "eventOn(getButtonEvent('计数 +1'), () => { const option = {type:'chat'}; const vars = getVariables(option); vars.counter = Number(vars.counter || 0) + 1; replaceVariables(vars, option); }); replaceScriptButtons([{name:'计数 +1', visible:true}]);"
+        }]
+      }
+    }
+  }
+}
