@@ -1,0 +1,30 @@
+name: HD-4E.1 runtime checks
+on:
+  push:
+    branches: [test/hd-4e-1-release]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          git diff --check a0ddccf5eb2965a560fac6e675bb1ec59572dd0e HEAD
+          node --test tools/st-runtime/{chat-lifecycle,generation-hooks,message-data}.test.mjs
+      - name: RuntimeBinding
+        run: |
+          curl -fsS --retry 2 https://repo.maven.apache.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar -o "$RUNNER_TEMP/junit.jar"
+          curl -fsS --retry 2 https://repo.maven.apache.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar -o "$RUNNER_TEMP/hamcrest.jar"
+          cp="$RUNNER_TEMP/junit.jar:$RUNNER_TEMP/hamcrest.jar"
+          path=java/me/rerere/rikkahub/data/st/runtime
+          kotlinc app/src/main/$path/RuntimeBinding.kt app/src/test/$path/RuntimeBindingTest.kt -classpath "$cp" -include-runtime -d "$RUNNER_TEMP/tests.jar"
+          java -cp "$RUNNER_TEMP/tests.jar:$cp" org.junit.runner.JUnitCore me.rerere.rikkahub.data.st.runtime.RuntimeBindingTest
