@@ -56,6 +56,17 @@ if (enableFirebase) {
     apply(plugin = "com.google.gms.google-services")
     apply(plugin = "com.google.firebase.crashlytics")
 }
+// Dedicated unsigned CI output. The pinned test signer runs after Gradle exits.
+val hd4e1 = providers.gradleProperty("hd4e1Release").orNull == "true"
+if (hd4e1) {
+    check(System.getenv("GITHUB_REF") == "refs/heads/test/hd-4e-1-release" &&
+        System.getenv("GITHUB_REPOSITORY") == "Kikuu2333/rikkahub-sillytavern-android" &&
+        System.getenv("GITHUB_EVENT_NAME") == "push" &&
+        gradle.startParameter.taskNames == listOf(":app:assembleRelease")) {
+        "HD-4E.1 is restricted to the dedicated test Release job"
+    }
+}
+
 // Python 引擎配置 — Chaquopy 新 DSL
 chaquopy {
     defaultConfig {
@@ -301,7 +312,12 @@ android {
     }
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            if (hd4e1) {
+                applicationIdSuffix = ".debug"
+                signingConfig = null
+            } else {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 // 前端卡宿主桥走 WebView 反射，R8 看不见调用方，
@@ -337,6 +353,7 @@ android {
         }
     }
     sourceSets {
+        if (hd4e1) getByName("release").res.srcDir("build/hd-p1/res")
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
     androidResources {
