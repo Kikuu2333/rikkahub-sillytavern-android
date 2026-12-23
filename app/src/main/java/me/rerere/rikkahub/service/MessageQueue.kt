@@ -65,6 +65,13 @@ class MessageQueue {
         return next
     }
 
+    /** The request failed before history insertion. Preserve the input and attachments for manual resume. */
+    @Synchronized
+    internal fun pauseBeforeSubmission(message: QueuedMessage) {
+        mutableState.value = MessageQueueState(messages = listOf(message) + state.value.messages, paused = true)
+        pause()
+    }
+
     @Synchronized
     fun remove(id: Uuid): QueuedMessage? {
         val removed = state.value.messages.find { it.id == id } ?: return null

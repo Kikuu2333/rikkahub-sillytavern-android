@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.data.st.runtime
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -43,6 +47,49 @@ class TavernEventsTest {
 
     private fun JsonObject.field(key: String) = getValue(key).jsonPrimitive.content
     private fun names() = drain().map { it.field("name") }
+
+    @Test fun firstSendCapturesHooksEvenBeforeOpenAndWaitsForCommit() = runTest {
+        val cold = TavernInbox(inbox.chat) {}
+        TavernEvents.host = cold
+        val first = operation()
+        val request = async(start = CoroutineStart.UNDISPATCHED) { first.awaitMvu { true } }
+        val token = cold.open()
+        val hooks = GenerationHooks(token, RuntimeBinding().bind(inbox.chat, "actor"), { true }, { false })
+        cold.attach(token, hooks)
+        cold.initialization(key, "committed") // old document
+        testScheduler.runCurrent()
+        assertFalse(request.isCompleted)
+        hooks.listening = false
+        cold.initialization(token, "committed")
+        request.await()
+        assertSame(hooks, first.hooks)
+        operation().awaitMvu { error("ready documents have no startup work") }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun firstSendIsBoundedAndNeverFollowsAReplacementDocument() = runTest {
+        operation().awaitMvu { false }
+        assertEquals(0L, testScheduler.currentTime)
+        val timeout = runCatching { operation().awaitMvu { true } }.exceptionOrNull()
+        assertTrue(timeout?.message.orEmpty().contains("timeout"))
+        assertEquals(5000L, testScheduler.currentTime)
+        val cancelled = async(start = CoroutineStart.UNDISPATCHED) { operation().awaitMvu { true } }
+        cancelled.cancelAndJoin()
+        val switched = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { operation().awaitMvu { true } }.exceptionOrNull()
+        }
+        inbox.close()
+        TavernEvents.host = TavernInbox(inbox.chat) {}
+        assertTrue(switched.await()?.message.orEmpty().contains("cancelled"))
+        assertEquals(5000L, testScheduler.currentTime)
+    }
+
+    @Test fun failedInitializationDoesNotBuildRequest() = runTest {
+        inbox.initialization(key, "read_failed")
+        val error = runCatching { operation().awaitMvu { true } }.exceptionOrNull()
+        assertTrue(error?.message.orEmpty().contains("read_failed"))
+        operation().awaitMvu { false }
+    }
 
     @Test fun b01InsertOnlyHasNoGenerationAndDuplicateReceiptIsIgnored() {
         val op = operation()

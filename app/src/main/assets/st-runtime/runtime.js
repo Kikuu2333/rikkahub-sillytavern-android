@@ -4279,6 +4279,22 @@ function bindMvuInitialization(run, frame, owned, waitForGlobal) {
         finish?.(result);
         finish = undefined;
     };
+    function expectCommit() {
+        frame.__rikkaInit ??= new Promise(resolve => { finish = resolve; });
+        return frame.__rikkaInit;
+    }
+    frame.__rikkaInitialWork = () => {
+        if (frame.__rikkaInit || !state.chat.length) return frame.__rikkaInit;
+        // Publication can precede even the first enumeration. On re-entry MVU
+        // skips books recorded on its last variable floor and makes no write.
+        const books = shimLorebook.getCharLorebooks();
+        const names = [...state.selectedWorldInfo, books.primary, ...books.additional, ...state.chatBooks];
+        const row = state.chat.findLast(row => row.variables?.[row.swipe_id ?? 0]?.stat_data);
+        const marked = row?.variables[row.swipe_id ?? 0]?.initialized_lorebooks;
+        const pending = names.some(name => name && !(Array.isArray(marked)
+            ? marked.includes(name) : Object.prototype.hasOwnProperty.call(marked ?? {}, name)));
+        return pending ? expectCommit() : undefined;
+    };
     frame.__rikkaCancelInit = () => {
         settle('cancelled');
         attempt = undefined;
@@ -4296,18 +4312,16 @@ function bindMvuInitialization(run, frame, owned, waitForGlobal) {
     owned.getLorebookEntries = async (name, options) => {
         if (!isCurrent(run) || frame.__rikkaDisposed) throw Error('Expired lorebook reader');
         const pass = attempt;
-        if (pass) pass.read = true;
         if (pass && !run.ready && (run.mvuOwner === frame || frame.__rikkaOffer)) {
             if (!run.mvu) await waitForGlobal('Mvu');
             if (run.mvuOwner !== frame) throw Error('Expired MVU candidate');
-            if (!frame.__rikkaInit) {
-                frame.__rikkaInit = new Promise(resolve => { finish = resolve; });
-                callBridge('log', 'debug', 'mvu_init start generation=' + run.generation);
-            }
+            expectCommit();
+            if (!pass.read) callBridge('log', 'debug', 'mvu_init start generation=' + run.generation);
             frame.__rikkaConsumers ??= withDeadline(run.consumers, 2500, run.controller.signal, 'MVU consumers');
             await frame.__rikkaConsumers;
             if (!isCurrent(run) || run.mvuOwner !== frame || frame.__rikkaDisposed) throw Error('Expired MVU reader');
         }
+        if (pass) pass.read = true;
         try {
             const result = await shimLorebook.getLorebookEntries(name, options);
             pass?.failed.delete(name);
@@ -4743,9 +4757,10 @@ async function initializeChat(run) {
     if (!isCurrent(run)) return;
     await withDeadline(eventSource.emit(event_types.CHAT_CHANGED, run.id), 5000, signal, 'chat_id_changed listener');
     if (!isCurrent(run)) return;
-    const init = run.mvuOwner?.__rikkaInit;
+    const init = run.mvuOwner?.__rikkaInitialWork?.();
+    let outcome = run.mvu ? 'idle' : 'unavailable';
     if (init) {
-        let outcome = 'timeout';
+        outcome = 'timeout';
         await withDeadline(init.then(result => { outcome = result; }), 5000, signal, 'MVU initial commit');
         if (!isCurrent(run)) return;
         if (run.mvuOwner?.__rikkaInit === init) delete run.mvuOwner.__rikkaInit;
@@ -4753,6 +4768,9 @@ async function initializeChat(run) {
     }
     run.ready = true;
     run.publishHooks?.();
+    // Native sends may arrive before publication. Release them only after the
+    // commit result and the request hooks for this exact document are visible.
+    if (run.hookKey) callBridge('onMvuInitialization', run.hookKey, run.mvu ? outcome : 'unavailable');
     run.status = run.mvu ? 'ready' : 'degraded';
     void run.drain?.();
 }
@@ -4794,6 +4812,7 @@ function bindChat(reload = false, retry = false) {
     run.done = initializeChat(run).catch(error => {
         if (!isCurrent(run)) return;
         run.status = 'failed';
+        if (run.hookKey) callBridge('onMvuInitialization', run.hookKey, 'failed');
         run.ready = false;
         disposeChatFrames(run);
         for (const settle of run.mvuWaiters) settle(undefined);

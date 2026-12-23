@@ -37,6 +37,13 @@ fun main() {
         }
         check(init == listOf(JsonPrimitive("$expected: 1")))
     }
+    check(needsMvuStartup(settings, owner))
+    check(needsMvuStartup(settings, second))
+    check(!needsMvuStartup(settings, Assistant()))
+    val loader = Assistant(tavernData = TavernCharacterData(
+        extensionsRaw = """{"tavern_helper":{"scripts":[{"type":"script","id":"probe","content":"import 'MagVarUpdate'"}]}}""",
+    ))
+    check(needsMvuStartup(settings, loader))
     checkActor(owner, "global")
     checkActor(second, "B")
     val snapshot = Conversation(assistantId = owner.id, messageNodes = emptyList(), lorebookIds = current.lorebookIds)

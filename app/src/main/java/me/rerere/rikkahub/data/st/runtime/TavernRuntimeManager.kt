@@ -3640,6 +3640,11 @@ object TavernRuntimeManager {
         }
 
         @JavascriptInterface
+        fun onMvuInitialization(key: String, outcome: String) {
+            if (hooks(key) != null) TavernEvents.host?.initialization(key, outcome)
+        }
+
+        @JavascriptInterface
         fun generationListeners(key: String, active: Boolean) {
             hooks(key)?.listening = active
         }

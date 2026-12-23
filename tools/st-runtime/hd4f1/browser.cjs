@@ -125,7 +125,28 @@ async function open(t, scripts, mode = '') {
                 }
                 return json(doc);
             },
-            emitEvent(name, data) { f.events.push([name, JSON.parse(data)]); },
+            generationHookActive: key => key === f.generation,
+            readGenerationHook: () => json({ messages: [{ role: 'user', _rikkaId: 'question',
+                content: 'first={{get_message_variable::stat_data.primary}}/{{get_message_variable::stat_data.index}}' }],
+                sampling: {}, model: 'probe', type: 'normal' }),
+            onGenerationHooksResult(key, id, value) {
+                f.prompt = JSON.parse(value).messages[0].content;
+                f.trace.push('prompt');
+            },
+            onMvuInitialization(key, outcome) {
+                f.outcome = outcome;
+                if (mode.startsWith('first') && outcome === 'committed' && key === f.generation) {
+                    f.started = window.__rikkaRunGenerationHooks('first');
+                }
+            },
+            emitEvent(name, data) {
+                f.events.push([name, JSON.parse(data)]);
+                if (mode.startsWith('first') && name === 'scripts_loaded') {
+                    f.requested = [!!window.Mvu, f.commits.length];
+                    f.early = window.__rikkaRunGenerationHooks('early');
+                }
+                if (name === 'mvu_ready') f.publishedAt = f.commits.length;
+            },
             log(level, text) {
                 f.logs.push(text);
                 if (/^script_(mount|unmount)|^mvu_init/.test(text)) {
@@ -274,6 +295,7 @@ for (const [mode, diagnostic] of [['fail', 'read_failed'], ['race', 'rejected']]
         const page = await open(t, [loader, schema], mode);
         const f = await page.evaluate(() => fixture);
         assert.ok(f.logs.some(s => s.includes('mvu_init ' + diagnostic)));
+        assert.equal(f.outcome, diagnostic);
         assert.equal(f.commits.length, 0);
         assert.deepEqual(f.row.variables, [null, null]);
         if (mode === 'race') {
@@ -419,4 +441,48 @@ for (const mode of ['mirror-fail', 'mirror']) test('P02 chat compatibility ' + m
         await w.updateVariablesWith(v => ({...v, after: 9}), {type: 'chat'});
         return fixture.vars.chat.values.after;
     }), 9);
+});
+
+test('P03 first request before static import and asynchronous schema reads committed selection', async t => {
+    const slow = script('cold', `import '${origin}/delayed.js';\n` + loader.content);
+    const delayedSchema = script('consumer', schema.content.replace('resolve, 20', 'resolve, 400'));
+    const page = await open(t, [slow, delayedSchema], 'first');
+    const f = await page.evaluate(() => fixture);
+    assert.deepEqual(f.requested, [false, 0]);
+    assert.equal(f.early, false);
+    assert.equal(f.publishedAt, 0);
+    assert.equal(f.outcome, 'committed');
+    assert.equal(f.started, true);
+    assert.equal(f.prompt, 'first=7/1');
+    assert.ok(f.trace.indexOf('parsed-1') < f.trace.indexOf('commit') && f.trace.indexOf('commit') < f.trace.indexOf('prompt'));
+});
+
+test('P03 pending schema reports timeout, never sends an empty prompt', async t => {
+    const blocked = script('blocked', schema.content.replace('setTimeout(resolve, 20)', 'void resolve'));
+    const page = await open(t, [loader, blocked], 'first-timeout');
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.outcome, 'timeout');
+    assert.equal(f.prompt, undefined);
+    assert.equal(f.commits.length, 0);
+});
+
+test('P03 publication before the first asynchronous enumeration is not an idle run', async t => {
+    const delayed = script('publisher', `/* MagVarUpdate */
+        parent.Mvu = { version: 'probe' };
+        setTimeout(async () => {
+            const books = await getCharLorebooks();
+            const entries = await getLorebookEntries(books.primary);
+            const row = getChatMessages(0, { include_swipes: true })[0];
+            const swipes_data = row.swipes.map((_, index) => ({
+                stat_data: { ...JSON.parse(entries[0].content), index },
+                initialized_lorebooks: { [books.primary]: [] },
+            }));
+            await setChatMessages([{ message_id: 0, swipes_data }]);
+        }, 300);`);
+    const page = await open(t, [delayed], 'first-late');
+    await page.waitForFunction(() => fixture.commits.length === 1);
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.publishedAt, 0);
+    assert.equal(f.outcome, 'committed');
+    assert.equal(f.prompt, 'first=7/1');
 });

@@ -13,6 +13,22 @@ class MessageQueueTest {
     private fun text(value: String) = listOf(UIMessagePart.Text(value))
 
     @Test
+    fun `startup failure keeps unsent messages in order until manual resume`() {
+        val queue = MessageQueue()
+        val reply = CompletableDeferred<String?>()
+        queue.enqueue(text("first"), reply = reply)
+        val first = queue.takeNext()!!
+        queue.enqueue(text("second"))
+        queue.pauseBeforeSubmission(first)
+        assertTrue(reply.isCompleted)
+        assertNull(queue.takeNext())
+        queue.resume()
+        assertEquals(first, queue.takeNext())
+        assertEquals(text("second"), queue.takeNext()!!.parts)
+        assertNull(queue.takeNext())
+    }
+
+    @Test
     fun `editing a voice message preserves its reply observer and queue position`() {
         val queue = MessageQueue()
         val reply = CompletableDeferred<String?>()

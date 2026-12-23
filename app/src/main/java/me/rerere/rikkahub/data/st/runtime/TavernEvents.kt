@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.st.runtime
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -23,6 +25,35 @@ internal class TavernInbox(
         if (!closed && key == token) hooks = endpoint
     }
 
+    // Created with the binding, before the WebView opens its first document.
+    // Only an operation captured on this exact epoch can join startup.
+    private var startup = CompletableDeferred<String>()
+    private var initialized = false
+
+    @Synchronized
+    fun initialization(key: String, result: String) {
+        if (!ownsDocument(key) || startup.isCompleted) return
+        initialized = result == "committed" || result == "idle"
+        startup.complete(result)
+    }
+
+    @Synchronized
+    fun startupWaiter(): (suspend (Long) -> GenerationHooks)? {
+        if (initialized) return null
+        val captured = startup
+        return { timeout ->
+            val outcome = withTimeoutOrNull(timeout) { captured.await() } ?: "timeout"
+            check(outcome == "committed" || outcome == "idle") {
+                "MVU initialization failed ($outcome). Check the data source and reload the conversation."
+            }
+            synchronized(this) {
+                checkNotNull(hooks?.takeIf { captured === startup && it.valid() && it.listening != null }) {
+                    "MVU document changed before generation"
+                }
+            }
+        }
+    }
+
     private var epoch = Any()
     private var token: String? = null
     private var closed = false
@@ -40,6 +71,9 @@ internal class TavernInbox(
 
     @Synchronized
     fun reset() {
+        initialized = false
+        startup.complete("cancelled")
+        startup = CompletableDeferred()
         hooks?.close()
         hooks = null
         epoch = Any()
@@ -97,9 +131,9 @@ internal object TavernEvents {
         val id = chat.toString()
         // Use the same document epoch for receipts and hooks. Only the main host may rewrite.
         val main = host?.takeIf { it.chat == id }
-        val receiver = main?.let { synchronized(it) { it.capture() to it.hooks } }
+        val receiver = main?.let { synchronized(it) { Triple(it.capture(), it.hooks, it.startupWaiter()) } }
         val targets = listOfNotNull(receiver?.first, page?.takeIf { it.chat == id }?.capture())
-        return TavernOperation(id, targets, defer, receiver?.second)
+        return TavernOperation(id, targets, defer, receiver?.second, receiver?.third)
     }
 }
 
@@ -107,8 +141,19 @@ internal class TavernOperation(
     private val chat: String,
     private val targets: List<(JsonObject) -> Unit>,
     private val defer: ((() -> Unit) -> Unit)?,
-    val hooks: GenerationHooks?,
+    hooks: GenerationHooks?,
+    private var startup: (suspend (Long) -> GenerationHooks)?,
 ) {
+    var hooks: GenerationHooks? = hooks
+        private set
+
+    // One bounded wait per operation. Never delay unrelated conversations.
+    suspend fun awaitMvu(timeoutMs: Long = 5_000, required: () -> Boolean) {
+        val wait = startup ?: return
+        if (required()) hooks = wait(timeoutMs)
+        startup = null
+    }
+
     private val operation = Uuid.random().toString()
     private var started: String? = null
     private var finished = false

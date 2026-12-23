@@ -161,6 +161,7 @@ import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import me.rerere.rikkahub.data.st.runtime.GenerationHooks
 import me.rerere.rikkahub.data.st.runtime.TavernEvents
 import me.rerere.rikkahub.data.st.runtime.TavernOperation
+import me.rerere.rikkahub.data.st.runtime.needsMvuStartup
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.data.model.replacePrefixWithSummaries
@@ -762,8 +763,18 @@ class ChatService(
             try {
                 finishInterruptedPendingTools(conversationId)
 
-                val currentConversation = session.state.value
                 val settings = settingsStore.awaitLoaded()
+                // Do not append a user floor or freeze macros while the greeting is being initialized.
+                if (answer) {
+                    try {
+                        events.awaitMvu { needsMvuStartup(settings, settings.getAssistantOf(session.state.value)) }
+                    } catch (error: Exception) {
+                        queued.reply?.completeExceptionally(error)
+                        session.messageQueue.pauseBeforeSubmission(queued)
+                        throw error
+                    }
+                }
+                val currentConversation = session.state.value
 
                 // 用户发消息即视为"回复"：重置主动消息计时器（异步执行，不阻塞发送主流程）
                 if (settings.proactiveMessageSetting.enabled) {
@@ -1537,6 +1548,9 @@ class ChatService(
         resumeTools: Boolean = false,
     ) {
         val settings = settingsStore.awaitLoaded()
+        if (!resumeTools) events.awaitMvu {
+            needsMvuStartup(settings, settings.getAssistantOf(getConversationFlow(conversationId).value))
+        }
         val initialConversation = getConversationFlow(conversationId).value
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(initialConversation)

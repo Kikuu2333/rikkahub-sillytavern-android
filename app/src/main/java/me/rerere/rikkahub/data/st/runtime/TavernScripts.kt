@@ -1158,6 +1158,25 @@ fun parseStGenerationHookResult(json: String): StGenerationHookResult? {
 fun parseStMessagesJson(json: String): List<me.rerere.ai.ui.UIMessage>? =
     parseStGenerationHookResult(json)?.messages
 
+private val mvuLoader = Regex("mvu_bundle_full|MVU-offline|MagVarUpdate", RegexOption.IGNORE_CASE)
+
+/** Match runtime.js loader discovery and the built-in bundle's active initvar sources. */
+internal fun needsMvuStartup(settings: Settings, assistant: Assistant): Boolean {
+    if (assistant.tavernData?.embeddedBook?.entries.orEmpty().any { it.comment.contains("[initvar]", true) } ||
+        settings.lorebooks.any { book ->
+            book.enabled && book.id in assistant.lorebookIds && book.entries.any { it.name.contains("[initvar]", true) }
+        }
+    ) return true
+    val seen = mutableSetOf<String>()
+    return mergedScripts(cardHelper(assistant), enabledPresetGroups(assistant, settings)).asReversed().any { item ->
+        val script = item as? JsonObject ?: return@any false
+        val id = script.str("id")
+        script.str("type") == "script" && script.runtimeEnabled() &&
+            (id.isBlank() || id == "mvu-standalone" || seen.add(id)) &&
+            mvuLoader.containsMatchIn(script.str("content"))
+    }
+}
+
 /**
  * [v208] P0-3：世界书名列表 + 全局启用书（ST `world_names` / `selected_world_info` / `world_info`）。
  *
