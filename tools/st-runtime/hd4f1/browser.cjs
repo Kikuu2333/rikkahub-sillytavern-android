@@ -486,3 +486,27 @@ test('P03 publication before the first asynchronous enumeration is not an idle r
     assert.equal(f.outcome, 'committed');
     assert.equal(f.prompt, 'first=7/1');
 });
+
+test('P02 all reads fail without an init write, ordinary updates and a fresh enumeration still work', async t => {
+    const publisher = script('publisher', `/* MagVarUpdate */
+        parent.Mvu = { version: 'probe' };
+        const books = await getCharLorebooks();
+        try { await getLorebookEntries(books.primary); } catch { /* initCheck has no successful reads */ }
+    `);
+    const page = await open(t, [publisher], 'fail');
+    const result = await page.evaluate(async () => {
+        const w = document.getElementById('TH-script--publisher').contentWindow;
+        fixture.vars.chat.values.initialized_lorebooks = { primary: [] }; // previous independent mirror
+        await w.updateVariablesWith(async data => ({ ...data, count: 2 }), { type: 'chat' });
+        fixture.mode = '';
+        const books = await w.getCharLorebooks();
+        const entry = (await w.getLorebookEntries(books.primary))[0];
+        await w.updateVariablesWith(data => Object.assign(data, {
+            stat_data: JSON.parse(entry.content), initialized_lorebooks: { [books.primary]: [] },
+        }), { type: 'chat' });
+        return [fixture.outcome, fixture.vars.chat.values];
+    });
+    assert.deepEqual(result, ['read_failed', {
+        keep: 3, count: 2, initialized_lorebooks: { primary: [] }, stat_data: { primary: '7' },
+    }]);
+});

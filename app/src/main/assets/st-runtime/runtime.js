@@ -4352,8 +4352,14 @@ function bindMvuInitialization(run, frame, owned, waitForGlobal) {
         // variablePort.update passes a detached draft. Reject before commit,
         // retaining its original revision and frame guard for accepted writes.
         return update(data => {
+            // When every read failed initCheck returns without a write. An
+            // unrelated edit can carry an older, unchanged mirror through it.
+            const previous = data.initialized_lorebooks;
+            const stateBefore = data.stat_data;
+            const validate = value => value?.initialized_lorebooks === previous && value?.stat_data === stateBefore
+                ? value : checkData(pass, value);
             const result = updater(data);
-            return result?.then ? result.then(value => checkData(pass, value)) : checkData(pass, result);
+            return result?.then ? result.then(validate) : validate(result);
         }, options);
     };
     for (const name of ['setChatMessages', 'replaceVariables']) {
