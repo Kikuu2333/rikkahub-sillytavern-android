@@ -3440,6 +3440,15 @@ function buildScriptIframeHtml(script) {
         // 4) Mvu 代理（MVU-offline / 卡 MVU 脚本挂到 parent）
         // Install private listeners in the final document, before any module can subscribe.
         p.__rikkaInstallFrameApi(window);
+        // Deprecated JSR alias. Bind only after installing the private iframe
+        // event table. Registration is void and must not create a visible button.
+        var buttonEvent = window.getButtonEvent;
+        var listen = window.__rikkaEventApi.eventOn;
+        window.eventOnButton = function (name, listener) {
+            listen(buttonEvent(name), listener);
+        };
+        window.TavernHelper.eventOnButton = window.eventOnButton;
+        if (window.TavernHelper._bind) window.TavernHelper._bind._eventOnButton = window.eventOnButton;
         // 5) vue / pinia 标志（JSR predefine.js 同款）
         window.__VUE_PROD_DEVTOOLS__ = true;
         window.__VUE_OPTIONS_API__ = true;
