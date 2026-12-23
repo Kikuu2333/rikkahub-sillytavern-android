@@ -64,20 +64,34 @@ fun buildTavernScriptsJson(assistant: Assistant?, settings: Settings?): String {
 }
 
 private fun mergedScripts(helper: JsonObject?, groups: Set<String>) = buildJsonArray {
+    fun appendSource(items: List<JsonElement>, source: String) {
+        for (item in flattenTree(items, runtime = true)) {
+            add(JsonObject(item + ("_rikkaSource" to JsonPrimitive(source))))
+        }
+    }
     // 1) 全局脚本（JSR global；总开关关闭则跳过）
     if (TavernScriptStore.globalScriptsEnabled) {
-        flattenTree(parseScriptItems(TavernScriptStore.globalScripts)).forEach { add(it) }
+        appendSource(parseScriptItems(TavernScriptStore.globalScripts), "global")
     }
     // 2) 卡内脚本（JSR character）
     (helper?.get("scripts") as? JsonArray)?.let { arr ->
-        flattenTree(arr.toList()).forEach { add(it) }
+        appendSource(arr.toList(), "character")
     }
     // 3) 预设脚本（JSR preset；仅装载「当前助手已启用预设组」旗下的）
     if (groups.isNotEmpty()) {
         val buckets = parsePresetBucketsRaw(TavernScriptStore.presetScriptsJson())
         groups.forEach { g ->
-            flattenTree(buckets[g].orEmpty()).forEach { add(it) }
+            appendSource(buckets[g].orEmpty(), "preset")
         }
+    }
+}
+
+private fun JsonObject.runtimeEnabled(): Boolean {
+    val flag = this["enabled"] as? JsonPrimitive
+    return when {
+        flag == null || flag is JsonNull -> true
+        flag.isString -> flag.content.equals("true", true) || flag.content == "1"
+        else -> flag.booleanOrNull ?: (flag.content.toDoubleOrNull() != 0.0)
     }
 }
 
@@ -87,13 +101,7 @@ internal fun enabledScriptNames(assistant: Assistant, groups: Set<String>): Map<
         val script = item as? JsonObject ?: continue
         val id = script.str("id")
         if (script.str("type") != "script" || id.isBlank() || id == "default") continue
-        val flag = script["enabled"] as? JsonPrimitive
-        val enabled = when {
-            flag == null || flag is JsonNull -> true
-            flag.isString -> flag.content.equals("true", true) || flag.content == "1"
-            else -> flag.booleanOrNull ?: (flag.content.toDoubleOrNull() != 0.0)
-        }
-        if (enabled) put(id, script.str("name").ifBlank { id })
+        if (script.runtimeEnabled()) put(id, script.str("name").ifBlank { id })
     }
 }
 
@@ -308,12 +316,14 @@ private fun parsePresetBucketsRaw(json: String?): Map<String, List<JsonElement>>
 }
 
 /** ScriptTree[] → 平铺脚本（folder 展开；仅合并/展示时进行，存储保持原样）。 */
-private fun flattenTree(items: List<JsonElement>): List<JsonObject> {
+private fun flattenTree(items: List<JsonElement>, runtime: Boolean = false): List<JsonObject> {
     val out = mutableListOf<JsonObject>()
     fun take(item: JsonElement) {
         val obj = TavernScriptCompat.normalizeScript(item) as? JsonObject ?: return
         when (obj.str("type")) {
-            "folder" -> (obj["scripts"] as? JsonArray)?.forEach { take(it) }
+            "folder" -> if (!runtime || obj.runtimeEnabled()) {
+                (obj["scripts"] as? JsonArray)?.forEach { take(it) }
+            }
             else -> out += obj
         }
     }

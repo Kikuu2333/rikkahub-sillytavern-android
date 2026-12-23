@@ -31,4 +31,20 @@ fun main() {
     check(entry["disable"] == JsonPrimitive(true) && entry["comment"] == JsonPrimitive("[initvar]"))
     check(buildLorebookJson(current, "missing", settings) == "null")
     println("R08-R10 native bridge OK")
+
+    val mode = PromptInjection.ModeInjection(content = "fixture", presetGroup = "group")
+    TavernScriptStore.bindPresetGroup(mode.id, "group")
+    TavernScriptStore.setGlobalScripts("""[{"id":"dup","name":"first"}]""")
+    TavernScriptStore.setPresetScripts("group", """[{"id":"dup","name":"last"}]""")
+    val card = owner.copy(modeInjectionIds = setOf(mode.id), tavernData = TavernCharacterData(
+        extensionsRaw = """{"tavern_helper":{"scripts":[{"id":"dup","name":"middle"},
+            {"type":"folder","enabled":false,"scripts":[{"id":"hidden"}]}]}}""",
+    ))
+    val config = settings.copy(modeInjections = listOf(mode))
+    val merged = parse(buildTavernScriptsJson(card, config)).getValue("tavern_helper").jsonObject
+        .getValue("scripts").jsonArray.map { it.jsonObject }
+    check(merged.map { it["_rikkaSource"] } == listOf("global", "character", "preset").map { JsonPrimitive(it) })
+    check(merged.all { it["id"] == JsonPrimitive("dup") })
+    check(enabledScriptNames(card, enabledPresetGroups(card, config)) == mapOf("dup" to "last"))
+    println("R22 native merge and F11 IDs OK")
 }

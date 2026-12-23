@@ -3246,6 +3246,16 @@ function buildScriptIframeHtml(script) {
 // 旧版把 console 桥放在 body（predefine 之后）：predefine 一旦抛错就完全静默，
 // 真机「eventOn is not defined」查了三版查不下去就是这个盲区。
 (function () {
+    function forward(level, text) {
+        text = String(text).slice(0, 900);
+        try {
+            if (typeof window.parent.__rikkaLog === 'function') {
+                window.parent.__rikkaLog(level, text);
+                return;
+            }
+        } catch (_e) { /* use postMessage for inaccessible parents */ }
+        try { window.parent.postMessage({ type: 'th-iframe-log', level: level, text: text }, '*'); } catch (_e) {}
+    }
     window.__rikkaDiag = function (tag, extra) {
         var d = { tag: String(tag) };
         try { d.eventOn = typeof window.eventOn; } catch (e) { d.eventOn = 'ERR'; }
@@ -3260,8 +3270,7 @@ function buildScriptIframeHtml(script) {
         try { d.parentErr = window.__rikkaParentErr || null; } catch (e) { /* noop */ }
         try { d.hostInjected = !!window.__rikkaHostInjected; } catch (e) { /* noop */ }
         if (extra) { for (var k in extra) { try { d[k] = extra[k]; } catch (e) { /* noop */ } } }
-        try { window.parent.postMessage({ type: 'th-script-diag', diag: d }, '*'); } catch (e) { /* noop */ }
-        try { if (window.parent && window.parent.__rikkaLog) window.parent.__rikkaLog('debug', '[TH-script] diag ' + JSON.stringify(d)); } catch (e) { /* noop */ }
+        forward('debug', '[TH-script] diag ' + JSON.stringify(d));
         return d;
     };
     if (!window.__rikkaConsolePatched) {
@@ -3279,8 +3288,7 @@ function buildScriptIframeHtml(script) {
                         return s === undefined ? String(a) : s;
                     } catch (e) { return String(a); }
                 }).join(' ');
-                try { window.parent.postMessage({ type: 'th-iframe-log', level: String(level), text: String(text).slice(0, 900) }, '*'); } catch (e) { /* noop */ }
-                try { if (window.parent && window.parent.__rikkaLog) window.parent.__rikkaLog(level, text); } catch (e) { /* noop */ }
+                forward(level, text);
             } catch (e) { /* noop */ }
         };
         ['log', 'debug', 'info', 'warn', 'error'].forEach(function (level) {
@@ -3297,8 +3305,7 @@ function buildScriptIframeHtml(script) {
         window.addEventListener('error', function (e) {
             try {
                 var m = '[TH-script] error: ' + String((e && (e.message || (e.error && e.error.stack))) || e);
-                try { window.parent.postMessage({ type: 'th-iframe-log', level: 'error', text: m }, '*'); } catch (_e) { /* noop */ }
-                try { if (window.parent && window.parent.__rikkaLog) window.parent.__rikkaLog('error', m); } catch (_e) { /* noop */ }
+                forward('error', m);
             } catch (_e) { /* noop */ }
         }, true);
     }
@@ -3500,6 +3507,10 @@ ${content}
 function teardownScriptIframe(frame, reason = 'release') {
     if (!frame || frame.__rikkaDisposed) return;
     frame.__rikkaDisposed = true;
+    if (frame.__rikkaIdentity) {
+        callBridge('log', 'debug', 'script_unmount ' + frame.__rikkaIdentity + ' reason=' + reason);
+        shimButton.removeScriptButtons(frame.__rikkaScriptId);
+    }
     frame.__rikkaStopMvuOwnerWatch?.();
     delete frame.__rikkaStopMvuOwnerWatch;
     invalidateMvuOwner(frame);
@@ -3550,9 +3561,9 @@ function guardChildGlobals(run, frame) {
 }
 
 function mountScriptIframe(script) {
-    const id = String(script.id == null || script.id === '' ? (script.name == null ? 'script' : script.name) : script.id);
+    const id = script.id;
     if (scriptIframes.has(id)) {
-        teardownScriptIframe(scriptIframes.get(id));
+        teardownScriptIframe(scriptIframes.get(id), 'replace');
         scriptIframes.delete(id);
     }
     const html = buildScriptIframeHtml(script);
@@ -3592,11 +3603,38 @@ function mountScriptIframe(script) {
     return iframe;
 }
 
+function logScriptId(id) {
+    return String(id).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 96);
+}
+
 function readCardScripts() {
     const raw = callBridge('getTavernScriptsJson');
     let scripts;
     try { scripts = JSON.parse(raw)?.tavern_helper?.scripts; } catch (_e) { /* no scripts */ }
-    return Array.isArray(scripts) ? scripts.filter(s => s && s.type === 'script' && scriptEnabled(s.enabled)) : [];
+    if (!Array.isArray(scripts)) return [];
+    const enabled = scripts.filter(s => s && s.type === 'script' && scriptEnabled(s.enabled));
+    const used = new Set(enabled.map(s => String(s.id ?? '')));
+    const byId = new Map();
+    for (const [index, script] of enabled.entries()) {
+        const source = ['global', 'character', 'preset'].includes(script._rikkaSource) ? script._rikkaSource : 'unknown';
+        let id = String(script.id ?? '');
+        if (!id.trim() || id === 'mvu-standalone') {
+            id = 'runtime-' + source + '-' + index;
+            while (used.has(id)) id += '_';
+            used.add(id);
+            callBridge('log', 'warn', 'script_identity source=' + source + ' assigned=' + id);
+        }
+        // The button hub, script variables and F11 all address an ID, not a
+        // name. Retain the host's last enabled entry, before splitting loaders.
+        const prior = byId.get(id);
+        if (prior) {
+            callBridge('log', 'warn', 'script_conflict id=' + logScriptId(id) + ' previous=' +
+                prior.source + ' selected=' + source + ' generation=' + activeRun.generation);
+            byId.delete(id);
+        }
+        byId.set(id, { ...script, id, source });
+    }
+    return [...byId.values()];
 }
 
 // ---------------------------------------------------------------- 第三方扩展（ST third-party loader）
@@ -3857,7 +3895,11 @@ function maintainScriptList(run, ids) {
         window.th_unique_check?.MVU变量框架?.delete?.(id);
     };
     repair();
-    const observer = typeof MutationObserver === 'function' ? new MutationObserver(() => {
+    const observer = typeof MutationObserver === 'function' ? new MutationObserver(records => {
+        // Ignore ordinary rendering outside the helper lists.
+        if (records && !records.some(record => record.target.closest?.('#tavern_helper') ||
+            [...record.addedNodes, ...record.removedNodes].some(node =>
+                node.id === 'tavern_helper' || node.querySelector?.('#tavern_helper')))) return;
         for (const group of nodes.values()) for (const node of group) {
             if (node.isConnected === false) group.delete(node);
         }
@@ -3874,8 +3916,10 @@ function maintainScriptList(run, ids) {
             repair();
             observer?.observe(document.body, { childList: true, subtree: true });
         },
-        attach(frame, id) {
+        attach(frame, id, source) {
             frame.__rikkaScriptId = id;
+            frame.__rikkaIdentity = 'id=' + logScriptId(id) + ' source=' + source + ' generation=' + run.generation;
+            callBridge('log', 'debug', 'script_mount ' + frame.__rikkaIdentity + ' reason=' + run.reason);
             frame.__rikkaStopIdentityRepair = () => remove(id);
         },
     };
@@ -4139,7 +4183,10 @@ window.__rikkaInstallFrameApi = w => {
     const run = activeRun;
     registerFrameRealm(w, frame);
     let released = false;
-    w.addEventListener('pagehide', () => api?.dispose(), { once: true });
+    w.addEventListener('pagehide', () => {
+        api?.dispose();
+        if (frame?.__rikkaIdentity) teardownScriptIframe(frame, 'pagehide');
+    }, { once: true });
     const publish = value => {
         if (released || !frame || !run || !claimMvu(run, value, frame)) return;
         frame.dispatchEvent(new Event('rikka-mvu-published'));
@@ -4182,7 +4229,13 @@ window.__rikkaInstallFrameApi = w => {
     const owned = window.__rikkaFrameMessages?.(() =>
         !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed &&
         (!run.publishers.has(frame) || !run.mvuOwner || run.mvuOwner === frame), run, frame);
-    if (owned && frame?.__rikkaScriptId) owned.getScriptId = () => frame.__rikkaScriptId;
+    if (owned && frame?.__rikkaScriptId) {
+        owned.getScriptId = () => frame.__rikkaScriptId;
+        if (frame !== mvuIframe) {
+            for (const name of ['getButtonEvent', 'getScriptButtons', 'replaceScriptButtons',
+                'updateScriptButtonsWith', 'appendInexistentScriptButtons']) owned[name] = w[name];
+        }
+    }
     if (owned && run?.publishers.has(frame)) bindMvuInitialization(run, frame, owned, waitForGlobal);
     if (owned && run?.hookKey && window.__rikkaGuardContext) {
         window.__rikkaGuardContext(w, () => !released && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed);
@@ -4357,22 +4410,22 @@ window.__rikkaFireScriptButton = (generation, scriptId, name) => {
         run.id === callBridge('getActiveConversationId') && shimButton.fireButton(scriptId, name);
 };
 
-function releaseChat() {
+function releaseChat(reason = 'release') {
     if (!activeRun) return;
     const previous = activeRun;
     activeRun = null;
     previous.status = 'cancelled';
-    disposeChatFrames(previous);
+    disposeChatFrames(previous, reason);
 }
 
-function disposeChatFrames(run) {
+function disposeChatFrames(run, reason = 'failed') {
     clearTimeout(run.retryTimer);
     if (run.mvuOwner) retiredMvuInstances.add(run.mvu);
     run.controller.abort();
-    for (const frame of scriptIframes.values()) teardownScriptIframe(frame);
+    for (const frame of scriptIframes.values()) teardownScriptIframe(frame, reason);
     scriptIframes.clear();
     shimButton.resetButtons(run.generation);
-    teardownScriptIframe(mvuIframe);
+    teardownScriptIframe(mvuIframe, reason);
     mvuIframe = null;
     mvuReady = false;
     // A pre-existing global and a later replacement can belong to another extension.
@@ -4473,7 +4526,7 @@ function waitForMvu(run, frames, timeout) {
         const frameFailed = event => {
             const frame = event.currentTarget;
             if (!isCurrent(run)) { fail(); return; }
-            teardownScriptIframe(frame);
+            teardownScriptIframe(frame, 'publisher-error');
             if (frames.every(candidate => candidate.__rikkaDisposed)) fail();
         };
         const message = ev => {
@@ -4519,11 +4572,11 @@ function announceBundlePreference() {
 async function loadBundle(run) {
     run.identities.add('mvu-standalone');
     const frame = createMvuIframe();
-    run.identities.attach(frame, 'mvu-standalone');
+    run.identities.attach(frame, 'mvu-standalone', 'bundle');
     run.publishers.add(frame);
     const ok = await waitForMvu(run, [frame], 30000);
     if (!isCurrent(run) || ok) return;
-    teardownScriptIframe(frame);
+    teardownScriptIframe(frame, 'bundle-failed');
     mvuIframe = null;
     emitToHost('mvu_error', { error: 'MVU bundle failed to initialize', generation: run.generation });
 }
@@ -4542,11 +4595,11 @@ function delayCardMount(signal) {
 
 function mountCard(run, script, publisher) {
     const frame = mountScriptIframe(script);
-    run.identities.attach(frame, String(script.id));
+    run.identities.attach(frame, script.id, script.source);
     if (publisher) run.publishers.add(frame);
     return { frame, loaded: waitForCardFrame(run, frame).then(status => {
         if (status === 'error' && isCurrent(run)) {
-            teardownScriptIframe(frame);
+            teardownScriptIframe(frame, 'load-error');
             safeWarn('card script failed to load', frame.id);
         }
         return status;
@@ -4588,7 +4641,9 @@ async function initializeChat(run) {
         const externalReady = !!run.mvu;
         // Drop losing candidates before starting fallback or draining updates.
         for (const { frame } of loaders) {
-            if (!externalReady || (run.mvuOwner && run.mvuOwner !== frame)) teardownScriptIframe(frame);
+            if (!externalReady || (run.mvuOwner && run.mvuOwner !== frame)) {
+                teardownScriptIframe(frame, externalReady ? 'not-preferred' : 'fallback');
+            }
         }
         if (!externalReady) await loadBundle(run);
     }
@@ -4644,7 +4699,8 @@ function bindChat(reload = false, retry = false) {
     reload ||= pendingReload === generation;
     pendingReload = null;
     if (!reload && !retry && activeRun?.generation === generation && activeRun.status !== 'failed') return activeRun.done;
-    releaseChat();
+    const reason = retry ? 'recovery' : reload ? 'reload' : activeRun ? 'switch' : 'bind';
+    releaseChat(reason);
     try { refreshAll(); } catch (error) {
         safeWarn('chat binding refresh failed', error);
         return;
@@ -4654,7 +4710,7 @@ function bindChat(reload = false, retry = false) {
     const published = window.Mvu;
     const existingMvu = retiredMvuInstances.has(published) ? undefined : published;
     const run = {
-        generation, id: state.chatId, existingMvu, mvu: existingMvu, retry, status: 'loading',
+        generation, reason, id: state.chatId, existingMvu, mvu: existingMvu, retry, status: 'loading',
         controller: new AbortController(), publishers: new Set(), mvuWaiters: new Set(),
     };
     activeRun = run;

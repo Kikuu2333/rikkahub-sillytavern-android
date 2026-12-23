@@ -11,7 +11,7 @@ before(async () => {
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
 });
 after(() => browser.close());
-const script = (id, content, source = 'character') => ({ type: 'script', name: 'Probe', id, content, source });
+const script = (id, content, source = 'character') => ({ type: 'script', name: 'Probe', id, content, _rikkaSource: source });
 
 async function open(t, scripts, mode = '') {
     const page = await browser.newPage();
@@ -221,3 +221,85 @@ for (const [mode, diagnostic] of [['fail', 'read_failed'], ['race', 'rejected']]
         }
     });
 }
+
+test('R16-R18 one module execution, no log text deduplication', async t => {
+    const page = await open(t, [ordinary]);
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.created.filter(id => id === 'TH-script--plain').length, 1);
+    assert.deepEqual(f.logs.filter(s => ['single', 'same'].includes(s)), ['single', 'same', 'same']);
+    for (const tag of ['predefine-ok', 'module-start']) assert.equal(f.logs.filter(s => s.includes(tag)).length, 1);
+    await page.evaluate(() => {
+        const child = document.getElementById('TH-script--plain').contentWindow;
+        const send = window.__rikkaLog;
+        child.dispatchEvent(new child.ErrorEvent('error', {message: 'synthetic'}));
+        window.__rikkaLog = undefined;
+        child.console.log('fallback-channel');
+        window.__rikkaLog = send;
+    });
+    await page.waitForFunction(() => fixture.logs.includes('fallback-channel'));
+    assert.deepEqual(await page.evaluate(() => fixture.logs.filter(s => s.includes('synthetic') ||
+        s === 'fallback-channel')), ['[TH-script] error: synthetic', 'fallback-channel']);
+});
+
+const counter = script('counter', `
+    const f = parent.fixture;
+    const hit = key => f.counts[key] = (f.counts[key] || 0) + 1;
+    hit('top');
+    const id = getScriptId();
+    if (id !== TavernHelper._bind._getScriptId()) throw Error('wrong id');
+    replaceScriptButtons([{ name: 'add', visible: true }]);
+    hit('button');
+    eventOn(getButtonEvent('add'), () => hit('click'));
+    hit('listener');
+    f.saved = { write: replaceVariables, replace: TavernHelper._bind._replaceScriptButtons };
+    $(window).on('pagehide', () => hit('unload'));
+`);
+
+test('R19-R21/R23 redraw, explicit reload, disable and switch dispose once', async t => {
+    const page = await open(t, [counter]);
+    const result = await page.evaluate(async () => {
+        const f = fixture;
+        const click = () => __rikkaFireScriptButton(f.generation, 'counter', 'add');
+        const snapshot = () => [f.created.filter(id => id === 'TH-script--counter').length,
+            f.counts.top, f.counts.listener, f.counts.button, f.counts.click, f.counts.unload || 0];
+        for (let i = 0; i < 3; i++) {
+            await __rikkaEmit('active_conversation_changed', { conversation_id: f.chat }, f.generation);
+            await SillyTavern.getContext().reloadCurrentChat();
+        }
+        const first = click();
+        const a = snapshot();
+        const stale = f.saved;
+        await __rikkaMvuReload(f.generation);
+        const second = click();
+        const b = snapshot();
+        f.scripts[0].enabled = false;
+        f.chat = 'B';
+        f.generation = '2';
+        await __rikkaEmit('active_conversation_changed', { conversation_id: f.chat }, f.generation);
+        stale.replace([{ name: 'stale' }]);
+        let denied = false;
+        try { await stale.write({ stale: true }, { type: 'message', message_id: 0 }); } catch { denied = true; }
+        const gone = !f.buttons.some(row => row.scriptId === 'counter') && !click() &&
+            !document.querySelector('div[data-script-id="counter"]');
+        const disposed = f.logs.filter(s => s.includes('script_unmount') && s.includes('id=counter'));
+        return [first, a, second, b, snapshot(), denied, gone, disposed];
+    });
+    assert.deepEqual(result.slice(0,7), [true, [1,1,1,1,1,0], true, [2,2,2,2,2,1], [2,2,2,2,2,2], true, true]);
+    assert.equal(result[7].length, 2);
+    assert.match(result[7][0], /generation=1.*reason=reload/);
+    assert.match(result[7][1], /generation=1.*reason=switch/);
+});
+
+test('R22 resolve enabled IDs before mounting and keep distinct same-name scripts', async t => {
+    const mark = (source, id = 'dup') => script(id, 'parent.fixture.trace.push(' + JSON.stringify(source) + ')', source);
+    const page = await open(t, [mark('global'), mark('character'), mark('preset'),
+        mark('global', 'g'), mark('character', 'c'), { ...mark('off'), enabled: false }]);
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.created.filter(id => id === 'TH-script--dup').length, 1);
+    assert.deepEqual(f.trace.filter(s => ['global','character','preset','off'].includes(s)).sort(),
+        ['character','global','preset']);
+    const conflicts = f.logs.filter(s => s.includes('script_conflict'));
+    assert.equal(conflicts.length, 2);
+    assert.match(conflicts[0], /id=dup.*global.*character/);
+    assert.match(conflicts[1], /id=dup.*character.*preset/);
+});

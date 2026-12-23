@@ -19,6 +19,10 @@ export function resetButtons(nextGeneration) {
     _notify();
 }
 
+export function removeScriptButtons(scriptId) {
+    if (_store.delete(scriptId)) _notify();
+}
+
 function _ensure(scriptId, scriptName) {
     let entry = _store.get(scriptId);
     if (!entry) {
