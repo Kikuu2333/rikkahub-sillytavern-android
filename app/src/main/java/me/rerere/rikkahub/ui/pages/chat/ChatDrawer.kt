@@ -93,6 +93,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.model.getAssistantOf
+import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.enabledPresetGroups
 import me.rerere.rikkahub.data.st.runtime.enabledScriptNames
 import me.rerere.rikkahub.utils.l10n
@@ -191,6 +192,34 @@ fun ChatDrawerContent(
 
     // Menu popup 状态
     var showMenuPopup by remember { mutableStateOf(false) }
+    val reportedButtons by TavernRuntimeManager.scriptButtonsFlow.collectAsStateWithLifecycle()
+    val buttons = remember(current.id, reportedButtons) {
+        reportedButtons.filter { it.chatId == current.id.toString() }
+    }
+    var showButtons by remember(current.id, buttons.isEmpty()) { mutableStateOf(false) }
+    if (showButtons) {
+        AlertDialog(
+            onDismissRequest = { showButtons = false },
+            title = { Text(l10n("脚本按钮", "Script buttons")) },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 400.dp)) {
+                    items(buttons.size) { index ->
+                        val button = buttons[index]
+                        DropdownMenuItem(
+                            text = { Text("${button.scriptName} · ${button.name}") },
+                            onClick = {
+                                showButtons = false
+                                TavernRuntimeManager.fireScriptButton(button)
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showButtons = false }) { Text(l10n("关闭", "Close")) }
+            },
+        )
+    }
     var showVariables by remember(current.id) { mutableStateOf(false) }
     if (showVariables) {
         val scopes = remember(settings, current.assistantId, current.config, current.modeInjectionIds) {
@@ -520,6 +549,16 @@ fun ChatDrawerContent(
                                 }
                             }
                         )
+                        if (buttons.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text(l10n("脚本按钮", "Script buttons")) },
+                                leadingIcon = { Icon(HugeIcons.Code, null) },
+                                onClick = {
+                                    showMenuPopup = false
+                                    showButtons = true
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(l10n("查看变量", "View variables")) },
                             leadingIcon = { Icon(HugeIcons.Search01, null) },

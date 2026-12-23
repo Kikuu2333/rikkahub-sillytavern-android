@@ -11,10 +11,13 @@ module.exports = async page => {
         const before = counter();
         const [button] = initial;
         if (!button) throw Error(JSON.stringify(window.reported));
-        await __rikkaButtonHub.fire(button.scriptId,button.name);
+        const command = window.commands?.[window.reported.indexOf(button)];
+        const click = () => command ? Function('return '+command)() : __rikkaButtonHub.fire(button.scriptId,button.name);
+        const clicked = await click();
         const after = counter();
         frame.updateScriptButtonsWith(items => items.map(b => ({...b,visible:false})));
         const hidden = buttons();
+        const rejected = command && !click() && counter() === after;
         frame.replaceScriptButtons([]);
         const removed = buttons();
         frame.appendInexistentScriptButtons([{name:button.name}]);
@@ -24,9 +27,18 @@ module.exports = async page => {
         RikkaBridge.getRuntimeGeneration = () => '2';
         RikkaBridge.getActiveConversationId = () => 'other';
         await window.__rikkaEmit('active_conversation_changed',{conversation_id:'other'},'2');
-        return {initial,visible,before,after,hidden,removed,disabled,switched:buttons()};
+        const stale = command && !click();
+        const ignored = command && rpc('buttons', JSON.stringify([JSON.stringify(initial),'2']));
+        return {initial,visible,before,after,hidden,removed,disabled,switched:buttons(),clicked,rejected,stale,ignored};
     });
     console.log(JSON.stringify(result));
+    if (!process.argv.includes('--before-buttons')) {
+        assert.equal(result.initial[0].scriptName,'HD-4E');
+        assert.equal(result.clicked,true);
+        assert.equal(result.rejected,true);
+        assert.equal(result.stale,true);
+        assert.equal(result.ignored,'[]');
+    }
     assert.equal(result.initial.length,1);
     assert.equal(result.after-result.before,1);
     assert.deepEqual(result.hidden,[]);

@@ -3403,6 +3403,7 @@ function buildScriptIframeHtml(script) {
         function wrapButton(fnName) {
             return function () {
                 var args = Array.prototype.slice.call(arguments);
+                if (!window.frameElement?.isConnected || window.frameElement.__rikkaDisposed) return;
                 var hub = p.__rikkaButtonHub;
                 if (!hub || typeof hub[fnName] !== 'function') return undefined;
                 return hub[fnName].apply(null, [sid, sname].concat(args));
@@ -4167,6 +4168,12 @@ function isCurrent(run) {
     return hasCurrentBinding(run) && !run.controller.signal.aborted;
 }
 
+window.__rikkaFireScriptButton = (generation, scriptId, name) => {
+    const run = activeRun;
+    return !!run && run.generation === generation && isCurrent(run) &&
+        run.id === callBridge('getActiveConversationId') && shimButton.fireButton(scriptId, name);
+};
+
 function releaseChat() {
     if (!activeRun) return;
     const previous = activeRun;
@@ -4181,6 +4188,7 @@ function disposeChatFrames(run) {
     run.controller.abort();
     for (const frame of scriptIframes.values()) teardownScriptIframe(frame);
     scriptIframes.clear();
+    shimButton.resetButtons(run.generation);
     teardownScriptIframe(mvuIframe);
     mvuIframe = null;
     mvuReady = false;
@@ -4475,6 +4483,7 @@ function bindChat(reload = false, retry = false) {
         controller: new AbortController(), publishers: new Set(), mvuWaiters: new Set(),
     };
     activeRun = run;
+    shimButton.resetButtons(generation);
     window.__rikkaOpenEvents?.(run);
     window.__rikkaResetMessageApi?.(run);
     if (!reload && !retry) void eventSource.emit('active_conversation_changed', { conversation_id: run.id });

@@ -11,6 +11,13 @@ import { deepClone } from './clone-util.js';
 
 /** scriptId -> { scriptName, buttons: [{name, visible}], events: Map<name, eventName> } */
 const _store = new Map();
+let generation = '';
+
+export function resetButtons(nextGeneration) {
+    _store.clear();
+    generation = nextGeneration;
+    _notify();
+}
 
 function _ensure(scriptId, scriptName) {
     let entry = _store.get(scriptId);
@@ -18,6 +25,7 @@ function _ensure(scriptId, scriptName) {
         entry = { scriptName: String(scriptName || scriptId), buttons: [], events: new Map() };
         _store.set(scriptId, entry);
     }
+    if (scriptName) entry.scriptName = String(scriptName);
     return entry;
 }
 
@@ -83,11 +91,12 @@ export function listButtons(scriptId) {
 }
 
 export function buttonEvent(scriptId, name) {
-    const entry = _ensure(scriptId, String(scriptId));
+    const entry = _ensure(scriptId);
     return _eventNameOf(scriptId, entry, String(name));
 }
 
 export function fireButton(scriptId, name) {
+    if (!_store.get(scriptId)?.buttons.some(b => b.visible && b.name === name)) return false;
     // [batch17] 点击链路埋点：主页面里到底认不认得这个 scriptId
     try {
         if (window.RikkaBridge && RikkaBridge.log) {
@@ -125,7 +134,7 @@ function _notify() {
     try {
         const payload = JSON.stringify(allEnabledButtons());
         if (window.RikkaBridge && typeof window.RikkaBridge.onScriptButtons === 'function') {
-            window.RikkaBridge.onScriptButtons(payload);
+            window.RikkaBridge.onScriptButtons(payload, generation);
         }
     } catch (e) { /* noop */ }
     try { _renderLegacy(); } catch (e) { /* noop */ }

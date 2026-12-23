@@ -90,6 +90,12 @@ object TavernBrowserFixture {
             val payload = request[1].jsonPrimitive.content
             val result = when (request[0].jsonPrimitive.content) {
                 "chat" -> inbox.chat
+                "buttons" -> {
+                    val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }
+                    val owner = RuntimeBinding(inbox.chat, null, 1)
+                    val buttons = parseScriptButtons(parts[0], parts[1], owner)
+                    org.json.JSONArray(buttons.map { it.command() }).toString()
+                }
                 "open" -> inbox.open()
                 "settingsOpen" -> { settings.navigate(true); settings.key }
                 "settingsClose" -> { settings.close(payload); "true" }

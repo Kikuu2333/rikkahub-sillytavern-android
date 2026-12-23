@@ -40,7 +40,7 @@ async function run(page, jvm) {
         return route.fulfill({ path: file, contentType: file.endsWith('+esm') ? 'application/javascript' : undefined });
     });
     await page.addInitScript(({before,card}) => {
-        if (window !== window.top) return;
+        if (card && window !== window.top) return;
         window.rpc = (method, payload = '') => {
             const req = new XMLHttpRequest();
             req.open('POST', '/fixture', false);
@@ -68,7 +68,10 @@ async function run(page, jvm) {
         if (card) {
             window.testCard = card;
             RikkaBridge.getTavernScriptsJson = () => JSON.stringify(card.data.extensions);
-            RikkaBridge.onScriptButtons = json => { window.reported = JSON.parse(json); };
+            RikkaBridge.onScriptButtons = (json, generation) => {
+                window.reported = JSON.parse(json);
+                if (generation) window.commands = JSON.parse(rpc('buttons', JSON.stringify([json,generation])));
+            };
         }
     }, {before, card:process.argv.includes('--buttons') ? require('./hd4e/button-card.json') : null});
     if (process.argv.includes('--f07-settings')) return require('./f07/browser.cjs').settings(page);

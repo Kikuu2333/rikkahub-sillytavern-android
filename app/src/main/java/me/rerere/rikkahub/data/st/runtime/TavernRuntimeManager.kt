@@ -72,14 +72,6 @@ import org.json.JSONObject
  */
 /** `/js` 脚本执行结果（UI 可观察）。 */
 data class JsResult(val ok: Boolean, val text: String, val seq: Long)
-/** 脚本按钮（JSR 语义）：由运行时 JS 经 RikkaBridge.onScriptButtons 上报。 */
-data class TavernScriptButton(
-    val scriptId: String,
-    val scriptName: String,
-    val name: String,
-    val event: String = "",
-)
-
 /** 第三方扩展或卡脚本通过 `registerFunctionTool` 注册的 LLM 函数工具描述。 */
 data class JsFunctionToolSpec(
     val name: String,
@@ -583,6 +575,7 @@ object TavernRuntimeManager {
                         TavernEvents.host = null
                         webView = null
                         pageReady = false
+                        scriptButtonsFlow.value = emptyList()
                         isMvuActive = false
                         _isBootReadyFlow.value = false
                         runCatching {
@@ -1475,6 +1468,7 @@ object TavernRuntimeManager {
         webviewCreateAtMs = System.currentTimeMillis()
         _isBootReadyFlow.value = false
         pageReady = false
+        scriptButtonsFlow.value = emptyList()
         isMvuActive = false
         val wv = WebView(context)
         // [P1-2] 离屏主运行时 WebView 永不需要输入焦点，禁止其抢夺软键盘焦点
@@ -1539,6 +1533,7 @@ object TavernRuntimeManager {
                         TavernEvents.host = null
                         webView = null
                         pageReady = false
+                        scriptButtonsFlow.value = emptyList()
                         isMvuActive = false
                         _isBootReadyFlow.value = false
                     }
@@ -2145,11 +2140,17 @@ object TavernRuntimeManager {
         postBound(snapshot, "window.__rikkaMvuReload && window.__rikkaMvuReload('${snapshot.generation}');")
     }
 
-    /** 脚本按钮点击派发（UI → JS）：经 __rikkaButtonHub.fire 触发脚本侧按钮事件。 */
+    /** Only the main runtime that reported this button can receive the click. */
     fun fireScriptButton(button: TavernScriptButton) {
-        val sid = JSONObject.quote(button.scriptId)
-        val name = JSONObject.quote(button.name)
-        broadcast("window.__rikkaButtonHub && window.__rikkaButtonHub.fire && window.__rikkaButtonHub.fire($sid, $name);")
+        val view = webView ?: return
+        val owner = binding
+        mainHandler.post {
+            if (pageReady && owner.accepts(binding, view, webView) && owner.chatId == button.chatId &&
+                owner.generation == button.generation && button in scriptButtonsFlow.value
+            ) {
+                view.evaluateJavascript(button.command(), null)
+            }
+        }
     }
 
     /**
@@ -2260,6 +2261,7 @@ object TavernRuntimeManager {
         if (old === next) return
         me.rerere.rikkahub.ui.components.richtext.PanelSessions.invalidate()
         binding = next
+        scriptButtonsFlow.value = emptyList()
         bindEventInbox(next)
         isMvuActive = false
         postEvent(
@@ -3050,6 +3052,7 @@ object TavernRuntimeManager {
         private val settingsDocument = SettingsVariableDocument()
 
         internal fun navigation(url: String) {
+            if (host != null && host === webView && !panel) scriptButtonsFlow.value = emptyList()
             settingsDocument.navigate(!panel && url.substringBefore('?').substringBefore('#') ==
                 BASE_URL + "extension-settings.html")
         }
@@ -3593,25 +3596,19 @@ object TavernRuntimeManager {
         }
         /** 脚本按钮上报（JSR 语义）：JS 侧按钮集/可见性变更时推送。 */
         @JavascriptInterface
-        fun onScriptButtons(json: String) {
+        fun onScriptButtons(json: String, generation: String) {
+            val view = host ?: return
+            val owner = binding
+            if (panel || view !== webView || settingsDocument.settings ||
+                generation != owner.generation.toString() || owner.chatId == null
+            ) return
             try {
-                val arr = org.json.JSONArray(json)
-                val list = ArrayList<TavernScriptButton>(arr.length())
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val name = obj.optString("name", "")
-                    if (name.isEmpty()) continue
-                    list.add(
-                        TavernScriptButton(
-                            scriptId = obj.optString("scriptId", ""),
-                            scriptName = obj.optString("scriptName", ""),
-                            name = name,
-                            event = obj.optString("event", ""),
-                        )
-                    )
+                val buttons = parseScriptButtons(json, generation, owner)
+                mainHandler.post {
+                    if (owner.accepts(binding, view, webView) && !settingsDocument.settings) {
+                        scriptButtonsFlow.value = buttons
+                    }
                 }
-                scriptButtonsFlow.value = list
-                appendLog("debug", "[buttons] onScriptButtons ok: n=${list.size} [${list.joinToString(",") { it.scriptId + ":" + it.name }}]")
             } catch (e: Exception) {
                 appendLog("error", "[buttons] onScriptButtons parse failed: ${e.message}")
             }
