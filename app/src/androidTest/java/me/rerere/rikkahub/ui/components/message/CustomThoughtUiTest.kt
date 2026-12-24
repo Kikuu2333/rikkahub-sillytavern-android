@@ -54,7 +54,7 @@ class CustomThoughtUiTest {
             MaterialTheme {
                 CompositionLocalProvider(LocalSettings provides Settings(displaySetting = display.value)) {
                     Column(Modifier.size(360.dp, 640.dp).verticalScroll(rememberScrollState())) {
-                        MessagePartsBlock(assistant = null, messageDepth = 0, role = MessageRole.ASSISTANT,
+                        MessagePartsBlock(assistant = null, messageDepth = 0, regexChatRow = true, role = MessageRole.ASSISTANT,
                             model = null, parts = parts, annotations = emptyList(), loading = false, renderCards = false)
                     }
                 }
