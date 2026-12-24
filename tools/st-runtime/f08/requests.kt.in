@@ -35,6 +35,8 @@ fun main(args:Array<String>) = runBlocking {
     SettingsStore.fixture=SettingsStore(Settings())
     val bodies=LinkedBlockingQueue<String>()
     val server=HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+    // Only the loopback OpenAI fixture uses this wire terminator.
+    val endGate = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch?>()
     val response=java.util.concurrent.atomic.AtomicReference("A")
     server.createContext("/chat/completions") { exchange ->
         val request=exchange.requestBody.bufferedReader().readText()
@@ -51,7 +53,18 @@ fun main(args:Array<String>) = runBlocking {
             """{"choices":[{"message":{"role":"assistant","content":${JsonPrimitive(reply)}}}]}""".toByteArray()
         }
         exchange.sendResponseHeaders(200,bytes.size.toLong())
-        exchange.responseBody.use { it.write(bytes) }
+        exchange.responseBody.use {
+            val gate = if (stream) endGate.getAndSet(null) else null
+            if (gate == null) it.write(bytes) else {
+                val n = bytes.size - "data: [DONE]\n\n".length
+                it.write(bytes, 0, n)
+                it.flush()
+                check(gate.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                runCatching { it.write(bytes, n, bytes.size - n) }.onFailure { error ->
+                    if (error !is java.io.IOException) throw error
+                }
+            }
+        }
     }
     server.start()
     val client=OkHttpClient.Builder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()

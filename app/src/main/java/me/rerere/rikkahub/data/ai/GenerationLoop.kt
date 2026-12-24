@@ -150,6 +150,7 @@ class GenerationLoop(
         // 后台生成（主动消息）：没有界面等用户回答，HITL 工具不挂起而是直接判为拒绝
         headless: Boolean = false,
         macroOriginals: Map<Uuid, MacroSource> = emptyMap(),
+        onStepFinished: (List<UIMessage>) -> Unit = {},
         onFinalReply: (UIMessage) -> Unit = {},
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
@@ -474,6 +475,7 @@ class GenerationLoop(
                     conversationId = conversationId,
                     workspaceCwd = workspaceCwd,
                 )
+                currentCoroutineContext().ensureActive()
                 messages = messages.onGenerationFinish(
                     previousOutput = previous,
                     conversationModeInjectionIds = conversationModeInjectionIds,
@@ -489,6 +491,8 @@ class GenerationLoop(
                     finishedAt = Clock.System.now()
                         .toLocalDateTime(TimeZone.currentSystemDefault())
                 )
+                // Record the completed step before flowOn can discard an in-flight emission.
+                onStepFinished(messages)
                 emit(GenerationChunk.Messages(messages))
 
                 var toolCalls = messages.last().getTools().filter { !it.isExecuted }

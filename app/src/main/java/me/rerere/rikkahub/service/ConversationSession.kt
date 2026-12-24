@@ -213,6 +213,19 @@ class ConversationSession(
         }
     }
 
+    // Called only after the flow producer and collector have stopped. Never replay
+    // history, run transformations again, or synthesize a successful generation event.
+    internal suspend fun recoverFinishedStep(
+        targets: GenerationMessageTargets,
+        owner: Job? = getJob(),
+    ): Boolean = saveMutex.withLock {
+        synchronized(this) {
+            if (rescuing || !contentTrusted || owner !== getJob()) return@synchronized false
+            val restored = targets.recover(state.value) ?: return@synchronized false
+            publishSavedConversation(restored, allowShrink = false)
+        }
+    }
+
     // Guard the interval between the final validation inside Room and publication. A bridge
     // write to a disappearing UUID must not be accepted and subsequently acknowledged as saved.
     private var committing: NativeEdit? = null
@@ -418,10 +431,44 @@ internal class GenerationMessageTargets(initial: Conversation) {
     private val slots = initial.messageNodes.map { it.id }.toMutableList()
     private val known = initial.messageNodes.flatMap { it.messages }.mapTo(mutableSetOf()) { it.id }
 
-    fun merge(latest: Conversation, chunk: List<UIMessage>): Conversation {
+    private val source = initial.id
+    private val epoch = initial.rescueEpoch
+    private val history = initial.messageEpoch
+    private val pendingStep = java.util.concurrent.atomic.AtomicReference<List<UIMessage>?>()
+    private var accepted: UIMessage? = null
+    private var acceptedFinish = false
+
+    fun needsFlush(live: Conversation): Boolean {
+        val last = accepted ?: return false
+        return acceptedFinish && live.id == source && live.rescueEpoch == epoch &&
+            live.messageNodes.any { node -> node.messages.any { it.id == last.id && it.parts == last.parts } }
+    }
+
+    // Producer records completion, collector acknowledges by list identity. A later tool step contains
+    // all earlier completed parts, so there is at most one outstanding snapshot.
+    fun finishedStep(messages: List<UIMessage>) { pendingStep.set(messages) }
+
+    fun recover(live: Conversation): Conversation? {
+        val step = pendingStep.get() ?: return null
+        if (live.id != source || live.rescueEpoch != epoch) return null
+        val tail = step.last()
+        val last = accepted
+        if (last?.id == tail.id) {
+            val target = slots.getOrNull(step.lastIndex) ?: return null
+            val branch = live.messageNodes.firstOrNull { it.id == target }?.messages?.firstOrNull { it.id == last.id }
+            if (branch?.parts != last.parts) return null
+        } else if (live.messageEpoch != history || live.messageNodes.map { it.id } != slots) return null
+        return merge(live, step, tailOnly = true)
+    }
+
+    fun merge(latest: Conversation, chunk: List<UIMessage>): Conversation =
+        merge(latest, chunk, tailOnly = false)
+
+    private fun merge(latest: Conversation, chunk: List<UIMessage>, tailOnly: Boolean): Conversation {
         val nodes = latest.messageNodes.toMutableList()
         val positions by lazy { nodes.indices.associateBy { nodes[it].id } }
         chunk.forEachIndexed { slot, incoming ->
+            if (tailOnly && slot != chunk.lastIndex) return@forEachIndexed
             val newBranch = known.add(incoming.id)
             if (slot == slots.size) {
                 val node = MessageNode(messages = listOf(incoming))
@@ -448,6 +495,8 @@ internal class GenerationMessageTargets(initial: Conversation) {
                 nodes[index] = node.copy(messages = node.messages + incoming, selectIndex = node.messages.size)
             }
         }
+        accepted = chunk.lastOrNull()
+        acceptedFinish = pendingStep.compareAndSet(chunk, null)
         return latest.copy(messageNodes = nodes)
     }
 }

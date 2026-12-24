@@ -1650,6 +1650,7 @@ class ChatService(
                 } else null
 
                 val targets = GenerationMessageTargets(conversation)
+                val generationOwner = session.getJob()
                 generationLoop.generateText(
                     conversationId = conversationId,
                     settings = settings,
@@ -1659,6 +1660,7 @@ class ChatService(
                     generationHooks = events.hooks,
                     dynamicPrompts = snapshot,
                     onFinalReply = events::terminal,
+                    onStepFinished = targets::finishedStep,
                     messages = generationMessages,
                     assistant = assistant,
                     maxSteps = assistant.totalStepsLimit,
@@ -1676,7 +1678,15 @@ class ChatService(
                         model = model,
                         useExternalWebSearch = useExternalWebSearch,
                     ),
-                ).onCompletion {
+                ).onCompletion { cause ->
+                    if (cause is CancellationException) withContext(NonCancellable) {
+                        if (sessionManager.get(conversationId) === session) {
+                            session.recoverFinishedStep(targets, generationOwner)
+                            if (session.getJob() === generationOwner && targets.needsFlush(session.state.value)) {
+                                saveLatestConversation(conversationId)
+                            }
+                        }
+                    }
                     // 取消前台服务；通知由 ChatNotificationManager 通过 AppEventBus 消费
                     fgJob?.cancel()
                     stopGenerationForeground()

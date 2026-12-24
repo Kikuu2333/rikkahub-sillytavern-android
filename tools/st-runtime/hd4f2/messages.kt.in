@@ -14,6 +14,11 @@ fun main() = runBlocking {
     session.getJob()!!.cancelAndJoin()
     check(insertion.isCancelled && writes == 0 && session.state.value.currentMessages == listOf(greeting))
     println("M02 old trigger cancelled the pending job, writes=$writes")
+    val client = OkHttpClient()
+    val provider = Recording(ChatCompletionsAPI(client, KeyRoulette.default()))
+    val loop = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
+        PluginToolProvider(), UsageRecorder())
+    val settings = Settings(listOf(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1", apiKey="fixture")))
     val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     for (outcome in listOf("failed", "expired", "sql", "committed")) {
         val inbox = TavernInbox(key.toString()) {}
@@ -51,18 +56,26 @@ fun main() = runBlocking {
         if (outcome == "committed") {
             session.startCommand(worker) {
                 check(session.state.value.messageNodes == listOf(node,user) && writes == 1)
+                val event=Json.parseToJsonElement(inbox.take(token)).jsonObject
+                check(event["name"]==JsonPrimitive("message_sent") && event["branch"]==JsonPrimitive(user.currentMessage.id.toString()))
+                check(inbox.take(token)=="null")
+                val targets=me.rerere.rikkahub.service.GenerationMessageTargets(session.state.value)
+                loop.generateText(settings=settings, model=Model(modelId="probe"), messages=session.state.value.currentMessages,
+                    assistant=Assistant(actor,false), conversationId=key).filterIsInstance<GenerationChunk.Messages>().collect {
+                    session.publishChunk(targets,it.messages)
+                }
+                check(provider.calls.single().messages.last().toText()=="choice")
+                check(session.state.value.currentMessages.map { it.toText() } == listOf(greeting.toText(),"choice","ok"))
             }.await()
-        } else check(session.state.value == chat && writes == 0)
+        } else {
+            check(session.state.value == chat && writes == 0 && provider.calls.isEmpty())
+            check(inbox.take(token)=="null")
+        }
         println("M02-M05 outcome=$outcome writes=$writes")
         inbox.close()
     }
     worker.cancel()
     TavernEvents.host = null
-    val client = OkHttpClient()
-    val provider = Recording(ChatCompletionsAPI(client, KeyRoulette.default()))
-    val loop = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(), ConversationRepository(),
-        PluginToolProvider(), UsageRecorder())
-    val settings = Settings(listOf(ProviderSetting.OpenAI(baseUrl="http://127.0.0.1", apiKey="fixture")))
     for (stream in listOf(false, true)) for (kind in listOf("NORMAL","CONTINUE","REGENERATE","SWIPE")) {
         provider.calls.clear()
         provider.scenario = "retry"
@@ -95,5 +108,28 @@ fun main() = runBlocking {
     check(result.messageNodes.last().messages == original.messageNodes.last().messages + branch)
     check(result.currentMessages.last() == branch)
     println("M08 target slot preserved")
+    // M10. Round-trip the actual serialized node including both swipe UUIDs and their MVU data.
+    val serialized = Json.encodeToString(me.rerere.rikkahub.data.model.MessageNode.serializer(), node.copy(selectIndex=1))
+    val reopened = Json.decodeFromString(me.rerere.rikkahub.data.model.MessageNode.serializer(), serialized)
+    check(reopened.currentMessage == alternate && reopened.copy(selectIndex=0)==node)
+    val pending = greeting.copy(pendingGreetingNode=node.id)
+    val staged = chat.copy(messageNodes=listOf(node.copy(messages=listOf(pending))))
+    val fresh = me.rerere.rikkahub.service.ConversationSession(key, staged, this, {})
+    fresh.updateConversation(staged.copy(messageNodes=listOf(node.copy(messages=listOf(pending,alternate)))))
+    check(fresh.state.value.messageNodes.single()==node)
+    println("M10 greeting materialized, swipe JSON round trip OK")
+
+    val preview = UIMessage.assistant("partial")
+    val tracking = me.rerere.rikkahub.service.GenerationMessageTargets(chat)
+    val withPreview = tracking.merge(chat,listOf(greeting,preview))
+    tracking.finishedStep(listOf(greeting,preview.copy(parts=listOf(UIMessagePart.Text("final")))))
+    check(tracking.recover(chat)==null)
+    val manual = withPreview.messageNodes.last().copy(messages=listOf(preview.copy(parts=listOf(UIMessagePart.Text("edited")))))
+    check(tracking.recover(withPreview.copy(messageNodes=listOf(node,manual)))==null)
+    val changed = withPreview.messageNodes.last().copy(messages=listOf(preview.copy(mvuRevision=8,mvuData="updated")))
+    val recovered = tracking.recover(withPreview.copy(messageNodes=listOf(node,changed)))!!
+    check(recovered.currentMessages.last().let { it.toText()=="final" && it.mvuRevision==8L && it.mvuData=="updated" })
+    check(tracking.recover(recovered)==null)
+    println("V04 deleted, edited and newer variable revisions protected")
     Unit
 }

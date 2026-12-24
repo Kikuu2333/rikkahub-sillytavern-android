@@ -1,0 +1,36 @@
+package fixture
+
+import kotlinx.coroutines.*
+import me.rerere.rikkahub.data.ai.GenerationChunk
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore as vars
+
+// Installed only in the standalone compiler's copies, never in app code.
+object FinishProbe {
+    data class Snapshot(val text:String, val value:String?, val version:Long)
+    var chat = ""
+    var field = ""
+    var cancelAt = ""
+    var entered = false
+    var returned = false
+    var writes = 0
+    private var producer: Job? = null
+    private val frames = java.util.IdentityHashMap<GenerationChunk.Messages,Snapshot>()
+
+    @Synchronized fun observe(chunk:GenerationChunk.Messages) {
+        if (field.isNotEmpty()) frames[chunk] = Snapshot(chunk.messages.last().toText(), vars.macroGet(chat,field), vars.mutationVersion)
+    }
+    @Synchronized fun take(chunk:GenerationChunk.Messages) = checkNotNull(frames.remove(chunk))
+    suspend fun beforeFinish() {
+        producer = currentCoroutineContext().job
+        if (cancelAt == "V02") producer!!.cancel()
+    }
+    fun write() {
+        if (cancelAt.isEmpty() || !entered) return
+        writes++
+        if (cancelAt == "V03" && writes == 1) producer!!.cancel()
+    }
+    fun afterFinish() {
+        returned = true
+        if (cancelAt == "V04") producer!!.cancel()
+    }
+}

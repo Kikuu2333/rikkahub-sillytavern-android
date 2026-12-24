@@ -106,6 +106,21 @@ import me.rerere.ai.provider.*''').replace('class Assistant(','''class Assistant
         put(path.name,read(path))
     put('Preset.kt',read(data/'st/preset/StPresetBundleCompat.kt'))
 if '--f10' in sys.argv:
+    if '--hd4c-native' not in sys.argv:
+        put('ConversationSession.kt',read(root/'service/ConversationSession.kt'))
+        put('FinishProbe.kt',read(here.parent/'hd4f2/finish.kt.in'))
+        def tap(name, anchor, replacement):
+            code=read(out/name)
+            assert code.count(anchor)==1,anchor
+            put(name,code.replace(anchor,replacement))
+        tap('GenerationLoop.kt',') : GenerationChunk\n}',') : GenerationChunk { init { fixture.FinishProbe.observe(this) } }\n}')
+        anchor='                messages = messages.onGenerationFinish('
+        before='                currentCoroutineContext().ensureActive()\n'+anchor
+        if before not in read(out/'GenerationLoop.kt'): before=anchor
+        tap('GenerationLoop.kt',before,'                fixture.FinishProbe.beforeFinish()\n'+before.replace(anchor,'                fixture.FinishProbe.entered=true\n'+anchor))
+        anchor='                messages = messages.slice(0 until messages.lastIndex) + messages.last().copy(\n                    finishedAt'
+        tap('GenerationLoop.kt',anchor,'                fixture.FinishProbe.afterFinish()\n'+anchor)
+        tap('STTavernVariableStore.kt','        mutationVersion++','        mutationVersion++\n        fixture.FinishProbe.write()')
     pipeline=read(d/'candidate.kt.in').split('        fun display')[0]+read(here.parent/'f10/hook.kt.in')+read(here.parent/'f10/lifecycle.kt.in')
     revision=read(here.parent/'f10/revision.kt.in').replace('        val native =',read(here.parent/'hd4e/replacement.kt.in')+'        val native =')
     pipeline=pipeline.split('        // JVM side')[0]+revision.split('        if (original) return')[0]+'        return@runBlocking' if '--hd4c-native' in sys.argv else pipeline.replace(

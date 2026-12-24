@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -201,6 +203,8 @@ suspend fun List<UIMessage>.onGenerationFinish(
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
+            // Earlier transforms (e.g. image storage) can suspend before the writing transformer.
+            currentCoroutineContext().ensureActive()
             transformer.onGenerationFinish(ctx, acc)
         } else {
             acc
