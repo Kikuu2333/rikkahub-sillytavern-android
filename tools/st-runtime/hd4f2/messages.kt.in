@@ -131,5 +131,71 @@ fun main() = runBlocking {
     check(recovered.currentMessages.last().let { it.toText()=="final" && it.mvuRevision==8L && it.mvuData=="updated" })
     check(tracking.recover(recovered)==null)
     println("V04 deleted, edited and newer variable revisions protected")
+    // The registered successor is live but must not read the predecessor's preview.
+    val lost = mutableListOf<String>()
+    for (mode in listOf("stop", "regenerate", "continue", "deleted", "edited", "rescued", "newer")) {
+        val live = me.rerere.rikkahub.service.ConversationSession(key,withPreview,this,{})
+        live.acquire()
+        val slots = me.rerere.rikkahub.service.GenerationMessageTargets(withPreview)
+        val registered = CompletableDeferred<Unit>()
+        val deliver = CompletableDeferred<Unit>()
+        val ready = CompletableDeferred<Unit>()
+        var recovered = false
+        val a = launch(start=CoroutineStart.LAZY) {
+            slots.merge(withPreview,listOf(greeting,preview))
+            slots.finishedStep(listOf(greeting,preview.copy(parts=listOf(UIMessagePart.Text("final")))))
+            registered.complete(Unit)
+            val owner = coroutineContext.job
+            try { awaitCancellation() } finally {
+                withContext(NonCancellable) {
+                    deliver.await()
+                    recovered = live.recoverFinishedStep(slots,owner)
+                }
+            }
+        }
+        live.setJob(a)
+        registered.await()
+        var b: Job? = null
+        when(mode) {
+            "stop" -> live.cancelJobs()
+            "newer" -> {
+                b = launch(start=CoroutineStart.LAZY) {
+                    live.updateConversation(withPreview.copy(messageNodes=listOf(node,manual)))
+                    ready.complete(Unit)
+                    a.join()
+                }
+                live.setJob(b)
+                ready.await()
+            }
+            else -> {
+                live.replaceGeneration({ block ->
+                    launch(start=CoroutineStart.LAZY) { ready.complete(Unit); block() }.also { b=it }
+                }) {
+                    if (mode in listOf("regenerate","continue") && live.state.value.currentMessages.last().toText()!="final") lost.add(mode)
+                }
+                ready.await()
+                check(live.getJob() === b && b!!.isActive)
+                when(mode) {
+                    "deleted" -> live.updateConversation(chat)
+                    "edited" -> live.updateConversation(withPreview.copy(messageNodes=listOf(node,manual)))
+                    "rescued" -> live.updateConversation(withPreview.copy(rescueEpoch=1))
+                }
+            }
+        }
+        deliver.complete(Unit)
+        a.join()
+        b?.join()
+        println("P02 $mode recovered=$recovered")
+        if (mode !in listOf("regenerate","continue")) check(recovered==(mode=="stop"))
+    }
+    val steps = me.rerere.rikkahub.service.GenerationMessageTargets(chat)
+    val done = listOf(greeting,preview)
+    steps.finishedStep(done)
+    val accepted = steps.merge(chat,done)
+    check(steps.needsFlush(accepted))
+    val tool = UIMessagePart.Tool("one","probe","{}")
+    val progress = steps.merge(accepted,listOf(greeting,preview.copy(parts=preview.parts + tool)))
+    if (!steps.needsFlush(progress)) lost.add("tool progress")
+    check(lost.isEmpty()) { "missed handoff $lost" }
     Unit
 }

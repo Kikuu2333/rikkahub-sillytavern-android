@@ -1083,17 +1083,14 @@ class ChatService(
         conversationId: Uuid,
         message: UIMessage,
         regenerateAssistantMsg: Boolean = true
-    ) = synchronized(sessionManager.getOrCreate(conversationId)) {
+    ) {
         val session = sessionManager.getOrCreate(conversationId)
-        val previousJob = session.getJob()
         val events = TavernEvents.operation(conversationId)
 
-        val job = launchGenerationJob(
-            conversationId = conversationId,
-            keepAliveInBackground = message.role == MessageRole.USER || regenerateAssistantMsg,
-        ) {
+        session.replaceGeneration({ block ->
+            launchGenerationJob(conversationId, message.role == MessageRole.USER || regenerateAssistantMsg, block)
+        }) {
             try {
-                previousJob?.join()
                 val conversation = session.state.value
 
                 if (message.role == MessageRole.USER) {
@@ -1108,7 +1105,7 @@ class ChatService(
                             "regenerateAtMessage: target message not found in conversation " +
                                 "$conversationId; aborting instead of truncating to nothing.",
                         )
-                        return@launchGenerationJob
+                        return@replaceGeneration
                     }
                     // 紧随的旧回复保留为可切换版本，新回复以分支追加而非覆盖
                     val replyNode = conversation.messageNodes.getOrNull(indexAt + 1)
@@ -1157,8 +1154,6 @@ class ChatService(
                 addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
             }
         }
-
-        session.setJob(job)
     }
 
     // ---- 处理工具调用审批 ----
@@ -1250,12 +1245,10 @@ class ChatService(
     fun continueGeneration(conversationId: Uuid, extraPrompt: String? = null) {
         val events = TavernEvents.operation(conversationId)
         val session = sessionManager.getOrCreate(conversationId)
-        val previousJob = session.getJob()
-        previousJob?.cancel()
-
-        val job = appScope.launch {
+        session.replaceGeneration({ block ->
+            appScope.launch(start = CoroutineStart.LAZY) { block() }
+        }) {
             try {
-                runCatching { previousJob?.join() }
                 finishInterruptedPendingTools(conversationId)
 
                 val settings = settingsStore.settingsFlow.first()
@@ -1266,7 +1259,7 @@ class ChatService(
                 if (nodes.lastOrNull()?.role != MessageRole.ASSISTANT) {
                     handleMessageComplete(conversationId, generationType = GenerationType.NORMAL, events = events)
                     _generationDoneFlow.emit(conversationId)
-                    return@launch
+                    return@replaceGeneration
                 }
                 val lastAssistantIndex = nodes.indexOfLast { it.role == MessageRole.ASSISTANT }
                 if (lastAssistantIndex < 0) {
@@ -1275,7 +1268,7 @@ class ChatService(
                         conversationId,
                         title = context.getString(R.string.error_title_generation),
                     )
-                    return@launch
+                    return@replaceGeneration
                 }
                 val assistant = settings.getAssistantById(conversation.assistantId)
                     ?: settings.getCurrentAssistant()
@@ -1317,7 +1310,7 @@ class ChatService(
                         generationType = GenerationType.CONTINUE,
                     )
                 }
-                if (continuation.isBlank()) return@launch
+                if (continuation.isBlank()) return@replaceGeneration
 
                 val extended = targetNode.currentMessage.copy(
                     parts = targetNode.currentMessage.parts + UIMessagePart.Text("\n\n" + continuation),
@@ -1349,7 +1342,6 @@ class ChatService(
                 addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
             }
         }
-        session.setJob(job)
     }
 
     // ---- 生成你的发言草稿（官方 /impersonate） ----
@@ -1650,7 +1642,7 @@ class ChatService(
                 } else null
 
                 val targets = GenerationMessageTargets(conversation)
-                val generationOwner = session.getJob()
+                val generationOwner = checkNotNull(currentCoroutineContext()[Job])
                 generationLoop.generateText(
                     conversationId = conversationId,
                     settings = settings,
@@ -1682,7 +1674,7 @@ class ChatService(
                     if (cause is CancellationException) withContext(NonCancellable) {
                         if (sessionManager.get(conversationId) === session) {
                             session.recoverFinishedStep(targets, generationOwner)
-                            if (session.getJob() === generationOwner && targets.needsFlush(session.state.value)) {
+                            if (session.canFinish(generationOwner) && targets.needsFlush(session.state.value)) {
                                 saveLatestConversation(conversationId)
                             }
                         }

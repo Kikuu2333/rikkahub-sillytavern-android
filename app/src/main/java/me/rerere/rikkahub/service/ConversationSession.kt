@@ -7,6 +7,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -220,7 +222,7 @@ class ConversationSession(
         owner: Job? = getJob(),
     ): Boolean = saveMutex.withLock {
         synchronized(this) {
-            if (rescuing || !contentTrusted || owner !== getJob()) return@synchronized false
+            if (!canFinish(owner)) return@synchronized false
             val restored = targets.recover(state.value) ?: return@synchronized false
             publishSavedConversation(restored, allowShrink = false)
         }
@@ -347,19 +349,47 @@ class ConversationSession(
         if (it <= 0) scheduleIdleCheck()
     }
 
+    // Only an explicitly serialized replacement lends its predecessor the right
+    // to finish. A normal setJob, cleanup, or completion revokes that grant.
+    private var draining: Job? = null
+
+    @Synchronized
+    internal fun canFinish(owner: Job?): Boolean =
+        !rescuing && contentTrusted && (owner === getJob() ||
+            (owner != null && owner === draining && getJob() != null && owner in activeJobs))
+
+    @Synchronized
+    internal fun replaceGeneration(launchLazy: (suspend () -> Unit) -> Job, block: suspend () -> Unit) {
+        val previous = getJob()
+        val next = launchLazy {
+            // A third replacement must not skip a still-draining first writer.
+            if (previous != null) withContext(NonCancellable) { previous.join() }
+            currentCoroutineContext().ensureActive()
+            block()
+        }
+        check(!next.isActive) { "Replacement must start lazily" }
+        installJob(next, cancelPrevious = true, predecessor = draining ?: previous)
+    }
+
     @Synchronized
     fun setJob(job: Job?, cancelPrevious: Boolean = true) {
+        installJob(job, cancelPrevious, predecessor = null)
+    }
+
+    private fun installJob(job: Job?, cancelPrevious: Boolean, predecessor: Job?) {
         if (rescuing && job != null) {
             job.cancel()
             return
         }
         val previous = _generationJob.value
+        draining = predecessor
         _generationJob.value = job
         if (cancelPrevious) previous?.cancel()
         if (job != null) activeJobs.add(job)
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
+                if (draining === job) draining = null
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
@@ -406,6 +436,7 @@ class ConversationSession(
     @Synchronized
     fun cleanup() {
         pendingInjections.clear()
+        draining = null
         _generationJob.value = null
         cancelJobs()
         idleCheckJob?.cancel()
@@ -495,8 +526,12 @@ internal class GenerationMessageTargets(initial: Conversation) {
                 nodes[index] = node.copy(messages = node.messages + incoming, selectIndex = node.messages.size)
             }
         }
-        accepted = chunk.lastOrNull()
-        acceptedFinish = pendingStep.compareAndSet(chunk, null)
+        // A tool-progress frame can follow a completed model step. It still
+        // contains that step and must be flushed on cancellation.
+        val tail = chunk.lastOrNull()
+        acceptedFinish = pendingStep.compareAndSet(chunk, null) ||
+            (acceptedFinish && tail?.id == accepted?.id)
+        accepted = tail
         return latest.copy(messageNodes = nodes)
     }
 }
