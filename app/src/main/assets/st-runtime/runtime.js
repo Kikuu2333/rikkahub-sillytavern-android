@@ -4655,8 +4655,13 @@ function waitForMvu(run, frames, timeout, loaders = []) {
                     return frame.isConnected && !frame.__rikkaDisposed && frame.contentWindow?.__rikkaEvaluating;
                 } catch (_e) { return false; }
             });
-            if (!pending.length && !evaluating) return expire();
-            callBridge('log', 'debug', 'mvu_module_pending generation=' + run.generation);
+            // Upstream can register synchronously but schedule initGlobals after
+            // evaluation. This is also progress, not permission to reuse an old offer.
+            const registering = loaders.some(({frame}) => frame.isConnected && !frame.__rikkaDisposed &&
+                !frame.__rikkaOffer && window.th_unique_check?.MVU变量框架?.has?.(frame.__rikkaScriptId));
+            if (!pending.length && !evaluating && !registering) return expire();
+            callBridge('log', 'debug', 'mvu_module_pending generation=' + run.generation +
+                ' static=' + pending.length + ' evaluating=' + evaluating + ' registering=' + registering);
             if (!pending.length) {
                 deadline = setTimeout(expire, timeout);
                 return;

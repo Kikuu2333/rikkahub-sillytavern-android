@@ -166,6 +166,7 @@ async function open(t, scripts, mode = '') {
             },
             log(level, text) {
                 f.logs.push(text);
+                if (mode === 'gate-03b' && text.startsWith('mvu_module_pending')) window.stage('publish');
                 if (/^script_(mount|unmount)|^mvu_(init|offer|claim|module_pending)/.test(text)) {
                     f.trace.push([Math.round(performance.now() - start), text]);
                 }
@@ -547,6 +548,13 @@ for (const [n, a, b, winner] of [
     ['02', "parent.held = window.Function('host', 'host.Mvu={version:1}'); parent.stage('A held'); await parent.gate('release').promise;",
         "await parent.gate('A held').promise;" + loadReal, 'B'],
     ['03', loadReal, "parent.stage('B failed before registration');", 'A'],
+    // initGlobals can run after the module returns. Wait for the host's discovery
+    // deadline with a real registration, then allow the framework to publish.
+    ['03b', `
+        ((parent.th_unique_check ??= {}).MVU变量框架 ??= new Set()).add(getScriptId());
+        parent.stage('A registered');
+        parent.gate('publish').promise.then(() => import('${cardUrl}'));
+    `, "parent.stage('B failed before registration');", 'A'],
     ['04', offer, afterA + "parent.th_unique_check.MVU变量框架.add(getScriptId()); parent.stage('B registered without publication');", 'bundle'],
     ['05', "const host=parent; host.lateOffer=()=>{host.Mvu={version:'late'}}; await host.gate('never').promise;", "parent.stage('B failed');", 'bundle'],
     ['07', "parent.stage('A failed');", "parent.stage('B failed');", 'bundle'],
