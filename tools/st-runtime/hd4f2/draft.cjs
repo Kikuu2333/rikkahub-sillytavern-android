@@ -51,6 +51,8 @@ test('Panel DOM, jQuery, forms and asynchronous slash command envelopes', async 
     assert.deepEqual(await run("$(ta).val('changed').trigger('change')"), ['changed','changed',3,[]]);
     assert.deepEqual(await run("draft='manual'; revision++;send_but.click()"), ['manual','changed',3,[]]);
     assert.deepEqual(await run("$(ta).val('late').trigger('input')"), ['manual','late',3,[]]);
+    assert.deepEqual(await run("send_but.click()"), ['manual','late',3,[]]);
+    assert.deepEqual(await run("$(ta).trigger('change');send_form.submit()"), ['manual','late',3,[]]);
     assert.deepEqual(await run("fail=true;ta.value='recover';send_but.click()"), ['manual','recover',3,[]]);
     assert.deepEqual(await run("fail=false;send_form.requestSubmit();send_but.click()"), ['manual','',3,['recover']]);
     assert.deepEqual(await run("ta.value='next';send_form.submit()"), ['manual','',3,['recover','next']]);

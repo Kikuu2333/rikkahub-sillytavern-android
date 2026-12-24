@@ -4941,14 +4941,16 @@ function ensurePanelChatDomStubs() {
                 const text = input.value;
                 if (state.last === text || (state.last === undefined && text === '')) return;
                 state.last = text;
+                state.rejected = false;
                 const next = state.tail.then(async previous => {
                     const result = previous.ok
                         ? await panelCommand('set_draft', { text, version: previous.result })
                         : previous;
                     if (!result.ok) {
                         if (state.tail === next) {
-                            state.last = undefined;
-                            // Refresh only the token. Never replay the rejected text.
+                            // Keep last so a delayed click or duplicate change cannot
+                            // downgrade this edit to an unversioned DOM send.
+                            state.rejected = true;
                             state.tail = version();
                         }
                         panelToast(result.error);
@@ -4973,6 +4975,10 @@ function ensurePanelChatDomStubs() {
             if (btn) btn.dataset.rikkaBusy = '1';
             try {
                 const draft = ta.__rikkaDraft;
+                if (draft?.rejected && draft.last === text) {
+                    panelToast('草稿同步失败，请检查并编辑后再发送');
+                    return false;
+                }
                 const pending = draft?.last === text ? draft.tail : null;
                 const revision = pending && await pending;
                 if (pending && (!revision.ok || pending !== draft.tail || ta.value !== text)) return false;
