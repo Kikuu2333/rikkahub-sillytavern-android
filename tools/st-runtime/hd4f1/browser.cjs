@@ -82,6 +82,7 @@ async function open(t, scripts, mode = '') {
                 gate(name).resolve();
             };
         }
+        const initialized = Promise.withResolvers();
         new MutationObserver(records => {
             for (const record of records) for (const node of record.addedNodes) {
                 if (node.tagName === 'IFRAME') f.created.push(node.id);
@@ -152,6 +153,7 @@ async function open(t, scripts, mode = '') {
             },
             onMvuInitialization(key, outcome) {
                 f.outcome = outcome;
+                initialized.resolve(outcome);
                 if (mode.startsWith('first') && outcome === 'committed' && key === f.generation) {
                     f.started = window.__rikkaRunGenerationHooks('first');
                 }
@@ -172,6 +174,21 @@ async function open(t, scripts, mode = '') {
                 }
             },
             onScriptButtons(value) { f.buttons = JSON.parse(value); },
+        };
+        if (mode === 'first-listener') window.RikkaBridge.panelCommand = raw => {
+            const p = JSON.parse(raw);
+            if (p.kind !== 'trigger_slash') return false;
+            if (p.startupListener && !p.script.startsWith('/echo')) {
+                queueMicrotask(() => window.__rikkaPanelCommandResult(p.requestId, {ok:false,error:'startup insertion'}));
+                return true;
+            }
+            f.trace.push('bridge:' + p.script);
+            // A successful insert cannot acknowledge until the native startup waiter resolves.
+            const gate = p.script.startsWith('/echo') ? Promise.resolve('idle') : initialized.promise;
+            gate.then(outcome => window.__rikkaPanelCommandResult(p.requestId, {
+                ok: ['committed','idle'].includes(outcome), result:'ok', error: outcome,
+            }));
+            return true;
         };
     }, { scripts, mode });
     await page.goto(origin + '/st-runtime/index.html');
@@ -595,4 +612,26 @@ test('R02-06 binding changes while a second publisher is pending', async t => {
         window.lateOffer();
         return [owner === window.Mvu, fixture.commits.length, fixture.events.filter(([n]) => n === 'mvu_ready').length];
     }), [true, 1, 1]);
+});
+
+test('P04 initialization listeners cannot wait on their own insertion receipt', async t => {
+    const consumer = script('consumer', schema.content.replace('const result =', `
+        if (index === 0) {
+            f.echo = await triggerSlash('/echo ok');
+            for (const cmd of ['/sys note', '/send opening|/trigger']) {
+                try { await triggerSlash(cmd); f.trace.push('unexpected success'); }
+                catch (e) { f.trace.push('denied:' + e.message); }
+            }
+        }
+        const result =`));
+    const page = await open(t, [loader,consumer], 'first-listener');
+    const f = await page.evaluate(() => fixture);
+    assert.equal(f.echo,'ok');
+    assert.deepEqual(f.trace.filter(s => String(s).startsWith('bridge:')), ['bridge:/echo ok']);
+    assert.equal(f.trace.filter(s => s === 'denied:startup insertion').length, 2);
+    assert.equal(f.outcome,'committed');
+    assert.equal(f.prompt,'first=7/1');
+    assert.equal(f.commits.length,1);
+    assert.equal(await page.evaluate(() => document.getElementById('TH-script--consumer')
+        .contentWindow.triggerSlash('/sys ready')), 'ok');
 });

@@ -729,7 +729,7 @@ object TavernRuntimeManager {
 
     /** 由 UI 层注入：STscript 执行入口（JS `triggerSlash` / 快速回复共用；返回管道值）。 */
     @Volatile internal var panelDraft: PanelDraft? = null
-    @Volatile var slashRunner: ((String, (String) -> Boolean) -> String)? = null
+    @Volatile var slashRunner: ((String, (String) -> Boolean, Boolean) -> String)? = null
 
     /** 由 UI 层注入：静默生成直连通道（prompt, raw, systemPrompt -> 生成文本），不受管道符 `|` 切分干扰。 */
     @Volatile var quietGenerator: ((String, Boolean, String) -> String)? = null
@@ -2553,7 +2553,7 @@ object TavernRuntimeManager {
                         ack(false, "slash runner 未接线（当前不在聊天页）")
                         return@launch
                     }
-                    val result = runCatching { runner(script, variables) }.getOrElse { e ->
+                    val result = runCatching { runner(script, variables, obj.optBoolean("startupListener")) }.getOrElse { e ->
                         ack(false, "slash 执行失败: ${e.message}")
                         return@launch
                     }
@@ -3323,7 +3323,7 @@ object TavernRuntimeManager {
             inJavaBridgeCall.set(true)
             activeJavaBridgeBlockingCalls.incrementAndGet()
             return try {
-                runner.invoke(script, access)
+                runner.invoke(script, access, false)
             } catch (e: Exception) {
                 appendLog("error", "[slash] triggerSlash failed: ${e.message}")
                 "(slash error: ${e.message})"

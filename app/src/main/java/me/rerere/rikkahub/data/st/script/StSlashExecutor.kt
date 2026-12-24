@@ -203,6 +203,13 @@ object StSlashExecutor {
     fun execute(script: String, host: StSlashHost? = null): String =
         execute(script, host, StSlashScope(), initialPipe = "")
 
+    // A listener awaited by MVU cannot itself await an insertion that needs MVU.
+    // Delegate all other operations and keep this restriction in nested scripts.
+    internal fun startupHost(host: StSlashHost): StSlashHost = object : StSlashHost by host {
+        override fun insertMessage(role: MessageRole, text: String, name: String?, at: Int?) =
+            "(slash error: MVU 初始化监听器不能等待消息插入)"
+    }
+
     /** 循环迭代上限（对齐官方 SillyTavern variables.js:20 MAX_LOOPS = 100） */
     internal const val MAX_LOOP_ITERATIONS = 100
 

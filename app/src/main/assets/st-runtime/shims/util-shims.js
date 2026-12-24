@@ -158,6 +158,7 @@ export function registerMacroLike(_name, _fn) {
  * 两次都失败才返回 ''。
  */
 export function triggerSlash(command) {
+    const startupListener = window.__rikkaVariableGuard?.insideStartup?.();
     const port = window.__rikkaVariables;
     const valid = window.__rikkaVariableGuard;
     return Promise.resolve().then(async () => {
@@ -165,7 +166,7 @@ export function triggerSlash(command) {
         if (valid && !valid()) throw Error('Expired slash frame');
         if (port) {
             const result = window.__rikkaBoundSlash
-                ? await window.__rikkaBoundSlash(port.key, cmd)
+                ? await window.__rikkaBoundSlash(port.key, cmd, startupListener)
                 : window.RikkaBridge.triggerBoundSlash(port.key, cmd);
             if (result == null || result === '(slash runner not ready)' || /^(\(slash error:|命令执行失败)/.test(String(result))) throw Error(result || 'Slash rejected');
             return String(result);

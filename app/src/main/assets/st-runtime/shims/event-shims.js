@@ -69,10 +69,23 @@ export function createEventApi(perIframe) {
     // The ST emitter snapshots its listeners before awaiting them. Removing a
     // listener alone cannot cancel a callback already in that snapshot.
     let disposed = false;
+    let startupListeners = 0;
     function ownedWrapper(eventType, listener) {
         const invoke = createWrapper(eventType, listener);
         return function (...args) {
-            if (!disposed) return invoke.apply(this, args);
+            if (disposed) return;
+            if (!api.isStartupEvent?.(eventType)) return invoke.apply(this, args);
+            // Keep the restriction local to this frame, including across await.
+            startupListeners++;
+            try {
+                const result = invoke.apply(this, args);
+                if (result?.then) return Promise.resolve(result).finally(() => { startupListeners--; });
+                startupListeners--;
+                return result;
+            } catch (error) {
+                startupListeners--;
+                throw error;
+            }
         };
     }
 
@@ -218,6 +231,7 @@ export function createEventApi(perIframe) {
             eventClearAll();
         },
         __perIframe: !!perIframe,
+        insideStartup: () => startupListeners > 0,
         // 供回归/诊断读取（只读快照）
         __registrySize: () => allRegistrations.length,
     };

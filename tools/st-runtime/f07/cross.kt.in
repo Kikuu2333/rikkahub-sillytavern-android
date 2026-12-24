@@ -154,6 +154,10 @@ private suspend fun slashReceipts() = kotlinx.coroutines.coroutineScope {
                     else -> null
                 }
             } as StSlashHost
+            val listener = StSlashExecutor.startupHost(host)
+            val refused = StSlashExecutor.execute("/$cmd at=-1 choice|/trigger", listener)
+            check(refused.startsWith("(slash error: MVU") && trace.isEmpty() && !pending.isCompleted)
+            check(StSlashExecutor.execute("/pass allowed", listener) == "allowed")
             val pipe = async(kotlinx.coroutines.Dispatchers.IO) {
                 StSlashExecutor.execute("/$cmd at=-1 choice" + if (mode == "solo") "" else "|/trigger", host)
             }

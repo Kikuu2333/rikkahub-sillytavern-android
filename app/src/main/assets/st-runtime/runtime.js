@@ -831,9 +831,9 @@ function panelCommand(kind, fields, timeoutMs) {
 }
 
 // Never wait for Room/MVU on WebView's synchronous JavaBridge thread.
-window.__rikkaBoundSlash = async (key, script) => {
+window.__rikkaBoundSlash = async (key, script, startupListener = window.__rikkaVariableGuard?.insideStartup?.()) => {
     if (!window.RikkaBridge?.panelCommand) return callBridge('triggerBoundSlash', key, script);
-    const reply = await panelCommand('trigger_slash', { variableKey: key, script }, 120000);
+    const reply = await panelCommand('trigger_slash', { variableKey: key, script, startupListener }, 120000);
     if (!reply.ok) throw Error(reply.error);
     return reply.result;
 };
@@ -1866,6 +1866,7 @@ const stCtx = {
         text: String(text == null ? '' : text),
     }, options && options.timeout),
     triggerSlashAsync: (script, options) => panelCommand('trigger_slash', {
+        startupListener: window.__rikkaVariableGuard?.insideStartup?.(),
         variableKey: window.__rikkaVariables?.key,
         script: String(script == null ? '' : script),
     }, options && options.timeout),
@@ -2215,7 +2216,13 @@ function guardVariableContext(valid, framePort) {
             }
             const value = target[name];
             if (typeof value !== 'function' || !/^(save(Metadata|Settings)|updateChatMetadata|substituteParams|executeSlash|triggerSlash)/.test(String(name))) return value;
-            return (...args) => { check(); return value.apply(target, args); };
+            return (...args) => {
+                check();
+                if (!/^(executeSlash|triggerSlash)/.test(String(name))) return value.apply(target, args);
+                const previous = window.__rikkaVariableGuard;
+                window.__rikkaVariableGuard = valid;
+                try { return value.apply(target, args); } finally { window.__rikkaVariableGuard = previous; }
+            };
         },
     });
     const facade = { local: guardScope(stVariablesFacade.local), global: guardScope(stVariablesFacade.global) };
@@ -4244,9 +4251,13 @@ window.__rikkaInstallFrameApi = w => {
         if (name !== 'Mvu') return init(name, value);
         publish(value);
     };
-    const owned = window.__rikkaFrameMessages?.(() =>
-        !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed &&
-        (!run.publishers.has(frame) || !run.mvuOwner || run.mvuOwner === frame), run, frame);
+    if (api) api.isStartupEvent = name => !!run && !run.ready && [
+        'mag_variable_initialized', 'global_Mvu_initialized', 'chat_changed', event_types.CHAT_CHANGED,
+    ].includes(name);
+    const frameValid = () => !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed;
+    const messageValid = () => frameValid() && (!run.publishers.has(frame) || !run.mvuOwner || run.mvuOwner === frame);
+    frameValid.insideStartup = messageValid.insideStartup = api?.insideStartup;
+    const owned = window.__rikkaFrameMessages?.(messageValid, run, frame);
     if (owned && frame?.__rikkaScriptId) {
         owned.getScriptId = () => frame.__rikkaScriptId;
         if (frame !== mvuIframe) {
@@ -4256,7 +4267,7 @@ window.__rikkaInstallFrameApi = w => {
     }
     if (owned && run?.publishers.has(frame)) bindMvuInitialization(run, frame, owned, waitForGlobal);
     if (owned && run?.hookKey && window.__rikkaGuardContext) {
-        window.__rikkaGuardContext(w, () => !released && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed);
+        window.__rikkaGuardContext(w, frameValid);
     }
     if (owned && run?.hookKey && window.__rikkaRunInjection) {
         Object.assign(owned, injections.bind(run, w, () => !!frame?.isConnected && !frame.__rikkaDisposed));

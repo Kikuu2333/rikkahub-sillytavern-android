@@ -480,16 +480,14 @@ private fun ChatPageContent(
     }
     DisposableEffect(vm) {
         StSlashExecutor.debugLogger = { msg -> TavernRuntimeManager.appendLog("info", msg) }
-        TavernRuntimeManager.slashRunner = { script, variables ->
-            StSlashExecutor.execute(
-                script,
-                // The variable credential does not grant native injection authority.
-                buildChatSlashHost(
-                    currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation,
-                    nativeInjections = false,
-                    variableAccess = variables,
-                ),
+        TavernRuntimeManager.slashRunner = { script, variables, startupListener ->
+            // The variable credential does not grant native injection authority.
+            val host = buildChatSlashHost(
+                currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation,
+                nativeInjections = false,
+                variableAccess = variables,
             )
+            StSlashExecutor.execute(script, if (startupListener) StSlashExecutor.startupHost(host) else host)
         }
         TavernRuntimeManager.quietGenerator = { prompt, raw, sys ->
             val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
