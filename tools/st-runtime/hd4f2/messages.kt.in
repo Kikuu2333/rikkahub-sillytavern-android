@@ -188,6 +188,34 @@ fun main() = runBlocking {
         println("P02 $mode recovered=$recovered")
         if (mode !in listOf("regenerate","continue")) check(recovered==(mode=="stop"))
     }
+    // No suspension between installing the waiter and replacing/stopping it.
+    for (replace in listOf(true,false)) {
+        val chain = me.rerere.rikkahub.service.ConversationSession(key,chat,this,{})
+        chain.acquire()
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val writer = launch(start=CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { withContext(NonCancellable) { gate.await() } }
+        }
+        chain.setJob(writer)
+        chain.replaceGeneration({ block -> launch(start=CoroutineStart.LAZY) { block() } }) { error("cancelled waiter ran") }
+        val waiter = chain.getJob()!!
+        var early = false
+        if (replace) {
+            chain.replaceGeneration({ block ->
+                launch(start=CoroutineStart.LAZY) { started.complete(Unit); block() }
+            }) { early = !writer.isCompleted }
+        } else chain.cancelJobs()
+        val next = chain.getJob()
+        try {
+            if (replace) started.await() else waiter.join()
+            check(chain.canFinish(writer) && !writer.isCompleted)
+        } finally { gate.complete(Unit) }
+        next?.join()
+        writer.join()
+        check(waiter.isCancelled && !early && chain.getJob()==null && !chain.canFinish(writer))
+        println("P02 skipped waiter replace=$replace early=$early")
+    }
     val steps = me.rerere.rikkahub.service.GenerationMessageTargets(chat)
     val done = listOf(greeting,preview)
     steps.finishedStep(done)

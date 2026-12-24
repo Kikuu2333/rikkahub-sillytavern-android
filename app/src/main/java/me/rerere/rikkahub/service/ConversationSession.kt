@@ -361,14 +361,19 @@ class ConversationSession(
     @Synchronized
     internal fun replaceGeneration(launchLazy: (suspend () -> Unit) -> Job, block: suspend () -> Unit) {
         val previous = getJob()
+        val writer = draining ?: previous
         val next = launchLazy {
-            // A third replacement must not skip a still-draining first writer.
-            if (previous != null) withContext(NonCancellable) { previous.join() }
+            // A queued replacement may be cancelled before its body runs. Its
+            // completion alone then says nothing about the original writer.
+            if (previous != null) withContext(NonCancellable) {
+                previous.join()
+                if (writer !== previous) writer?.join()
+            }
             currentCoroutineContext().ensureActive()
             block()
         }
         check(!next.isActive) { "Replacement must start lazily" }
-        installJob(next, cancelPrevious = true, predecessor = draining ?: previous)
+        installJob(next, cancelPrevious = true, predecessor = writer)
     }
 
     @Synchronized
@@ -393,7 +398,13 @@ class ConversationSession(
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
-                if (_generationJob.compareAndSet(job, null)) {
+                if (_generationJob.compareAndSet(job, draining)) {
+                    // A cancelled waiter never took over. Keep the session busy
+                    // until the writer completes its own cancellation callback.
+                    if (draining != null) {
+                        draining = null
+                        return@synchronized
+                    }
                     onGenerationFinished(id, cause)
                     if (refCount.get() <= 0) scheduleIdleCheck()
                 }
