@@ -167,7 +167,7 @@ async function open(t, scripts, mode = '') {
             log(level, text) {
                 f.logs.push(text);
                 if (mode === 'gate-03b' && text.startsWith('mvu_module_pending')) window.stage('publish');
-                if (/^script_(mount|unmount)|^mvu_(init|offer|claim|module_pending)/.test(text)) {
+                if (/^script_(mount|unmount)|^mvu_(init|offer|claim|module_pending|evaluation_finished)/.test(text)) {
                     f.trace.push([Math.round(performance.now() - start), text]);
                 }
             },

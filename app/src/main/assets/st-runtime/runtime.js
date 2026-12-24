@@ -4630,9 +4630,27 @@ function waitForMvu(run, frames, timeout, loaders = []) {
             }
             if (d?.type === 'mvu-iframe-log') callBridge('log', d.level, d.text);
         };
+        // The iframe load event can precede completion of top-level await.
+        // Observe that boundary on the existing publication probe, without
+        // waiting on the consumer scripts which may themselves require Mvu.
+        const evaluatingModule = ({frame}) => {
+            try {
+                return frame.isConnected && !frame.__rikkaDisposed && frame.contentWindow?.__rikkaEvaluating;
+            } catch (_e) { return false; }
+        };
+        let evaluationLimit = 0;
         const tick = () => {
             if (!settled) published();
-            if (!settled && isCurrent(run)) probe = setTimeout(tick, 100);
+            if (settled || !isCurrent(run)) return;
+            if (evaluationLimit && !loaders.some(evaluatingModule)) {
+                clearTimeout(deadline);
+                // initGlobals is allowed to run asynchronously after evaluation.
+                // Never extend the hard deadline, even if another module starts.
+                deadline = setTimeout(expire, Math.max(0, Math.min(timeout, evaluationLimit - performance.now())));
+                evaluationLimit = 0;
+                callBridge('log', 'debug', 'mvu_evaluation_finished generation=' + run.generation);
+            }
+            probe = setTimeout(tick, 100);
         };
         const expire = () => {
             run.discoveryEnded = true;
@@ -4640,9 +4658,7 @@ function waitForMvu(run, frames, timeout, loaders = []) {
         };
         let deadline = setTimeout(async () => {
             if (published()) return;
-            // Static imports delay load. Top-level await (including dynamic import)
-            // may continue after load. Only unfinished evaluations get one grace
-            // window, shared with the static loader's post-load publication budget.
+            // Static imports delay load and retain the existing loader budget.
             const pending = loaders.filter(({ frame }) => {
                 try {
                     const w = frame.contentWindow;
@@ -4650,11 +4666,7 @@ function waitForMvu(run, frames, timeout, loaders = []) {
                         !w.__rikkaModuleStarted && frame.contentDocument?.readyState === 'interactive';
                 } catch (_e) { return false; }
             });
-            const evaluating = loaders.some(({frame}) => {
-                try {
-                    return frame.isConnected && !frame.__rikkaDisposed && frame.contentWindow?.__rikkaEvaluating;
-                } catch (_e) { return false; }
-            });
+            const evaluating = loaders.some(evaluatingModule);
             // Upstream can register synchronously but schedule initGlobals after
             // evaluation. This is also progress, not permission to reuse an old offer.
             const registering = loaders.some(({frame}) => frame.isConnected && !frame.__rikkaDisposed &&
@@ -4663,7 +4675,10 @@ function waitForMvu(run, frames, timeout, loaders = []) {
             callBridge('log', 'debug', 'mvu_module_pending generation=' + run.generation +
                 ' static=' + pending.length + ' evaluating=' + evaluating + ' registering=' + registering);
             if (!pending.length) {
-                deadline = setTimeout(expire, timeout);
+                // Only a still-running top-level module gets a separate evaluation
+                // budget. Bound evaluation + publication to 5 s after discovery.
+                if (evaluating) evaluationLimit = performance.now() + 5000;
+                deadline = setTimeout(expire, evaluating ? 5000 : timeout);
                 return;
             }
             const states = await Promise.all(pending.map(loader => loader.loaded));
