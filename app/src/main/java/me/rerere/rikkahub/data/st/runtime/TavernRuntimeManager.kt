@@ -2448,7 +2448,7 @@ object TavernRuntimeManager {
                 put("requestId", requestId)
                 put("ok", ok)
                 put("error", error)
-                if (result.isNotBlank()) put("result", result)
+                if (result.isNotEmpty()) put("result", result)
             }.toString()
             val js = "window.__rikkaPanelCommandResult && window.__rikkaPanelCommandResult(" +
                 JSONObject.quote(requestId) + "," + JSONObject.quote(ackJson) + ");"

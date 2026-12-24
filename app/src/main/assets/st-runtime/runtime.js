@@ -1802,7 +1802,7 @@ const stCtx = {
     // [P0 修复] 不要再把失败吞成空字符串：宿主拒绝（未选模型 / 无消息 / slashRunner 未接线）
     // 一律以 `(slash error: ...)` 返回，这里必须抛出去，让卡片的 `await generate()` 真的进 catch。
     generate: async () => {
-        const raw = callBridge('triggerSlash', '/trigger');
+        const raw = await window.__rikkaBoundSlash(window.__rikkaVariables?.key || '', '/trigger');
         const text = raw == null ? '' : String(raw);
         if (text.startsWith('(slash error:') || text === '(slash runner not ready)') {
             throw new Error(text);
@@ -4924,7 +4924,7 @@ function ensurePanelChatDomStubs() {
             const state = input.__rikkaDraft = { tail: version(), last: undefined };
             const change = () => {
                 const text = input.value;
-                if (state.last === text) return;
+                if (state.last === text || (state.last === undefined && text === '')) return;
                 state.last = text;
                 const next = state.tail.then(async previous => {
                     const result = previous.ok

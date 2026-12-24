@@ -589,7 +589,7 @@ private fun ChatPageContent(
         }
         // 目标仓库的 handleMessageSend 没有落库回执，这里只做乐观回执
         TavernRuntimeManager.userMessageSenderWithReceipt = { text, answer, onPersisted ->
-            if (text.isBlank()) {
+            if (text.isBlank() || !vm.conversationReady.value) {
                 onPersisted(false)
                 false
             } else {
