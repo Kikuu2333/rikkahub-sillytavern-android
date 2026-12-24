@@ -45,14 +45,27 @@ object OutputTagCleanupTransformer : OutputMessageTransformer {
         messages: List<UIMessage>,
     ): List<UIMessage> = messages.map { it.cleaned() }
 
-    private fun UIMessage.cleaned(): UIMessage {
+    // A flattened continuation can contain e.g. three newlines between two
+    // stored text parts. Cleaning that prefix breaks exact delta extraction.
+    internal fun continuing(prefill: UIMessage): OutputMessageTransformer = object : OutputMessageTransformer {
+        override suspend fun visualTransform(ctx: TransformerContext, messages: List<UIMessage>) =
+            messages.map { it.cleaned(prefill) }
+
+        override suspend fun onGenerationFinish(ctx: TransformerContext, messages: List<UIMessage>) =
+            messages.map { it.cleaned(prefill) }
+    }
+
+    private fun UIMessage.cleaned(prefill: UIMessage? = null): UIMessage {
         if (role != MessageRole.ASSISTANT) return this
         if (parts.none { it is UIMessagePart.Text }) return this
 
         var changed = false
-        val newParts = parts.map { part ->
-            if (part !is UIMessagePart.Text) return@map part
-            val cleaned = part.text.cleanPresetMarkup()
+        val prefix = (prefill?.takeIf { it.id == id }?.parts?.singleOrNull() as? UIMessagePart.Text)?.text
+        val newParts = parts.mapIndexed { index, part ->
+            if (part !is UIMessagePart.Text) return@mapIndexed part
+            val cleaned = if (index == 0 && prefix != null && part.text.startsWith(prefix)) {
+                prefix + part.text.drop(prefix.length).cleanPresetMarkup()
+            } else part.text.cleanPresetMarkup()
             if (cleaned != part.text) {
                 changed = true
                 part.copy(text = cleaned)

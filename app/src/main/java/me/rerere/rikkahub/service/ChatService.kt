@@ -1285,53 +1285,73 @@ class ChatService(
                 }
                 session.pendingInjections.clear()
                 events.start("continue")
-                val continuation = DynamicPrompts.start(
-                    conversationId.toString(), assistant.id.toString(), events.hooks, "continue",
-                ).use { snapshot ->
-                    generateForAssistant(
-                        dynamicPrompts = snapshot,
-                        assistant = assistant,
-                        settings = settings,
-                        prompt = prompt,
-                        promptRole = MessageRole.ASSISTANT,
-                        // Continuation rebuilds text-only rows with fresh request UUIDs.
-                        // Preserve the original identities only for placeholder expansion.
-                        macroProjections = nodes.take(lastAssistantIndex + 1).map { MacroSource.projected(it.currentMessage) },
-                        history = nodes.take(lastAssistantIndex).map { node ->
-                            UIMessage(
-                                role = node.role,
-                                parts = listOf(UIMessagePart.Text(
-                                    node.messages.getOrNull(node.selectIndex)?.toText().orEmpty()
-                                )),
-                            )
-                        },
-                        conversationId = conversationId,
-                        generationHooks = events.hooks,
-                        generationType = GenerationType.CONTINUE,
-                    )
+                val owner = checkNotNull(currentCoroutineContext()[Job])
+                val completed = java.util.concurrent.atomic.AtomicReference<String?>()
+
+                suspend fun append(delta: String, notify: Boolean) {
+                    if (delta.isBlank()) return
+                    val original = targetNode.currentMessage
+                    val extended = original.copy(parts = original.parts + UIMessagePart.Text("\n\n" + delta))
+                    if (notify) events.terminal(extended)
+                    // The finish transform may already have committed variable macros.
+                    // Shield only this checked append, never model work or a preview.
+                    withContext(NonCancellable) {
+                        saveCurrent(conversationId, allowShrink = false, committed = { _, saved ->
+                            if (notify) events.complete(saved)
+                        }) { live ->
+                            check(sessionManager.get(conversationId) === session && session.canFinish(owner))
+                            check(live.rescueEpoch == conversation.rescueEpoch)
+                            val node = live.messageNodes.lastOrNull()
+                            check(node != null && node.id == targetNode.id && node.currentMessage.id == original.id &&
+                                node.currentMessage.parts == original.parts) { "Continuation target changed" }
+                            val messages = node.messages.toMutableList()
+                            messages[node.selectIndex] = node.currentMessage.copy(parts = extended.parts)
+                            live.copy(messageNodes = live.messageNodes.dropLast(1) + node.copy(messages = messages))
+                        }
+                    }
+                }
+
+                val continuation = try {
+                    DynamicPrompts.start(
+                        conversationId.toString(), assistant.id.toString(), events.hooks, "continue",
+                    ).use { snapshot ->
+                        generateForAssistant(
+                            dynamicPrompts = snapshot,
+                            assistant = assistant,
+                            settings = settings,
+                            prompt = prompt,
+                            promptRole = MessageRole.ASSISTANT,
+                            // Continuation rebuilds text-only rows with fresh request UUIDs.
+                            // Preserve the original identities only for placeholder expansion.
+                            macroProjections = nodes.take(lastAssistantIndex + 1).map { MacroSource.projected(it.currentMessage) },
+                            history = nodes.take(lastAssistantIndex).map { node ->
+                                UIMessage(
+                                    role = node.role,
+                                    parts = listOf(UIMessagePart.Text(
+                                        node.messages.getOrNull(node.selectIndex)?.toText().orEmpty()
+                                    )),
+                                )
+                            },
+                            conversationId = conversationId,
+                            generationHooks = events.hooks,
+                            generationType = GenerationType.CONTINUE,
+                            onContinuationFinished = completed::set,
+                        )
+                    }.also { currentCoroutineContext().ensureActive() }
+                } catch (cancel: CancellationException) {
+                    // The producer has stopped. Recover only its last completed delta,
+                    // without replaying transforms or announcing a successful turn.
+                    completed.get()?.let { delta ->
+                        try {
+                            append(delta, notify = false)
+                        } catch (failure: Exception) {
+                            cancel.addSuppressed(failure)
+                        }
+                    }
+                    throw cancel
                 }
                 if (continuation.isBlank()) return@replaceGeneration
-
-                val extended = targetNode.currentMessage.copy(
-                    parts = targetNode.currentMessage.parts + UIMessagePart.Text("\n\n" + continuation),
-                )
-                events.terminal(extended)
-                saveCurrent(conversationId, allowShrink = false, committed = { _, saved -> events.complete(saved) }) { conv ->
-                    val idx = conv.messageNodes.indexOfFirst { it.id == targetNode.id }
-                    val node = conv.messageNodes.getOrNull(idx) ?: error("Continuation target deleted")
-                    check(node.currentMessage.id == extended.id && node.currentMessage.parts == targetNode.currentMessage.parts)
-                    conv.copy(
-                        messageNodes = conv.messageNodes.mapIndexed { i, n ->
-                            if (i != idx) n else node.copy(
-                                messages = node.messages.mapIndexed { mi, m ->
-                                    if (mi == node.selectIndex) {
-                                        m.copy(parts = extended.parts)
-                                    } else m
-                                }
-                            )
-                        }
-                    )
-                }
+                append(continuation, notify = true)
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) {
@@ -2366,6 +2386,7 @@ class ChatService(
         generationHooks: GenerationHooks? = null,
         dynamicPrompts: DynamicPrompts? = null,
         macroProjections: List<MacroSource>? = null,
+        onContinuationFinished: ((String) -> Unit)? = null,
         onChunk: ((String, List<UIMessagePart>?) -> Unit)? = null,
     ): String {
         val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
@@ -2379,6 +2400,11 @@ class ChatService(
                 parts = listOf(UIMessagePart.Text(prompt)),
             ))
         }
+        fun output(last: UIMessage?): String =
+            if (generationType == GenerationType.CONTINUE && prompt.isNotBlank() && last != null) {
+                last.continuationDelta(messages.last())
+            } else last?.toText().orEmpty()
+
         var result = ""
 
         // MCP 工具：对齐上游校验服务器名（仅字母数字），非法名直接报错返回。
@@ -2406,6 +2432,9 @@ class ChatService(
         // 会话级绑定：只有传了会话 id 才按会话读取，否则留空走角色卡
         val boundConversation = conversationId?.let { conversationRepo.getConversationById(it) }
         generationLoop.generateText(
+            onStepFinished = { step ->
+                if (generationType == GenerationType.CONTINUE) onContinuationFinished?.invoke(output(step.lastOrNull()))
+            },
             macroOriginals = macroProjections?.let { sources -> messages.map { it.id }.zip(sources).toMap() }.orEmpty(),
             generationHooks = generationHooks,
             dynamicPrompts = dynamicPrompts,
@@ -2501,6 +2530,11 @@ class ChatService(
                 }
             },
             outputTransformers = when (generationType) {
+                GenerationType.CONTINUE -> outputTransformers.map {
+                    if (it === OutputTagCleanupTransformer && prompt.isNotBlank()) {
+                        OutputTagCleanupTransformer.continuing(messages.last())
+                    } else it
+                }
                 GenerationType.QUIET, GenerationType.IMPERSONATE -> outputTransformers.map {
                     if (it === RegexOutputTransformer) RegexOutputTransformer.draft else it
                 }
@@ -2512,9 +2546,7 @@ class ChatService(
             when (chunk) {
                 is GenerationChunk.Messages -> {
                     val lastMsg = chunk.messages.lastOrNull()
-                    val text = if (generationType == GenerationType.CONTINUE && prompt.isNotBlank() && lastMsg != null) {
-                        lastMsg.continuationDelta(messages.last())
-                    } else lastMsg?.toText().orEmpty()
+                    val text = output(lastMsg)
                     result = text
                     onChunk?.invoke(text, lastMsg?.parts)
                 }

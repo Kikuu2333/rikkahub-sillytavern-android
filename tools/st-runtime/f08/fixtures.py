@@ -147,3 +147,5 @@ import me.rerere.rikkahub.data.datastore.Settings
         put('Scopes.kt',read(here.parent/'f11/scopes.kt.in'))
         put('F08.kt',read(out/'F08.kt').replace('        val key = chat.toString()',
             '        checkViewerScopes()\n        val key = chat.toString()'))
+        import runpy
+        runpy.run_path(str(here.parent/'hd4f2/service.py'),init_globals=globals())

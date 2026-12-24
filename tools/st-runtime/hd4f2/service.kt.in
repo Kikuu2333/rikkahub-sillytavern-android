@@ -1,0 +1,52 @@
+package fixture
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlin.uuid.Uuid
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.Model
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.service.*
+import me.rerere.rikkahub.data.ai.*
+import me.rerere.rikkahub.data.ai.transformers.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.datastore.*
+import me.rerere.rikkahub.data.st.runtime.*
+
+internal class Service(
+    private val appScope: CoroutineScope,
+    val active: ConversationSession,
+    private val actor: Assistant,
+    config: Settings,
+    private val generationLoop: GenerationLoop,
+) {
+    private val outputTransformers = listOf(OutputTagCleanupTransformer, CitationMarkerTransformer, ThinkTagTransformer, RegexOutputTransformer)
+    private val sessionManager = object {
+        fun getOrCreate(id: Uuid) = active
+        fun get(id: Uuid) = active
+    }
+    private val settingsStore = SettingsStore(config)
+    private val _generationDoneFlow = MutableSharedFlow<Uuid>()
+    private fun getConversationFlow(id: Uuid) = active.state
+    private fun addError(e: Exception, id: Uuid, title: String): Nothing = throw e
+    private fun launchGenerationJob(conversationId: Uuid, keepAliveInBackground: Boolean, block: suspend () -> Unit) =
+        appScope.launch(start=CoroutineStart.LAZY) { block() }
+    var saves = 0
+    var successorInput: String? = null
+    private fun finishInterruptedPendingTools(id: Uuid) {
+        successorInput = active.state.value.currentMessages.last().toText()
+    }
+    private fun handleMessageComplete(id: Uuid, messageRange: ClosedRange<Int>?=null,
+        generationType: GenerationType, events: TavernOperation) {
+        check(generationType == GenerationType.REGENERATE)
+        successorInput = active.state.value.currentMessages.last().toText()
+    }
+    private fun saveLatestConversation(id: Uuid) { saves++ }
+    private suspend fun saveCurrent(id: Uuid, allowShrink:Boolean,
+        committed: (Conversation,Conversation)->Unit, change:(Conversation)->Conversation) {
+        currentCoroutineContext().ensureActive()
+        val before = active.state.value
+        check(active.publishSavedConversation(before, allowShrink, change))
+        saves++
+        committed(before, active.state.value)
+    }

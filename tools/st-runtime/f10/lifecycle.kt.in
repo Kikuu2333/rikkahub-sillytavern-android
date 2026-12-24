@@ -227,6 +227,112 @@
                     }
                 }
             }
+            // Run ChatService.continueGeneration, including request UUID projection,
+            // generateForAssistant and the original-message append, on loopback SSE.
+            val prior = UIMessage.assistant("X").copy(mvuData="keep",mvuRevision=7)
+            val other = UIMessage.assistant("other")
+            val target = MessageNode(messages=listOf(prior,other),selectIndex=0)
+            val start = Conversation(id=chat,assistantId=boundary.id,messageNodes=listOf(target))
+            val missed = mutableListOf<String>()
+            for (point in listOf("preview","write","finish","append","normal")) {
+                vars.macroSet(key,"boundary","0")
+                val version = vars.mutationVersion
+                val live = me.rerere.rikkahub.service.ConversationSession(chat,start,this,{})
+                live.acquire()
+                val service = Service(this,live,boundary.copy(streamOutput=true),config,loop)
+                FinishProbe.writes=0
+                FinishProbe.entered=false
+                FinishProbe.cancelAt=point
+                val gate=java.util.concurrent.CountDownLatch(1)
+                if (point=="preview") endGate.set(gate)
+                FinishProbe.cancelService={ live.getJob()!!.cancel(); gate.countDown() }
+                service.continueGeneration(chat,"prefill")
+                val owner=live.getJob()!!
+                owner.join()
+                FinishProbe.cancelService=null
+                FinishProbe.cancelAt=""
+                bodies.remove()
+                val saved=live.state.value.messageNodes.single()
+                val msg=saved.currentMessage
+                val n=read("boundary")!!.toInt()
+                println("P01 $point cancelled=${owner.isCancelled} writes=$n saves=${service.saves} text=${msg.toText().replace("\n","/")}")
+                check(owner.isCancelled==(point!="normal"))
+                check(saved.id==target.id && saved.messages.last()==other && msg.id==prior.id &&
+                    msg.mvuRevision==7L && msg.mvuData=="keep" && msg.parts.first()==prior.parts.first())
+                check(n.toLong()==vars.mutationVersion-version)
+                if(point=="preview") check(n==0 && service.saves==0 && msg==prior)
+                else {
+                    check(n==3)
+                    if (msg.parts != prior.parts + UIMessagePart.Text("\n\nN1N2N3") || service.saves!=1) missed.add(point)
+                }
+            }
+            check(missed.isEmpty()) { "lost continue delta: $missed" }
+            for (action in listOf("regenerate","continue","edited","deleted","switched","rescued","expired","revision")) {
+                val session = me.rerere.rikkahub.service.ConversationSession(chat,start,this,{})
+                session.acquire()
+                val service = Service(this,session,boundary.copy(streamOutput=true),config,loop)
+                vars.macroSet(key,"boundary","0")
+                val before = vars.mutationVersion
+                var successor: kotlinx.coroutines.Job? = null
+                var expected = start
+                response.set("XXX")
+                FinishProbe.cancelAt="append"
+                FinishProbe.cancelService={
+                    FinishProbe.cancelAt=""
+                    check(read("boundary")=="3" && session.state.value==start)
+                    val a = session.getJob()!!
+                    fun changed(value:UIMessage) = start.copy(messageNodes=listOf(target.copy(messages=listOf(value,other))))
+                    when(action) {
+                        "regenerate" -> service.regenerateAtMessage(chat,prior)
+                        "continue" -> { response.set("Y"); service.continueGeneration(chat) }
+                        else -> {
+                            expected=when(action) {
+                                "edited" -> changed(prior.copy(parts=listOf(UIMessagePart.Text("manual"))))
+                                "deleted" -> start.copy(messageNodes=emptyList())
+                                "switched" -> start.copy(messageNodes=listOf(target.copy(selectIndex=1)))
+                                "rescued" -> start.copy(rescueEpoch=1)
+                                "revision" -> changed(prior.copy(mvuData="fresh",mvuRevision=8))
+                                else -> start
+                            }
+                            session.updateConversation(expected)
+                            if (action=="expired") session.cleanup() else session.cancelJobs()
+                        }
+                    }
+                    if (action=="regenerate" || action=="continue") {
+                        successor = session.getJob()!!
+                        check(successor !== a && !a.isCompleted && successor!!.isActive)
+                    }
+                }
+                service.continueGeneration(chat)
+                val a=session.getJob()!!
+                a.join()
+                successor?.join()
+                check(a.isCancelled && vars.mutationVersion==before+3 && read("boundary")=="3")
+                FinishProbe.cancelService=null
+                bodies.remove()
+                if (action=="continue") bodies.remove()
+                val output=session.state.value
+                val appended=prior.copy(parts=prior.parts+UIMessagePart.Text("\n\nN1N2N3"))
+                println("P02 service $action saves=${service.saves} writes=3")
+                if (successor!=null) {
+                    check(service.successorInput==appended.toText())
+                    val delta=if(action=="continue") listOf(UIMessagePart.Text("\n\nY")) else emptyList()
+                    check(output.currentMessages.last()==appended.copy(parts=appended.parts+delta))
+                    check(service.saves==1+delta.size)
+                } else if (action=="revision") {
+                    check(service.saves==1 && output.currentMessages.last()==appended.copy(mvuRevision=8,mvuData="fresh"))
+                } else check(output==expected && service.saves==0)
+            }
+            response.set("XXX")
+            val actorDraft=boundary.copy(streamOutput=true)
+            val draftSession=me.rerere.rikkahub.service.ConversationSession(chat,start,this,{})
+            val drafts=Service(this,draftSession,actorDraft,config,loop)
+            for(mode in listOf(GenerationType.QUIET,GenerationType.IMPERSONATE)) {
+                val before=vars.mutationVersion
+                drafts.generateForAssistant(actorDraft,config,"test",emptyList(),chat,mode)
+                bodies.remove()
+                check(vars.mutationVersion==before && drafts.saves==0)
+            }
             FinishProbe.field=""
             // Reuse the same historical assistant UUID for continuation only.
             response.set("X")

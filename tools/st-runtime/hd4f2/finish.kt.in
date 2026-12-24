@@ -10,6 +10,10 @@ object FinishProbe {
     var chat = ""
     var field = ""
     var cancelAt = ""
+    var cancelService: (() -> Unit)? = null
+    fun atAppend() {
+        if (cancelAt == "append") cancelService!!()
+    }
     var entered = false
     var returned = false
     var writes = 0
@@ -17,6 +21,7 @@ object FinishProbe {
     private val frames = java.util.IdentityHashMap<GenerationChunk.Messages,Snapshot>()
 
     @Synchronized fun observe(chunk:GenerationChunk.Messages) {
+        if (cancelAt == "preview" && chunk.messages.last().toText().endsWith("XXX")) cancelService!!()
         if (field.isNotEmpty()) frames[chunk] = Snapshot(chunk.messages.last().toText(), vars.macroGet(chat,field), vars.mutationVersion)
     }
     @Synchronized fun take(chunk:GenerationChunk.Messages) = checkNotNull(frames.remove(chunk))
@@ -28,9 +33,11 @@ object FinishProbe {
         if (cancelAt.isEmpty() || !entered) return
         writes++
         if (cancelAt == "V03" && writes == 1) producer!!.cancel()
+        if (cancelAt == "write" && writes == 1) cancelService!!()
     }
     fun afterFinish() {
         returned = true
         if (cancelAt == "V04") producer!!.cancel()
+        if (cancelAt == "finish") cancelService!!()
     }
 }
