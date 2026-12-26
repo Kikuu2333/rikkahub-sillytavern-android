@@ -1,0 +1,423 @@
+package fixture
+
+import android.util.Log
+import java.io.File
+import java.net.URI as Uri
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.test.*
+import kotlin.uuid.Uuid
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.repository.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.service.*
+
+private const val TAG = "probe"
+private typealias NotFoundException = IllegalArgumentException
+private fun String.toUri() = Uri(this)
+private fun File.toUri() = toURI()
+private val Uri.lastPathSegment get() = File(this).name
+private object FileFolders { const val UPLOAD = "uploads" }
+private object Logging { fun log(tag: String, value: String) {} }
+private fun Conversation.bindConfig(settings: Settings) = this
+// HELPERS
+
+private fun Conversation.proof(): HistoryProof {
+    val scan = HistoryScan(id, rescueEpoch, null)
+    messageNodes.forEachIndexed { i, node ->
+        scan.read(HistoryRow(node.id.toString(), id.toString(), i.toLong(), node.selectIndex.toLong(),
+            encodeBranches(node.messages).toByteArray(), 1))
+    }
+    return scan.finish(messageNodes.size)
+}
+
+private class Trial(val appScope: CoroutineScope, dir: File, pending: Boolean = true) {
+    val original = File.createTempFile("source", ".png", dir).apply { writeText("neutral") }
+    val file = UIMessagePart.Image(original.toURI().toString())
+    val tool = UIMessagePart.Tool("one", "fixture", "{}", if (pending) emptyList() else listOf(UIMessagePart.Text("ok")))
+    val target = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool))
+    val id = Uuid.random()
+    val source = Conversation(
+        id = id, assistantId = Uuid.random(), title = "Sample", historyOwner = id,
+        config = ConversationConfig(chatModelId = Uuid.random(), enableWebSearch = true),
+        modeInjectionIds = setOf(Uuid.random()), lorebookIds = setOf(Uuid.random()),
+        customSystemPrompt = "test", workspaceCwd = "/test", folderId = Uuid.random(),
+        messageNodes = listOf(
+            MessageNode.of(UIMessage(role = MessageRole.USER, parts = listOf(file))),
+            MessageNode(messages = listOf(UIMessage.assistant("a"), UIMessage.assistant("b")), selectIndex = 1),
+            MessageNode.of(target),
+        ),
+    ).let { it.copy(loadedHistoryStamp = it.proof().stamp()) }
+    val disk = mutableMapOf(id to source)
+    val trace = mutableListOf<String>()
+    val copies = mutableListOf<File>()
+    var attached = true
+    var current = true
+    var failure: Exception? = null
+    val sessionManager = ConversationSessionManager(appScope, { key ->
+        disk[key] ?: Conversation.ofId(key, Uuid.random())
+    }, { _, _ -> })
+    val session = sessionManager.acquire(id)
+    val inbox = TavernInbox(id.toString()) { trace += "event" }.also { TavernEvents.host = it }
+    val key = inbox.open()
+    fun getConversationFlow(id: Uuid) = sessionManager.getConversationFlow(id)
+    var afterCopy: () -> Unit = {}
+    var beforeSave: (Uuid) -> Unit = {}
+    var afterWrite: suspend () -> Unit = {}
+    var afterCommit: () -> Unit = {}
+    private var staged: Conversation? = null
+    private var transaction = false
+    private fun commit(value: Conversation) {
+        disk[value.id] = value
+        trace += if (value.id == id) "edit" else "create"
+        afterCommit()
+    }
+    private val database = object {
+        suspend fun <T> withTransaction(block: suspend () -> T): T {
+            transaction = true
+            try {
+                val result = block()
+                commit(checkNotNull(staged))
+                return result
+            } finally {
+                transaction = false
+                staged = null
+            }
+        }
+    }
+    private val conversationRepo = object {
+        fun checkEpoch(key: Uuid, epoch: Long) = check(epoch == (disk[key]?.rescueEpoch ?: 0L))
+        fun existsConversationById(key: Uuid) = key in disk
+        fun getConversationById(key: Uuid) = disk[key]
+        fun getConversationsOfAssistant(key: Uuid) = flowOf(disk.values.filter { it.assistantId == key })
+        fun editBaseline(key: Uuid, epoch: Long): EditBaseline {
+            checkEpoch(key, epoch)
+            val value = disk.getValue(key)
+            return EditBaseline(value, emptySet(), value.proof())
+        }
+        suspend fun write(value: Conversation): String {
+            trace += "attempt"
+            val stamp = value.proof().stamp()
+            if (transaction) staged = value else commit(value)
+            afterWrite()
+            return stamp
+        }
+        suspend fun insertSession(value: Conversation): String {
+            check(value.id !in disk && value.historyOwner == value.id)
+            return write(value)
+        }
+        suspend fun updateConversation(value: Conversation, allowShrink: Boolean, expectedStamp: String): String {
+            disk.getValue(value.id).proof().requireSource(expectedStamp)
+            return write(value)
+        }
+        suspend fun updateNativeEdit(value: Conversation, baseline: EditBaseline, allowShrink: Boolean) =
+            updateConversation(value, allowShrink, baseline.proof.stamp())
+    }
+    var failRead = false
+    val upload = File(dir, id.toString())
+    val destination = upload.resolve(FileFolders.UPLOAD).resolve("copy")
+    private val filesManager = object {
+        val context = object {
+            val filesDir = upload
+            val contentResolver = object {
+                fun openInputStream(uri: Uri) = if (failRead) null else File(uri).inputStream()
+            }
+        }
+        fun getFileNameFromUri(uri: Uri) = File(uri).name
+        fun getFileMimeType(uri: Uri) = "image/png"
+        fun buildUuidFileName(displayName: String, mimeType: String) = destination.name
+        fun guessMimeType(file: File, name: String) = "image/png"
+        fun trackManagedFile(folder: String, file: File, displayName: String, mimeType: String) {
+            copies += file
+            afterCopy()
+        }
+        // COPY
+        fun deleteChatFiles(files: List<Uri>) = files.forEach {
+            check(File(it) in copies && File(it).delete())
+            trace += "delete"
+        }
+    }
+    private val settingsStore = object {
+        val settingsFlow = MutableStateFlow(Settings(emptyList()))
+        fun awaitLoaded() = settingsFlow.value
+    }
+    private val memoryConsolidationScheduler = object {
+        fun onConversationForked(fork: Conversation) {
+            check(fork.id in disk)
+            trace += "memory"
+        }
+    }
+    private fun dispatchNextQueuedMessage(key: Uuid) {
+        check(key in disk)
+        trace += "published"
+    }
+    private fun request() { trace += "request" }
+    fun strict() = current && attached
+    private enum class ToastType { Warning, Error }
+    private fun toast(text: String, type: ToastType) {}
+    private val mainHandler = object { fun post(block: () -> Unit) = block() }
+    private val onOpenConversation: ((Uuid) -> Unit)? = { key ->
+        check(key in disk && key != id)
+        trace += "navigate"
+    }
+    // UI
+    suspend fun fork(native: Boolean = false) = coroutineScope {
+        if (native) {
+            forkConversationAtMessage(id, source.messageNodes[1].currentMessage.id)
+            return@coroutineScope
+        }
+        val vm = object {
+            val conversation = session.state
+            val viewModelScope = this@coroutineScope
+            val chatService = this@Trial
+            val _conversationId = id
+            // VM
+        }
+        // BRANCH
+        check(branchCreate(1) == "")
+    }
+    fun start(command: String) {
+        when (command) {
+            "continue" -> continueGeneration(id, valid = ::strict)
+            "sysgen" -> generateSystemNarration(id, "test", valid = ::strict)
+            "impersonate" -> impersonateDraft(id, null, ::strict) {}
+            "regenerate" -> triggerGeneration(id, requireAttachment = true, valid = ::strict)
+            "trigger" -> triggerGeneration(id) { current }
+            "native" -> continueGeneration(id)
+            else -> error(command)
+        }
+    }
+    // METHODS
+}
+
+fun main(args: Array<String>) = runTest {
+    val r1 = args[0].toBoolean()
+    val dir = File(args[1])
+    fun trial(pending: Boolean = true) = Trial(backgroundScope, dir, pending)
+    if (r1) {
+        val t = trial()
+        t.beforeSave = { key ->
+            val empty = t.sessionManager.getOrCreate(key).state.value
+            check(empty.title.isBlank() && empty.messageNodes.isEmpty() && key !in t.disk)
+        }
+        t.fork()
+        println("P01 ${t.failure} ${t.trace} copies=${t.copies.count { it.exists() }}")
+        check(t.failure?.message == "Conversation change rejected" && t.trace.isEmpty() && t.disk.size == 1)
+        check(t.copies.single().exists())
+        val partial = trial()
+        partial.failRead = true
+        partial.fork()
+        check(partial.failure != null && partial.destination.exists())
+        println("P01 failed read left a partial file")
+        for (command in listOf("continue", "sysgen", "impersonate", "regenerate")) {
+            val x = trial()
+            x.session.saveMutex.lock()
+            x.start(command)
+            runCurrent()
+            check(x.session.getJob()?.isActive == true && x.trace.isEmpty())
+            x.attached = false
+            x.session.saveMutex.unlock()
+            runCurrent()
+            println("P02 $command ${x.trace} ${x.failure}")
+            check(x.trace == listOf("attempt", "edit", "published"))
+            check(x.disk[x.id] == x.session.state.value && x.disk[x.id] != x.source)
+        }
+        return@runTest
+    }
+    var cases = 0
+    fun Trial.verify(name: String, vararg expected: String) {
+        check(original.readText() == "neutral")
+        check(inbox.take(key) == "null")
+        check(trace == expected.toList()) { "$name $trace $failure" }
+        println("$name $trace copies=${copies.size} remaining=${copies.count { it.exists() }} error=${failure?.message}")
+        cases++
+    }
+    for (scenario in listOf("T01.1-3", "T01.4", "T02.1", "T02.2", "T02.3", "T02.4", "T02.5",
+                            "untrusted", "rollback", "expired mid-copy", "cancel after commit")) {
+        val t = trial()
+        var dest: ConversationSession? = null
+        val gate = CompletableDeferred<Unit>()
+        t.beforeSave = { key ->
+            check(key != t.id && key !in t.disk)
+            val new = t.sessionManager.getOrCreate(key)
+            dest = new
+            check(new.state.value.title.isBlank() && new.state.value.messageNodes.isEmpty())
+            if (scenario == "T02.2") check(new.saveMutex.tryLock())
+            if (scenario == "untrusted") new.contentTrusted = false
+        }
+        if (scenario == "T02.1" || scenario == "T01.4") t.attached = false
+        if (scenario == "expired mid-copy") t.afterCopy = { t.attached = false }
+        t.afterWrite = {
+            if (scenario == "rollback") error("database error")
+            if (scenario == "T02.3" || scenario == "T02.4") gate.await()
+        }
+        lateinit var job: Job
+        t.afterCommit = {
+            if (scenario == "T02.5") t.attached = false
+            if (scenario == "cancel after commit") {
+                job.cancel()
+                t.attached = false
+            }
+        }
+        job = launch { t.fork(scenario == "T01.4") }
+        runCurrent()
+        if (scenario == "T02.2") {
+            check(job.isActive && t.trace.isEmpty())
+            t.attached = false
+            dest!!.saveMutex.unlock()
+        }
+        if (scenario == "T02.3" || scenario == "T02.4") {
+            check(job.isActive && t.trace == listOf("attempt") && t.disk.size == 1)
+            check(dest!!.state.value.messageNodes.isEmpty())
+            if (scenario == "T02.4") {
+                t.sessionManager.release(t.id)
+                t.sessionManager.removeIfIdle(t.session)
+                check(t.sessionManager.acquire(t.id) !== t.session)
+            } else t.attached = false
+            gate.complete(Unit)
+        }
+        job.join()
+        check(t.disk[t.id] == t.source && t.session.state.value == t.source)
+        if (scenario.startsWith("T01") || scenario == "T02.5" || scenario == "cancel after commit") {
+            check(t.failure == null) { t.failure.toString() }
+            val fork = t.disk.values.single { it.id != t.id }
+            val src = t.source
+            check(fork.historyOwner == fork.id && fork.title == "Sample(1)")
+            check(fork.assistantId == src.assistantId && fork.config == src.config &&
+                fork.modeInjectionIds == src.modeInjectionIds && fork.lorebookIds == src.lorebookIds &&
+                fork.customSystemPrompt == src.customSystemPrompt && fork.workspaceCwd == src.workspaceCwd &&
+                fork.folderId == src.folderId)
+            check(fork.messageNodes.size == 2 && fork.messageNodes.none { n -> src.messageNodes.any { it.id == n.id } })
+            check(fork.messageNodes[1].copy(id = src.messageNodes[1].id) == src.messageNodes[1])
+            val first = fork.currentMessages.first()
+            val local = t.copies.single()
+            check(first.id == src.currentMessages.first().id && local.readText() == "neutral")
+            check(first.parts == listOf(t.file.copy(url = local.toURI().toString())))
+            check(dest!!.state.value.copy(messageEpoch = fork.messageEpoch) == fork)
+            if (scenario == "T01.4") t.verify(scenario, "attempt", "create", "published", "memory")
+            else if (scenario.startsWith("T01")) t.verify(scenario, "attempt", "create", "published", "memory", "navigate")
+            else t.verify(scenario, "attempt", "create", "published")
+        } else {
+            check((scenario == "T02.1" || t.failure != null) && t.disk.size == 1 && t.copies.none { it.exists() })
+            check(dest?.state?.value?.messageNodes.isNullOrEmpty())
+            when (scenario) {
+                "T02.1" -> t.verify(scenario)
+                "T02.3", "T02.4", "rollback" -> t.verify(scenario, "attempt", "delete")
+                else -> t.verify(scenario, "delete")
+            }
+        }
+    }
+    for (collision in listOf(false, true)) {
+        val t = trial()
+        t.failRead = !collision
+        if (collision) {
+            t.destination.parentFile.mkdirs()
+            t.destination.writeText("existing")
+        }
+        t.beforeSave = { t.attached = false }
+        t.fork()
+        check(t.failure != null && t.disk.size == 1 && t.copies.isEmpty())
+        if (collision) check(t.destination.readText() == "existing") else check(!t.destination.exists())
+        t.verify("copy failure collision=$collision")
+    }
+    trial().apply {
+        val empty = Conversation.ofId(Uuid.random(), Uuid.random())
+        check(runCatching { saveConversation(empty.id, empty) }.isFailure && disk.size == 1)
+        verify("T02.6")
+    }
+
+    val commands = listOf("continue", "sysgen", "impersonate", "regenerate")
+    for (command in commands + listOf("trigger", "native")) {
+        for (scenario in listOf("wait", "committed", "fast", "transaction", "success")) {
+            val t = trial(scenario != "fast")
+            val gate = CompletableDeferred<Unit>()
+            val limited = command !in commands
+            if (command == "native") t.attached = false
+            if (scenario == "wait" || scenario == "fast") t.session.saveMutex.lock()
+            if (scenario == "transaction") t.afterWrite = { gate.await() }
+            if (scenario == "committed") t.afterCommit = { t.attached = false }
+            t.start(command)
+            runCurrent()
+            when (scenario) {
+                "wait" -> {
+                    check(t.trace.isEmpty() && t.session.getJob()?.isActive == true)
+                    t.attached = false // old attachment remains invalid even if a new one mounts
+                    t.session.saveMutex.unlock()
+                }
+                "transaction" -> {
+                    check(t.trace == listOf("attempt") && t.session.state.value == t.source && t.disk[t.id] == t.source)
+                    t.current = false
+                    gate.complete(Unit)
+                }
+                "fast" -> {
+                    check(t.trace == listOf("request"))
+                    t.session.saveMutex.unlock()
+                }
+            }
+            runCurrent()
+            val name = "$command $scenario"
+            val rejected = (scenario == "wait" && !limited) || (scenario == "transaction" && command != "native")
+            if (rejected || scenario == "fast") {
+                check(t.disk[t.id] == t.source && t.session.state.value == t.source)
+                when (scenario) {
+                    "transaction" -> t.verify(name, "attempt")
+                    "fast" -> t.verify(name, "request")
+                    else -> t.verify(name)
+                }
+            } else {
+                val saved = t.disk.getValue(t.id)
+                val tail = saved.currentMessages.last()
+                check(tail.id == t.target.id && saved.messageNodes.last().id == t.source.messageNodes.last().id)
+                check((tail.parts.single() as UIMessagePart.Tool).output.single().toString().contains("cancelled"))
+                check(saved.messageNodes.dropLast(1) == t.source.messageNodes.dropLast(1))
+                check(t.session.state.value == saved.copy(messageEpoch = saved.messageEpoch + 1))
+                if (scenario == "committed" && !limited) t.verify(name, "attempt", "edit", "published")
+                else t.verify(name, "attempt", "edit", "published", "request")
+            }
+        }
+    }
+    for (scenario in listOf("session", "message", "parts", "node", "append", "metadata", "sql conflict")) {
+        val t = trial()
+        val gate = CompletableDeferred<Unit>()
+        val inTransaction = scenario in listOf("append", "session")
+        if (inTransaction) t.afterWrite = { gate.await() } else t.session.saveMutex.lock()
+        t.start("continue")
+        runCurrent()
+        check(t.session.getJob()?.isActive == true)
+        val nodes = t.source.messageNodes
+        val last = nodes.last()
+        val replacement = when (scenario) {
+            "message" -> last.copy(messages = listOf(t.target.copy(id = Uuid.random())))
+            "parts" -> last.copy(messages = listOf(t.target.copy(parts = listOf(UIMessagePart.Text("new")))))
+            "node" -> last.copy(id = Uuid.random())
+            else -> last
+        }
+        val live = when (scenario) {
+            "append" -> t.source.copy(messageNodes = nodes + MessageNode.of(UIMessage.user("later")))
+            "metadata" -> t.source.copy(title = "latest")
+            else -> t.source.copy(messageNodes = nodes.dropLast(1) + replacement)
+        }
+        t.session.updateConversation(live)
+        if (scenario == "session") {
+            t.sessionManager.cleanup()
+            check(t.sessionManager.acquire(t.id) !== t.session)
+        }
+        if (scenario == "sql conflict") t.disk[t.id] = t.source.copy(messageNodes = nodes.dropLast(1))
+        val disk = t.disk.getValue(t.id)
+        if (inTransaction) gate.complete(Unit) else t.session.saveMutex.unlock()
+        runCurrent()
+        if (scenario == "metadata") {
+            check(t.disk[t.id]?.title == "latest" && t.session.state.value.title == "latest")
+            t.verify(scenario, "attempt", "edit", "published", "request")
+        } else {
+            check(t.disk[t.id] == disk && t.session.state.value == live)
+            if (scenario == "session") check(t.sessionManager.get(t.id)!!.state.value == t.source)
+            if (inTransaction) t.verify(scenario, "attempt") else t.verify(scenario)
+        }
+    }
+    println("PASS $cases persistence scenarios")
+}

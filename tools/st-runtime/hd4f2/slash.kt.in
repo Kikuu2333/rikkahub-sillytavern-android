@@ -221,6 +221,7 @@ private class Trial {
     val errors = mutableListOf<String>()
     fun addError(e: Exception, id: Uuid, title: String) { errors.add(e.message.orEmpty()) }
     fun finishInterruptedPendingTools(id: Uuid) {}
+    fun finishInterruptedPendingTools(session: ConversationSession, valid: () -> Boolean) {}
     var atStartup: () -> Unit = {}
     fun needsMvuStartup(settings: Any, assistant: Uuid): Boolean {
         atStartup()
@@ -276,6 +277,7 @@ private class Trial {
             fun existsConversationById(id: Uuid) = true
         }
         suspend fun write(): String = error("unexpected insertSession")
+        val onEditStored: (() -> Unit)? = null
         // TRANSACTION
         error("missing edit")
     }
