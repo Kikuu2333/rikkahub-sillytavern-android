@@ -463,9 +463,18 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 throw RangeError('Invalid rotation');
             }
             // Only begin and middle address nodes inside the half-open range.
-            for (const key of bounds.slice(0, 2)) if (key < 0) checkStructure(key);
+            const relatives = [[bounds[0], b], [bounds[1], m]].filter(([key]) => key < 0);
+            for (const [key] of relatives) checkStructure(key);
             const rows = structuralRows(b + '-' + (e - 1));
             if (rows.length !== e - b) throw RangeError('Invalid rotation');
+            // An external append can move a relative boundary without replacing any absolute slot.
+            for (const [key, index] of relatives) {
+                const prior = seen.get(key);
+                const row = rows[index - b];
+                if (prior && (row.index !== index || identity(prior) !== identity(row))) {
+                    throw Error('Stale relative message');
+                }
+            }
             commit(rows.map(row => ({ row, message: {} })), m - b);
         },
         getMvuData(option) {

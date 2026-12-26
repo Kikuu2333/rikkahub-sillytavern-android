@@ -146,3 +146,30 @@ Chromium/JVM 对照中，修复前插入后用原地址删除，快照变化，�
 | 生产 shim 与两个测试文件的 node --check、git diff --check | 通过 |
 
 本次未构建 APK、未修改其他分支。HD-4F.2.2A-R1 等待独立复审。
+
+## HD-4F.2.2A-R2 轮转的负数相对地址
+
+起点为 `review/hd-4f-2-2a` 上的 R1 提交 `9763b0cda7a0271382aeeaaac81899cc3f807696`。开始时本地、跟踪分支与远端 HEAD 一致，工作区和暂存区干净。
+
+`message-data.js` 的 read 会在 seen 中同时记录负数地址和绝对楼层。外部追加消息后，原绝对楼层仍然有效，负数地址却可能已指向另一节点。R1 的 rotate 只对负数地址检查已知冲突，structuralRows 只按绝对楼层核对身份，因而会用当前凭据提交错误轮转。
+
+本次仅改 rotate。负数 begin 和 middle 仍先接受 checkStructure 检查。取得原有区间快照后，用解析出的展示索引减去区间起点定位行，核对行索引，并通过 identity 比较 seen 中该负数地址的历史身份。比较包括会话、运行时代次、节点、选中 Swipe 和有序 Swipe UUID，不含变量 revision。保留排他 end 语义，不增加桥读取，不覆盖历史，也不改变带来源写入的重新认领流程。
+
+### 生产 shim 对照测试
+
+在 `tools/st-runtime/message-data.test.mjs` 的 R1 用例后追加三项，复用记录桥。对照时只更换生产实现，R1 通过 1/3，R2 通过 3/3。以下楼层从 0 开始计数。
+
+| 用例 | R1 实测 | R2 预期与实测 |
+|---|---|---|
+| T1 读取 -1 后外部追加，调用 rotate(0, -1, 6) | 分界点从 4 移到 5，错误提交 1 次，rotate=5 | 请求 0-5，抛出 Stale relative message，零提交 |
+| T2 读取 -3 后外部追加，调用 rotate(-3, 4, 6) | 起点从 2 移到 3，错误提交 1 次，rotate=1 | 请求 3-5，桥只返回对应三行，抛出 Stale relative message，零提交 |
+| T3 读取 -1 后同一分支变量 revision 从 4 变为 5，调用 rotate(0, -1, 5) | 正常提交 1 次 | 仍只提交 1 次，rotate=4，逐项核对五个节点的顺序、分支及空 changes 和 edits，无变量覆盖 |
+
+### 回归结果
+
+- `node --test tools/st-runtime/message-data.test.mjs` 通过 96/96。F14.3 通过 29/29，含原有 16 项、R1 10 项和 R2 3 项。F19 通过 1/1，R03 通过 2/2。
+- `node --test tools/st-runtime/*.test.mjs tools/st-runtime/hd4f2/draft.cjs` 从 151/152 变为 154/155。唯一失败仍在 `native-events.test.mjs:117`，与本次实跑的 R1 基线比较，旧保存调用正则、实际输入和断言堆栈一致。未修改该测试。
+- `node tools/st-runtime/mvu-browser.cjs --f19` 复用已有 JVM 测试类，Chromium 联合回归退出 0，覆盖状态栏、过期访问拒绝、Swipe 切换和 R1 地址复用。
+- 生产文件和测试文件的 `node --check`、`git diff --check` 通过。未改 Kotlin、Room、F19 或 R03 生产逻辑，未构建 APK 或执行真机测试。
+
+**HD-4F.2.2A-R2 候选完成，等待独立复审。**

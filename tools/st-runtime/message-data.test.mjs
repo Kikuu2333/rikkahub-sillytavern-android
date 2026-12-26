@@ -1168,3 +1168,44 @@ test('F14.3 R1 T6 stable identities allow Swipe and deletion across variable rev
     assert.equal(f.last().selected, 0);
     assert.deepEqual(f.last().changes, []);
 });
+
+function rotationFixture(t, key) {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    const rows = Array.from({ length: 5 }, (_, i) => ({
+        ...structuredClone(f.raw), message_id: i, id: 'node-' + i, swipe_ids: ['a-' + i, 'b-' + i],
+    }));
+    const snapshot = f.source.snapshot;
+    Object.assign(snapshot, { count: 5, last: rows[4].id, rows: [rows.at(key)] });
+    assert.equal(api.getChatMessages(key)[0].message_id, 5 + key);
+    return { ...f, api, rows, snapshot };
+}
+
+for (const [name, key, begin, middle, first] of [
+    ['T1 relative middle', -1, 0, -1, 0],
+    ['T2 relative begin', -3, -3, 4, 3],
+]) test('F14.3 R2 ' + name + ' cannot follow an external append', t => {
+    const { api, rows, snapshot, reads, requests } = rotationFixture(t, key);
+    // Only the native projection changes. Return exactly the requested rotation interval.
+    rows.push({ ...rows[0], message_id: 5, id: 'node-5', swipe_ids: ['a-5', 'b-5'] });
+    Object.assign(snapshot, { count: 6, last: rows[5].id, rows: rows.slice(first) });
+    assert.throws(() => api.rotate(begin, middle, 6), /Stale relative message/);
+    assert.deepEqual(reads, [{ range: key }, { count: true }, { range: first + '-5', identities: true }]);
+    assert.equal(requests.length, 0);
+    assert.deepEqual(requests, []);
+});
+
+test('F14.3 R2 T3 a revision change permits relative rotation without variable writes', t => {
+    const { api, rows, snapshot, requests } = rotationFixture(t, -1);
+    rows[4].revisions[1] = '5';
+    rows[4].variables[1] = { concurrent: true };
+    snapshot.rows = rows;
+    api.rotate(0, -1, 5);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], {
+        token: '1', chat: 'A', rotate: 4,
+        patches: rows.map(row => ({
+            message_id: row.message_id, node: row.id, selected: 1, ids: row.swipe_ids, changes: [], edits: {},
+        })),
+    });
+});
