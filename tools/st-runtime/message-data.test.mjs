@@ -959,3 +959,34 @@ test('F19 aggregate is detached and never advances, taints or clears optimistic 
     getAllVariables();
     await assert.rejects(api.setChatMessages([{ message_id: 0, swipe_id: 1 }]), /Stale/);
 });
+
+test('R03 scoped bridge failure cannot resurrect a value from another document', t => {
+    const { bridge } = fixture(t);
+    const option = { type: 'character', character_id: 'card' };
+    let valid = true;
+    bridge.getScopedVariablesJson = bridge.scopedVariableRequest = () => valid ? '{"old":1}' : '';
+    window.__rikkaVariables = createVariablePort(bridge, 'A', () => valid);
+    assert.equal(getVariables(option).old, 1);
+    valid = false;
+    window.__rikkaVariables = createVariablePort(bridge, 'B', () => true);
+    assert.throws(() => getVariables(option), /rejected/i);
+});
+
+test('R03 pending scoped updater cannot publish through a replacement document', async t => {
+    const { bridge } = fixture(t);
+    const writes = [];
+    bridge.getScopedVariablesJson = () => '{}';
+    bridge.replaceScopedVariables = (...args) => writes.push(args);
+    bridge.scopedVariableRequest = (key, scope, edit) => {
+        if (edit) writes.push([key, scope, edit]);
+        return '{}';
+    };
+    const option = { type: 'script', script_id: 'shared' };
+    window.__rikkaVariables = createVariablePort(bridge, 'A', () => true);
+    const late = updateVariablesWith(async () => ({ late: true }), option);
+    window.__rikkaVariables = createVariablePort(bridge, 'B', () => true);
+    await assert.rejects(late, /expired/i);
+    assert.deepEqual(writes, []);
+    replaceVariables({ live: true }, option);
+    assert.deepEqual(writes, [['B', 'script:shared', '{"live":true}']]);
+});

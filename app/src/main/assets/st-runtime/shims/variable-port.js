@@ -179,6 +179,12 @@ export function createVariablePort(bridge, key, current) {
         // Parsed once, with no source entry, mirror or message write history.
         return object(JSON.parse(raw));
     }
-    const port = { key, read, replace, update, mirror, commit, add, aggregate };
+    function scoped(scope, edit) {
+        if (!current()) throw Error('Expired variable document');
+        const raw = bridge.scopedVariableRequest(key, scope, edit === undefined ? '' : JSON.stringify(edit));
+        if (!raw || !current()) throw Error('Scoped variable request rejected');
+        return object(JSON.parse(raw));
+    }
+    const port = { key, read, replace, update, mirror, commit, add, aggregate, scoped };
     return port;
 }

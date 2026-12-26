@@ -1009,9 +1009,12 @@ function panelKey() {
     return window.__rikkaPanelMessageKey?.split('#').slice(0, 2).join('#') || null;
 }
 
+// A navigation can replace a panel document without changing the chat generation.
+let panelDocumentCurrent = () => false;
 window.__rikkaResetMessageApi = run => {
     window.__rikkaMessages = createMessageApi(window.RikkaBridge,
-        () => !run || isCurrent(run), panelKey, reflectMessageWrites, () => run?.eventTarget);
+        () => run ? isCurrent(run) : !window.__RIKKA_PANEL_MODE__ || panelDocumentCurrent(),
+        panelKey, reflectMessageWrites, () => run?.eventTarget);
 };
 window.__rikkaResetMessageApi(null);
 
@@ -2467,6 +2470,7 @@ window.__rikkaFrameMessages = (valid, owner, frame) => {
     const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites,
         () => owner?.eventTarget, arrayHistory);
     const scriptId = frame?.__rikkaVariableScriptId || '';
+    valid.scriptId = scriptId;
     const scoped = new WeakMap();
     function currentApi() {
         const target = owner?.eventTarget;
@@ -7330,7 +7334,10 @@ function installUniversalFloatingAndTtsBridge() {
         console.log(`${LOG_PREFIX} booting in PANEL mode ...`);
         if (typeof $ === 'undefined') safeWarn('jQuery missing! shims may break.');
         const key = callBridge('panelVariableKey');
-        if (key) bindVariables(key, () => callBridge('panelVariableKey') === key);
+        if (key) {
+            panelDocumentCurrent = () => callBridge('panelVariableKey') === key;
+            bindVariables(key, panelDocumentCurrent);
+        }
         refreshForPanelMode();
         emitToHost('panel_ready', { version: '1.1.0' });
         installPanelMode();

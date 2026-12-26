@@ -185,6 +185,70 @@ class TavernMessageDataTest {
         assertTrue(dir.delete())
     }
 
+    @Test fun staleDocumentsCannotReadOrPublishAcrossRebindAndReopen() {
+        val other = chat.copy(id = Uuid.random(), assistantId = Uuid.random())
+        val old = RuntimeBinding().bind(chat.id.toString(), chat.assistantId.toString())
+        val next = old.bind(other.id.toString(), other.assistantId.toString())
+        var active = old
+        val dir = java.nio.file.Files.createTempDirectory("switch").toFile()
+        val file = dir.resolve("vars.json")
+        fun reopen() = VariableStorage(background = false).apply { initialize(file, emptyMap(), emptyMap()) }
+        val store = reopen()
+        val key = "${first.id}#${first.currentMessage.id}"
+        val aData = JsonObject(mapOf("chat" to JsonPrimitive("A")))
+        val bData = JsonObject(mapOf("chat" to JsonPrimitive("B")))
+        store.replaceChat(chat.id.toString(), aData)
+        store.replaceChat(other.id.toString(), bData)
+        val scope = "char:${other.assistantId}"
+        store.replaceScoped(scope, bData)
+        val version = store.mutationVersion
+        var afterRead = {}
+        var published = false
+        fun port(c: Conversation) = TavernMessagePort(c.id.toString(), {
+            c.messageRows(null, it).also { afterRead() }
+        }) { _, valid ->
+            active = next
+            valid().also { published = it }
+        }
+        val oldPort = port(chat)
+        fun oldRead() = oldPort.allVariables(old, store, key, "") { active === old }
+        val rendered = oldRead()
+        assertEquals(aData.toString(), rendered)
+        afterRead = { active = next }
+        assertEquals("", oldRead()) // switch between projection and response
+        assertEquals("", oldRead()) // already retired
+        val current = port(other).allVariables(next, store, key, "") { active === next }
+        assertEquals(bData.toString(), current)
+        // A previous display can still coexist with the new document.
+        assertEquals(aData.toString(), rendered)
+        assertEquals("", port(other).allVariables(old, store, key, "") { true })
+        active = next.bind(old.chatId, old.assistantId)
+        assertEquals("", oldRead()) // A -> B -> A, same IDs, new generation
+        active = old
+        assertFalse(oldPort.write(chat.patch().toString(), "1") { active === old })
+        assertFalse(published)
+        active = old
+        var checks = 0
+        fun valid(): Boolean {
+            if (++checks == 2) active = next
+            return active === old
+        }
+        assertTrue(runCatching { store.scopedRequest(scope, aData.toString(), ::valid) }.isFailure)
+        active = old
+        checks = 0
+        assertTrue(runCatching {
+            store.request(oldPort.chat, "chat", """{"add":"late","value":1}""", ::valid)
+        }.isFailure)
+        assertEquals(version, store.mutationVersion)
+        assertTrue(store.flushNow())
+        val disk = reopen()
+        assertEquals(aData, disk.getChat(oldPort.chat))
+        assertEquals(bData, disk.getChat(other.id.toString()))
+        assertEquals(bData, disk.getScoped(scope))
+        assertTrue(file.delete())
+        assertTrue(dir.delete())
+    }
+
     @Test fun targetedReadsAndSwitches() {
         val next = chat.apply(chat.patch(1, 0)).apply(chat.patch())
         val row = Json.parseToJsonElement(next.messageRows(null, """{"range":-1}"""))

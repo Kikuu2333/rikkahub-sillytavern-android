@@ -18,7 +18,7 @@ module.exports = async page => {
     for (const suffix of ['', '#fullscreen', '#2']) {
         await page.goto(url + '?surface=' + encodeURIComponent(suffix) + suffix);
         await page.waitForFunction(() => window.__rikkaVariables);
-        const result = await page.evaluate(() => {
+        const result = await page.evaluate(async () => {
             const bar = document.body.appendChild(document.createElement('output'));
             const render = () => {
                 const state = getAllVariables();
@@ -34,12 +34,17 @@ module.exports = async page => {
             const restored = render();
             const count = TavernHelper.getAllVariables().stat_data?.count;
             const after = rpc('version');
+            const pending = updateVariablesWith(async v => v, { type: 'message', message_id: 0 });
             window.key = rpc('open');
             let expired = false;
             try { render(); } catch { expired = true; }
-            return { first, restored, count, expired, calls, unchanged: before === after };
+            let staleRead = false, staleUpdate = false;
+            try { getChatMessages(0); } catch { staleRead = true; }
+            try { await pending; } catch { staleUpdate = true; }
+            return { first, restored, count, expired, staleRead, staleUpdate, calls, unchanged: before === after };
         });
-        assert.deepEqual(result, { first: '0', restored: '0', count: 0, expired: true, calls: 3, unchanged: true });
+        assert.deepEqual(result, { first: '0', restored: '0', count: 0, expired: true,
+            staleRead: true, staleUpdate: true, calls: 3, unchanged: true });
         console.log('F19 status', suffix || 'inline', result);
     }
 };

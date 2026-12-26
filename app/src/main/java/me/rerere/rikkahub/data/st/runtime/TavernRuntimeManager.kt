@@ -3087,7 +3087,6 @@ object TavernRuntimeManager {
                 })
             }
         }
-        private var panelBinding: RuntimeBinding? = null
         private val settingsDocument = SettingsVariableDocument()
 
         internal fun navigation(url: String) {
@@ -3107,9 +3106,7 @@ object TavernRuntimeManager {
         private fun accepts(source: RuntimeBinding, port: TavernMessagePort): Boolean {
             if (settingsDocument.settings || source !== binding || port !== messagePort || source.chatId != port.chat || host == null) return false
             if (!panel) return host === webView
-            if (auxWebViews[host] != "panel") return false
-            if (panelBinding == null) panelBinding = source
-            return panelBinding === source
+            return panelOwner === source && auxWebViews[host] == "panel"
         }
 
         @JavascriptInterface
@@ -3248,7 +3245,8 @@ object TavernRuntimeManager {
             val source = binding
             val port = messagePort ?: return "null"
             if (!accepts(source, port)) return "null"
-            return port.rows(request, source.generation.toString())
+            val rows = port.rows(request, source.generation.toString())
+            return if (accepts(source, port)) rows else "null"
         }
 
         @JavascriptInterface
@@ -3377,17 +3375,36 @@ object TavernRuntimeManager {
             return triggerSlash(cmd)
         }
 
+        // Managed shims carry the original document through async scoped updates.
+        @JavascriptInterface
+        fun scopedVariableRequest(key: String, scopeKey: String, data: String): String = runCatching {
+            val source = binding
+            val valid = variableAccess(key)
+            val scope = if (scopeKey == "char:") {
+                "char:" + checkNotNull(source.assistantId?.takeIf { it.isNotBlank() })
+            } else scopeKey
+            TavernVariableStore.scopedRequest(scope, data) {
+                if (settingsDocument.settings) {
+                    host != null && host === webView && settingsDocument.accepts(key)
+                } else {
+                    binding === source && source.chatId?.let(valid) == true
+                }
+            }
+        }.getOrDefault("")
+
         /** 读取 `character` / `preset` / `script` 等独立作用域变量 JSON。 */
         @JavascriptInterface
         fun getScopedVariablesJson(scopeKey: String): String {
             if (scopeKey.isBlank()) return "{}"
+            if (panel) return scopedVariableRequest(panelVariableKey(), scopeKey, "")
             return TavernVariableStore.getScoped(scopeKey).toString()
         }
 
         /** 写入 `character` / `preset` / `script` 等独立作用域变量 JSON。 */
         @JavascriptInterface
         fun replaceScopedVariables(scopeKey: String, data: String): Boolean {
-            if (scopeKey.isBlank()) return false
+            if (scopeKey.isBlank() || data.isBlank()) return false
+            if (panel) return scopedVariableRequest(panelVariableKey(), scopeKey, data).isNotEmpty()
             return runCatching {
                 val obj = json.decodeFromString(JsonObject.serializer(), data)
                 TavernVariableStore.replaceScoped(scopeKey, obj)

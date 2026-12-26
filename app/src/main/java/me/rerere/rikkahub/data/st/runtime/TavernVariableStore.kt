@@ -183,6 +183,18 @@ internal open class VariableStorage(
     fun replaceGlobal(obj: JsonObject) = synchronized(lock) { publish(null, obj) }
     fun replaceChat(chatKey: String, obj: JsonObject) = synchronized(lock) { publish(chatKey, obj) }
 
+    internal fun scopedRequest(scope: String, data: String, valid: () -> Boolean): String {
+        check(valid())
+        val update = data.takeIf { it.isNotEmpty() }?.let { json.parseToJsonElement(it).jsonObject }
+        return synchronized(lock) {
+            check(file != null && scope.isNotBlank() && valid())
+            if (update == null) getScoped(scope).toString() else {
+                replaceScoped(scope, update)
+                "{}"
+            }
+        }
+    }
+
     fun replaceScoped(scopeKey: String, obj: JsonObject) = synchronized(lock) {
         check(file != null)
         require(scopeKey.isNotBlank() && obj.size <= 5000)

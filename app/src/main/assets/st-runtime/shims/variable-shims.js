@@ -13,13 +13,10 @@ import { deepClone } from './clone-util.js';
 import { messages } from './message-data.js';
 
 
-const _scopedVarMemory = {};
-
 function resolveScopeKey(option) {
     const t = String((option && option.type) || 'chat');
-    const ctx = getCtx() || {};
     if (t === 'character') {
-        const cid = option.character_id ?? option.character ?? ctx.characterId ?? ctx.name2 ?? 'default';
+        const cid = option.character_id ?? option.character ?? '';
         return 'char:' + String(cid);
     }
     if (t === 'preset') {
@@ -27,7 +24,7 @@ function resolveScopeKey(option) {
         return 'preset:' + String(pid);
     }
     if (t === 'script') {
-        let sid = option.script_id;
+        let sid = option.script_id ?? window.__rikkaVariableGuard?.scriptId;
         if (!sid && typeof window.getScriptId === 'function') {
             try { sid = window.getScriptId(); } catch (_e) { /* noop */ }
         }
@@ -36,37 +33,8 @@ function resolveScopeKey(option) {
     return t + ':default';
 }
 
-function getScopedVariablesMap(option) {
-    const key = resolveScopeKey(option);
-    try {
-        const b = window.RikkaBridge || (window.parent && window.parent.RikkaBridge);
-        if (b && typeof b.getScopedVariablesJson === 'function') {
-            const raw = b.getScopedVariablesJson(key);
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                    _scopedVarMemory[key] = parsed;
-                    return parsed;
-                }
-            }
-        }
-    } catch (_e) { /* noop */ }
-    if (!_scopedVarMemory[key] || typeof _scopedVarMemory[key] !== 'object') {
-        _scopedVarMemory[key] = {};
-    }
-    return _scopedVarMemory[key];
-}
-
-function setScopedVariablesMap(option, variables) {
-    const key = resolveScopeKey(option);
-    const clean = (variables && typeof variables === 'object' && !Array.isArray(variables)) ? deepClone(variables) : {};
-    _scopedVarMemory[key] = clean;
-    try {
-        const b = window.RikkaBridge || (window.parent && window.parent.RikkaBridge);
-        if (b && typeof b.replaceScopedVariables === 'function') {
-            b.replaceScopedVariables(key, JSON.stringify(clean));
-        }
-    } catch (_e) { /* noop */ }
+function cleanScoped(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
 function getCtx() {
@@ -84,7 +52,7 @@ function get_variables_without_clone(option) {
         case 'character':
         case 'preset':
         case 'script': {
-            return getScopedVariablesMap(option);
+            return variablePort().scoped(resolveScopeKey(option));
         }
         case 'extension': {
             return _.get(ctx.extensionSettings, option.extension_id, {});
@@ -115,7 +83,7 @@ export function replaceVariables(variables, option = { type: 'chat' }) {
         case 'character':
         case 'preset':
         case 'script': {
-            setScopedVariablesMap(option, variables);
+            variablePort().scoped(resolveScopeKey(option), cleanScoped(variables));
             break;
         }
         case 'extension': {
@@ -129,6 +97,18 @@ export function replaceVariables(variables, option = { type: 'chat' }) {
 export function updateVariablesWith(updater, option = { type: 'chat' }) {
     if (option?.type === 'message') return messages().updateVariablesWith(updater, option);
     if (option.type === 'chat' || option.type === 'global') return variablePort().update(option.type, updater);
+    if (['character', 'preset', 'script'].includes(option.type)) {
+        const port = variablePort();
+        const guard = window.__rikkaVariableGuard;
+        const scope = resolveScopeKey(option);
+        const finish = value => {
+            if (window.__rikkaVariables !== port || (guard && !guard())) throw Error('Expired scoped variable source');
+            port.scoped(scope, cleanScoped(value));
+            return value;
+        };
+        const result = updater(port.scoped(scope));
+        return result?.then ? result.then(finish) : finish(result);
+    }
     const variables = getVariables(option);
     const result = updater(variables);
     if (result && typeof result.then === 'function') {
