@@ -1,0 +1,444 @@
+package fixture
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.*
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.data.st.script.*
+import me.rerere.rikkahub.service.*
+import org.json.JSONObject
+import kotlin.uuid.Uuid
+
+// ACCESS
+private typealias ChatVM = Trial
+private typealias ToasterState = Unit
+private class ChatInputState {
+    var text = "player"
+    fun isEditing() = false
+    fun setMessageText(value: String) { text = value }
+}
+private class WebView {
+    val replies = mutableListOf<JSONObject>()
+    lateinit var lastScript: String
+    fun evaluateJavascript(js: String, callback: Any?) {
+        lastScript = js
+        val call = js.substringAfter("window.__rikkaPanelCommandResult(").substringBeforeLast(");")
+        val args = org.json.JSONArray("[$call]")
+        replies += JSONObject(args.getString(1)).also { check(it.getString("requestId") == args.getString(0)) }
+    }
+}
+private object RegexStage { const val PERSIST = 1 }
+private class MessageRegexes(vararg args: Any?) {
+    fun parts(parts: List<UIMessagePart>, role: MessageRole, stage: Int, slash: Boolean) = parts
+}
+private object R { object string { const val error_title_send_message = 1 } }
+private const val TAG = "probe"
+
+private class Trial {
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val dispatcher = StandardTestDispatcher()
+    val runtimeScope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val mainHandler = object {
+        val queue = ArrayDeque<() -> Unit>()
+        fun post(block: () -> Unit) { queue.addLast(block) }
+        fun drain() { while (queue.isNotEmpty()) queue.removeFirst()() }
+    }
+    val _conversationId = Uuid.random()
+    val actor = Uuid.random()
+    val chat = _conversationId.toString()
+    val greeting = MessageNode(messages = listOf(UIMessage.assistant("cover"), UIMessage.assistant("opening")), selectIndex = 0)
+    val initial = Conversation(id = _conversationId, assistantId = actor, messageNodes = listOf(greeting))
+    val session = ConversationSession(_conversationId, initial, appScope, {})
+    var live: ConversationSession? = session
+    val conversation = session.state
+    val conversationReady = MutableStateFlow(true)
+    var cleared = false
+    private val sessionManager = object {
+        fun get(id: Uuid) = live?.takeIf { it.id == id }
+        fun getOrCreate(id: Uuid) = checkNotNull(get(id))
+    }
+    val chatService = this
+    var binding = RuntimeBinding().bind(chat, actor.toString())
+    val activeConversationId get() = binding.chatId
+    val inbox = TavernInbox(chat) {}
+    val token = inbox.open()
+    val messagePort: TavernMessagePort? = TavernMessagePort(chat, { error("read") }, { _, _ -> false })
+    val webView: WebView? = null
+    val auxWebViews = mutableMapOf<WebView, String>()
+    private val settingsDocument = object { val settings = false }
+    fun hooks(key: String) = inbox.hooks
+    val TavernRuntimeManager = this
+    val context = Context()
+    val currentContext = MutableStateFlow(context)
+    val currentToaster = MutableStateFlow(Unit)
+    val currentInputState = MutableStateFlow(ChatInputState())
+    val openSlashConversation: (Uuid) -> Unit = {}
+    val vm = this
+    var panelDraft: PanelDraft? = PanelDraft(chat, { currentInputState.value.text }, currentInputState.value::setMessageText)
+    var sends = 0
+    val userMessageSenderWithReceipt: ((String, Boolean, (Boolean) -> Unit) -> Boolean)? = { _, _, _ -> sends++; true }
+    val userMessageSender: ((String) -> Boolean)? = null
+    @Volatile var now = 0L
+    fun onBridgeThread() = false
+    fun appendLog(level: String, msg: String) {}
+    // RUNNER
+    init {
+        TavernEvents.host = inbox
+        val hooks = GenerationHooks(token, binding, { true }, { true })
+        hooks.listening = false
+        inbox.attach(token, hooks)
+        // BIND
+    }
+    inner class Bridge(val host: WebView? = WebView()) {
+        val panel = true
+        val variableChat = chat
+        @Volatile var attachment: Any? = Any()
+        init { auxWebViews[host!!] = "panel" }
+        fun remount() { attachment = null; attachment = Any() }
+        // ACCEPTS
+        // DOCUMENT
+        // COMMAND
+        fun queue(script: String, id: String = "one", startup: Boolean = false, kind: String = "trigger_slash") {
+            val version = panelDraft!!.version()
+            check(panelCommand(JSONObject().put("kind", kind).put("variableKey", panelVariableKey())
+                .put("requestId", id).put("script", script).put("startupListener", startup)
+                .put("text", script).put("version", version).put("draftVersion", version).toString()))
+        }
+        val replies get() = host!!.replies
+    }
+    val bridge = Bridge()
+    // DISPATCH
+    // HOST
+        fun worker() = true
+        fun hasModel() = true
+        fun slashError(reason: String) = "(slash error: $reason)"
+        val unused = java.lang.reflect.Proxy.newProxyInstance(StSlashHost::class.java.classLoader,
+            arrayOf(StSlashHost::class.java)) { _, method, args ->
+                when (method.name) {
+                    "echo", "expandMacros" -> args[0]
+                    else -> error("unexpected call: " + method.name)
+                }
+            } as StSlashHost
+        return object : StSlashHost by unused {
+            // INSERT
+            // INPUT
+        }
+    }
+    // CURRENT
+    // VM
+    private val settingsStore = object {
+        fun awaitLoaded() = this
+        fun getAssistantOf(value: Conversation) = actor
+    }
+    val _generationDoneFlow = MutableSharedFlow<Uuid>()
+    val errors = mutableListOf<String>()
+    fun addError(e: Exception, id: Uuid, title: String) { errors.add(e.message.orEmpty()) }
+    fun finishInterruptedPendingTools(id: Uuid) {}
+    var atStartup: () -> Unit = {}
+    fun needsMvuStartup(settings: Any, assistant: Uuid): Boolean {
+        atStartup()
+        inbox.initialization(token, "committed")
+        return true
+    }
+    // SERVICE
+    var disk = initial
+    var attempts = 0
+    var commits = 0
+    var starts = 0
+    var stamp: String? = null
+    var beforeCommit: () -> Unit = {}
+    var afterCommit: () -> Unit = {}
+    val completed = CompletableDeferred<Unit>()
+    suspend fun handleMessageComplete(id: Uuid, generationType: GenerationType, events: TavernOperation) {
+        check(commits == 1 && disk.messageNodes == conversation.value.messageNodes)
+        starts++
+        val targets = GenerationMessageTargets(conversation.value)
+        session.publishChunk(targets, conversation.value.currentMessages + UIMessage.assistant("reply"))
+        completed.complete(Unit)
+    }
+    fun dispatchNextQueuedMessage(id: Uuid) {}
+    suspend fun saveCurrent(conversationId: Uuid, editNodes: Set<Uuid>, valid: () -> Boolean,
+                            committed: ((Conversation, Conversation) -> Unit)?, change: (Conversation) -> Conversation
+    ): Boolean = session.saveMutex.withLock {
+        attempts++
+        val edit = session.prepareEdit(conversation.value, editNodes, change = change)
+        val source = session.committedStamp
+        val toSave = edit.saved
+        val baseline: String? = "native"
+        val allowShrink = false
+        val database = object {
+            suspend fun withTransaction(block: suspend () -> String): String {
+                val result = block()
+                disk = toSave
+                stamp = result
+                commits++
+                afterCommit()
+                return result
+            }
+        }
+        val conversationRepo = object {
+            fun updateNativeEdit(value: Conversation, proof: String, shrink: Boolean): String {
+                beforeCommit()
+                check(stamp == source) { "stale storage" }
+                return "stamp-${commits + 1}"
+            }
+            fun existsConversationById(id: Uuid) = true
+        }
+        suspend fun write(): String = error("unexpected insertSession")
+        // TRANSACTION
+        error("missing edit")
+    }
+    fun drain() = mainHandler.drain()
+    fun runQueue() { dispatcher.scheduler.runCurrent(); mainHandler.drain() }
+    fun verify(count: Int, generated: Int = 0) {
+        if (generated > 0) runBlocking { withTimeout(3000) { completed.await() } }
+        runBlocking { session.getJob()?.join() }
+        check(commits == count && starts == generated && disk.messageNodes.size == 1 + count)
+        check(conversation.value.messageNodes.take(count + 1) == disk.messageNodes)
+        val ids = mutableSetOf<Uuid>()
+        for (node in disk.messageNodes.drop(1)) {
+            val event = JSONObject(inbox.take(token))
+            check(event.getString("branch") == node.currentMessage.id.toString() && ids.add(node.currentMessage.id))
+            check(event.getString("node") == node.id.toString() && event.getString("chat") == chat)
+            check(event.getString("name") == if (node.currentMessage.role == MessageRole.ASSISTANT) "message_received" else "message_sent")
+        }
+        check(inbox.take(token) == "null")
+    }
+}
+private fun trial(name: String, block: Trial.() -> Unit) {
+    val t = Trial()
+    try {
+        t.block()
+        println("$name attempts=${t.attempts} commits=${t.commits} starts=${t.starts} replies=${t.bridge.replies}")
+    } finally {
+        t.runtimeScope.cancel()
+        t.appScope.cancel()
+        TavernEvents.host = null
+    }
+}
+private const val pipe = "/send choice|/trigger"
+fun main(args: Array<String>) {
+    val old = args[0].toBoolean()
+    trial("B03") {
+        atStartup = { bridge.attachment = null }
+        bridge.queue(pipe)
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok") == !old)
+        if (old) verify(0) else verify(1, 1)
+    }
+    trial("B04") {
+        beforeCommit = { bridge.remount() }
+        bridge.queue(pipe)
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok") == !old)
+        if (old) verify(0) else verify(1, 1)
+    }
+    trial("B09") {
+        afterCommit = { bridge.remount() }
+        bridge.queue("/send choice")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok") == !old)
+        verify(1)
+    }
+    if (old) return
+    trial("B01") {
+        bridge.queue("/send name=Guest choice", "panel-i-1-1")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok") && attempts == 1)
+        verify(1)
+        check(disk.currentMessages.last().name == "Guest")
+        java.io.File(args[1]).writeText(JSONObject().put("key", bridge.panelVariableKey())
+            .put("ack", bridge.host!!.lastScript).toString())
+    }
+    trial("B02") {
+        beforeCommit = { check(starts == 0 && commits == 0 && bridge.replies.isEmpty()) }
+        bridge.queue(pipe)
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok") && attempts == 1)
+        verify(1, 1)
+    }
+    for (parked in listOf(false, true)) trial("B05 parked=$parked") {
+        if (parked) bridge.attachment = null
+        bridge.queue(pipe)
+        bridge.remount()
+        runQueue()
+        check(!bridge.replies.single().getBoolean("ok") && attempts == 0)
+        verify(0)
+    }
+    for (case in listOf("B06 navigation", "B06 retirement", "B07 ABA", "B07 generation", "B07 clear",
+                        "B07 replacement", "B07 runner", "B07 inbox", "B07 epoch", "B08 deadline", "B08 cancel", "B08 launcher",
+                        "B08 SQL", "B08 stamp")) trial(case) {
+        val replacement = ConversationSession(_conversationId, initial, appScope, {})
+        beforeCommit = {
+            when (case) {
+                "B06 navigation" -> bridge.invalidatePanelVariables()
+                "B06 retirement" -> auxWebViews.remove(bridge.host)
+                "B07 ABA" -> binding = binding.bind("other", "other").bind(chat, actor.toString())
+                "B07 generation" -> binding = binding.bind(chat, "other")
+                "B07 clear" -> cleared = true
+                "B07 replacement" -> live = replacement
+                "B07 runner" -> slashRunner = null
+                "B07 inbox" -> TavernEvents.host = TavernInbox(chat) {}
+                "B07 epoch" -> inbox.open()
+                "B08 deadline" -> now = 5000
+                "B08 cancel" -> session.getJob()!!.cancel()
+                "B08 launcher" -> runtimeScope.cancel()
+                "B08 SQL" -> error("transaction failed")
+                "B08 stamp" -> stamp = "other"
+            }
+            bridge.remount()
+        }
+        bridge.queue(pipe)
+        runQueue()
+        check(attempts == 1 && replacement.state.value == initial)
+        if (case.startsWith("B06") || binding.generation != 1L) check(bridge.replies.isEmpty())
+        else check(!bridge.replies.single().getBoolean("ok"))
+        verify(0)
+    }
+    for (duringCommit in listOf(false, true)) trial("B10 duringCommit=$duringCommit") {
+        if (duringCommit) afterCommit = { bridge.invalidatePanelVariables() }
+        bridge.queue(if (duringCommit) pipe else "/send choice")
+        dispatcher.scheduler.runCurrent()
+        check(commits == 1)
+        bridge.invalidatePanelVariables()
+        val other = Bridge()
+        drain()
+        check(bridge.replies.isEmpty() && other.replies.isEmpty())
+        verify(1)
+    }
+    trial("B09 queued reply") {
+        bridge.queue("/send choice")
+        dispatcher.scheduler.runCurrent()
+        check(commits == 1 && bridge.replies.isEmpty())
+        bridge.attachment = null
+        drain()
+        check(bridge.replies.single().getBoolean("ok"))
+        verify(1)
+    }
+    trial("B07 same UUID before first insert") {
+        bridge.queue(pipe)
+        live = ConversationSession(_conversationId, initial, appScope, {})
+        runQueue()
+        check(!bridge.replies.single().getBoolean("ok") && attempts == 0)
+        check(live!!.state.value == initial)
+        verify(0)
+    }
+    for (cause in listOf("timeout", "cancel")) trial("B10 $cause") {
+        afterCommit = {
+            if (cause == "timeout") now = 5000 else session.getJob()!!.cancel()
+        }
+        bridge.queue(pipe)
+        runQueue()
+        check(!bridge.replies.single().getBoolean("ok"))
+        verify(1)
+    }
+    trial("B11") {
+        val (a, b) = greeting.messages
+        val patch = """{"chat":"$chat","patches":[{"message_id":0,"node":"${greeting.id}","selected":0,
+            "ids":["${a.id}","${b.id}"],"changes":[],"edits":{"swipe_id":1}}]}"""
+        session.updateConversation(initial.patchMessages(Json.parseToJsonElement(patch).jsonObject, emptyList()).conversation)
+        check(conversation.value.currentMessages.single().id == b.id)
+        bridge.remount()
+        beforeCommit = { bridge.remount() }
+        bridge.queue(pipe)
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        verify(1, 1)
+        val rows = conversation.value.messageNodes
+        check(rows.first() == greeting.copy(selectIndex = 1))
+        check(rows.map { it.currentMessage.toText() } == listOf("opening", "choice", "reply"))
+        check(rows.map { it.id }.distinct().size == 3)
+        check(rows.flatMap { it.messages }.map { it.id }.distinct().size == 4)
+        println("chat=$chat generation=${binding.generation} node=${greeting.id} swipes=${a.id},${b.id} " +
+            "selected=${rows[0].currentMessage.id} user=${rows[1].currentMessage.id} reply=${rows[2].currentMessage.id}")
+    }
+    trial("B12") {
+        val other = Bridge()
+        bridge.queue("/send choice")
+        bridge.queue("/send choice", "two")
+        other.queue("/send choice")
+        runQueue()
+        check(bridge.replies.map { it.getString("requestId") } == listOf("one", "two"))
+        check(other.replies.single().getString("requestId") == "one")
+        check((bridge.replies + other.replies).all { it.getBoolean("ok") })
+        verify(3)
+    }
+    for (cmd in listOf("sendas", "sys", "nar", "comment")) trial("B13 $cmd") {
+        beforeCommit = { bridge.remount() }
+        bridge.queue("/$cmd choice")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        verify(1)
+        check(disk.currentMessages.last().role == if (cmd == "sendas") MessageRole.ASSISTANT else MessageRole.SYSTEM)
+    }
+    for (cmd in listOf("fill", "setinput")) trial("B14 mixed $cmd") {
+        afterCommit = { bridge.remount() }
+        bridge.queue("/send choice|/$cmd lost|/trigger")
+        runQueue()
+        check(bridge.replies.single().getString("error").startsWith("(slash error: 输入框") && currentInputState.value.text == "player")
+        verify(1)
+        bridge.queue("/$cmd fresh", "new")
+        runQueue()
+        check(bridge.replies.last().getBoolean("ok") && currentInputState.value.text == "fresh")
+    }
+    for (scenario in listOf("owner", "remount", "manual")) trial("B14 $scenario") {
+        bridge.queue("old", kind = "set_draft")
+        bridge.queue("old", "send", kind = "send_message")
+        when (scenario) {
+            "owner" -> panelDraft = PanelDraft(chat, { "player" }, { error("wrong input") })
+            "remount" -> bridge.remount()
+            "manual" -> currentInputState.value.text = "manual"
+        }
+        runQueue()
+        check(bridge.replies.size == 2 && bridge.replies.none { it.getBoolean("ok") })
+        check(sends == 0 && currentInputState.value.text != "old")
+        bridge.queue("new", "fresh", kind = "send_message")
+        runQueue()
+        bridge.remount()
+        check(sends == 1 && bridge.replies.last().getBoolean("ok"))
+        verify(0)
+    }
+    trial("B14 mixed input owner") {
+        afterCommit = { panelDraft = PanelDraft(chat, { "new owner" }, { error("wrong input") }) }
+        bridge.queue("/send choice|/fill lost|/trigger")
+        runQueue()
+        check(bridge.replies.single().getString("error").startsWith("(slash error: 输入框"))
+        check(currentInputState.value.text == "player")
+        verify(1)
+    }
+    trial("B15") {
+        bridge.queue(pipe, startup = true)
+        runQueue()
+        check(!bridge.replies.single().getBoolean("ok") && attempts == 0)
+        bridge.queue(pipe, "normal")
+        runQueue()
+        check(bridge.replies.last().getBoolean("ok"))
+        verify(1, 1)
+    }
+    trial("B16 pipe") {
+        bridge.queue("/echo first|/echo {{pipe}}-last")
+        bridge.queue("/send|/trigger", "error")
+        runQueue()
+        check(bridge.replies.first().getString("result") == "first-last")
+        check(!bridge.replies.last().getBoolean("ok"))
+        verify(0)
+    }
+    trial("B16 busy") {
+        val busy = Job()
+        session.setJob(busy)
+        bridge.queue(pipe)
+        bridge.queue("/trigger", "other")
+        runQueue()
+        check(busy.isActive && session.getJob() === busy)
+        check(bridge.replies.size == 2 && bridge.replies.none { it.getBoolean("ok") })
+        busy.complete()
+        verify(0)
+    }
+}
