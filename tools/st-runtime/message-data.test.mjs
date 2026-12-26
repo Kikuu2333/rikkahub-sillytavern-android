@@ -836,3 +836,90 @@ for (const operation of ['swipe', 'update']) {
         });
     }
 }
+
+for (const via of ['none', 'read', 'MVU']) test('F14.3 cover → menu → letter after revision via ' + via, async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.raw, {
+        swipe_id: 0, swipes: ['cover', 'menu', 'letter'], swipe_ids: ['a', 'b', 'c'],
+        variables: [{ a: 1 }, { b: 1 }, { c: 1 }], revisions: ['1', '1', '1'],
+    });
+    const [stale] = api.getChatMessages(0);
+    f.raw.variables[0].a++;
+    f.raw.revisions[0] = '2';
+    if (via === 'read') api.getChatMessages(0);
+    if (via === 'MVU') api.getMvuData(message);
+    for (const swipe_id of [1, 2]) {
+        await setChatMessages([{ message_id: 0, swipe_id }]);
+        assert.equal(f.last().selected, swipe_id - 1);
+        assert.deepEqual(f.last().edits, { swipe_id });
+        assert.deepEqual(f.last().changes, []);
+        f.raw.swipe_id = swipe_id;
+    }
+    assert.deepEqual(api.getChatMessages(0)[0].swipes_data, [{ a: 2 }, { b: 1 }, { c: 1 }]);
+    await assert.rejects(setChatMessages([{ message_id: 0, swipes_data: structuredClone(stale.swipes_data) }]));
+});
+
+test('F14.3 mixed patches, ordinary edits and detached writes keep revision fences', async t => {
+    const f = fixture(t);
+    getChatMessages(0);
+    f.raw.revisions[0] = '1';
+    getChatMessages(0);
+    const select = { message_id: 0, swipe_id: 0 };
+    for (const fields of [{ data: {} }, { message: 'edit' }, { swipes_data: [{}] }, { is_hidden: true }]) {
+        await assert.rejects(setChatMessages([{ ...select, ...fields }]), /Ambiguous/);
+        await assert.rejects(setChatMessages([select, { message_id: 0, ...fields }]), /Ambiguous/);
+    }
+    assert.equal(f.requests.length, 0);
+    await setChatMessages([select]);
+    f.raw.swipe_id = 0;
+    await assert.rejects(setChatMessages([{ message_id: 0, data: {} }]), /Ambiguous/);
+    const [fresh] = getChatMessages(0);
+    fresh.data.ok = true;
+    await setChatMessages([fresh]);
+    assert.equal(f.last().changes[0].id, 'a');
+});
+
+for (const change of ['node', 'selection', 'list', 'chat', 'generation', 'delete', 'insert', 'truncate']) {
+    test('F14.3 observed ' + change + ' remains a conflict across refresh and revision', async t => {
+        const f = fixture(t);
+        const api = window.__rikkaMessages;
+        api.getChatMessages(0);
+        if (change === 'delete') await api.deleteChatMessages([0]);
+        if (change === 'insert') await api.createChatMessages(['new'], { insert_at: 0 });
+        if (change === 'truncate') {
+            f.source.snapshot.rows = [];
+            await assert.rejects(api.setChatMessages([{ message_id: 0, swipe_id: 0 }]));
+            f.source.snapshot.rows = [f.raw];
+        }
+        if (['delete', 'insert', 'truncate', 'node'].includes(change)) f.raw.id = 'new';
+        if (change === 'selection') f.raw.swipe_id = 0;
+        if (change === 'list') f.raw.swipe_ids.reverse();
+        if (change === 'chat') f.source.snapshot.chat = 'B';
+        if (change === 'generation') f.source.token = '2';
+        api.getChatMessages(0);
+        f.raw.revisions[0] = '1';
+        api.getChatMessages(0);
+        const before = f.requests.length;
+        for (const message_id of [0, -1]) {
+            await assert.rejects(api.setChatMessages([{ message_id, swipe_id: 0 }]), /Stale|Ambiguous/);
+        }
+        assert.equal(f.requests.length, before);
+    });
+}
+
+test('F14.3 independent surfaces and expired document', async t => {
+    const f = fixture(t);
+    let active = true;
+    const inline = createMessageApi(f.bridge, () => active);
+    const full = createMessageApi(f.bridge);
+    inline.getChatMessages(0);
+    f.raw.swipe_id = 0;
+    inline.getChatMessages(0);
+    const select = [{ message_id: 0, swipe_id: 1 }];
+    await assert.rejects(inline.setChatMessages(select));
+    await full.setChatMessages(select);
+    active = false;
+    await assert.rejects(inline.setChatMessages(select), /Expired/);
+    assert.equal(f.requests.length, 1);
+});

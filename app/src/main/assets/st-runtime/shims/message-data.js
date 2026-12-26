@@ -77,6 +77,7 @@ function patch(row, message) {
 export function createMessageApi(bridge, valid = () => true, self = () => null, onWrite = () => {}, eventTarget = () => null, arrayHistory) {
     const seen = new Map();
     const ambiguous = new Set();
+    const structureConflicts = new Set();
     const replaced = new Set();
     // A successful stamped write rebinds structural operations. It cannot vouch
     // for detached Promise.all results still in flight. Keep those fences separate.
@@ -84,6 +85,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
     const scope = Symbol();
     function blockDetachedArrays(key) {
         ambiguous.add(key);
+        structureConflicts.add(key);
         arrayGuards.set(key, null);
     }
     function identity(row) {
@@ -188,6 +190,20 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         lastAddress = { token, chat, id: last, index: count - 1 };
         return count - 1;
     }
+    // A selection consumes the current structural stamp only. read records
+    // transitions before we check both aliases, including after a local write.
+    function selectionTarget(id) {
+        const [row] = read({ range: id });
+        if (!row) throw RangeError('Unknown message');
+        for (const key of [id, row.index]) {
+            if (structureConflicts.has(key) || replaced.has(key)) throw Error('Stale message structure');
+        }
+        if (lastAddress?.index === row.index &&
+            (lastAddress.id !== row.raw.id || lastAddress.chat !== row.chat || lastAddress.token !== row.token)) {
+            throw Error('Stale last message');
+        }
+        return row;
+    }
     function structuralRows(range) {
         const query = { range, identities: true };
         const { token, snapshot: { chat, rows, offset } } = snapshot(query);
@@ -283,8 +299,12 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                     ...row, acknowledged: true,
                     raw: { id, message_id, swipe_ids, swipe_id: edits.swipe_id ?? swipe_id, variables, revisions },
                 });
-                ambiguous.delete(key);
-                replaced.delete(key);
+                // A selection cannot acknowledge an ambiguous variable snapshot.
+                if (!entries[i].selectionOnly) {
+                    ambiguous.delete(key);
+                    structureConflicts.delete(key);
+                    replaced.delete(key);
+                }
             }
         });
         onWrite(patches, rotate || remove);
@@ -321,12 +341,17 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         async setChatMessages(messages, options = {}) {
             if (!Array.isArray(messages)) return;
             const merged = new Map();
-            for (const m of messages) {
-                if (!object(m)) continue;
+            // Classify the same fields we will commit. A duplicate floor or
+            // relative alias in a mixed batch must not inherit relaxed checks.
+            const inputs = messages.filter(object).map(input => ({ input, fields: { ...input } }));
+            const selectionOnly = inputs.every(({ input, fields }) =>
+                !origins.has(input) && Number.isInteger(fields.swipe_id) &&
+                Object.keys(fields).every(k => k === 'message_id' || k === 'id' || k === 'swipe_id'));
+            for (const { input, fields: m } of inputs) {
                 const key = m.message_id ?? m.id;
                 const id = typeof key === 'string' && /^-?\d+$/.test(key) ? Number(key) : key;
                 if (!Number.isInteger(id)) continue;
-                const source = origins.get(m) || origins.get(m.data) || origins.get(m.swipes_data);
+                const source = origins.get(input) || origins.get(m.data) || origins.get(m.swipes_data);
                 // A value can be copied. Only an origin addressing the requested slot
                 // can supply its optimistic stamp, including relative addresses.
                 const same = source && (source.index === id || source.query.range === id);
@@ -335,7 +360,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 const values = m.swipes_data;
                 const detached = !source && Array.isArray(values) && values.length > 0 &&
                     !values.includes(undefined);
-                const row = same ? source : detached ? reconstructedTarget(id, m.swipes_data) :
+                const row = selectionOnly ? selectionTarget(id) : same ? source : detached ? reconstructedTarget(id, m.swipes_data) :
                     target({ message_id: id }, true);
                 if (!row || (id >= 0 && row.index !== id)) throw RangeError('Unknown message');
                 const previous = merged.get(row.index);
@@ -345,7 +370,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                     ambiguous.delete(row.index);
                     throw Error('Mixed message snapshots');
                 }
-                merged.set(row.index, { row, message: { ...previous?.message, ...m } });
+                merged.set(row.index, { row, selectionOnly, message: { ...previous?.message, ...m } });
             }
             const entries = Array.from(merged.values());
             const patches = commit(entries, undefined, false, options?.refresh === 'none', true);

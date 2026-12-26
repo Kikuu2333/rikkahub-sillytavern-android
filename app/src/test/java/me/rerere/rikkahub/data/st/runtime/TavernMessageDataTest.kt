@@ -104,6 +104,30 @@ class TavernMessageDataTest {
         assertEquals(1L, result.mvuRevision)
     }
 
+    @Test fun selectionValidatesStructureButKeepsConcurrentSwipeVariables() {
+        val base = chat.patch().getValue("patches").jsonArray.single().jsonObject
+        val select = buildJsonObject {
+            put("chat", chat.id.toString())
+            put("patches", buildJsonArray {
+                add(buildJsonObject {
+                    base.forEach { (key, value) -> put(key, value) }
+                    put("changes", JsonArray(emptyList()))
+                    put("edits", buildJsonObject { put("swipe_id", 0) })
+                })
+            })
+        }
+        val updated = chat.apply(chat.patch(swipe = 0)).apply(chat.patch(json = """{"new":1}"""))
+        val switched = updated.apply(select)
+        assertEquals(0, switched.messageNodes.first().selectIndex)
+        assertEquals(updated.messageNodes.first().messages, switched.messageNodes.first().messages)
+        switched.reject(select)
+        updated.copy(messageNodes = listOf(first.copy(id = Uuid.random()))).reject(select)
+        updated.copy(messageNodes = listOf(first.copy(messages = listOf(b, a)))).reject(select)
+        updated.copy(messageNodes = listOf(second, first)).reject(select)
+        updated.copy(messageNodes = emptyList()).reject(select)
+        updated.copy(id = Uuid.random()).reject(select)
+    }
+
     @Test fun targetedReadsAndSwitches() {
         val next = chat.apply(chat.patch(1, 0)).apply(chat.patch())
         val row = Json.parseToJsonElement(next.messageRows(null, """{"range":-1}"""))
