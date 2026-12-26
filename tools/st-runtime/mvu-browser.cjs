@@ -77,6 +77,7 @@ async function run(page, jvm) {
     if (process.argv.includes('--f07-settings')) return require('./f07/browser.cjs').settings(page);
     if (surface) return require('./f07/browser.cjs')(page, true);
     if (process.argv.includes('--f07-panel')) return require('./f07/browser.cjs').panel(page);
+    if (process.argv.includes('--f19')) return require('./hd4f2/variables.cjs')(page);
     await page.goto(origin + '/st-runtime/index.html');
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));

@@ -3074,6 +3074,7 @@ object TavernRuntimeManager {
         private val host: WebView? = null,
         private val panel: Boolean = false,
         variableChat: String? = null,
+        private val panelMessageKey: String? = null,
     ) {
         // Parking detaches the same WebView. Work queued before detach never regains authority.
         @Volatile private var attachment: Any? = null
@@ -3278,6 +3279,17 @@ object TavernRuntimeManager {
             return { chat ->
                 !settingsDocument.settings && source === binding && chat.isNotBlank() && source.chatId == chat && key.isNotEmpty() &&
                     if (panel) key == panelVariableKey() else hooks(key)?.injections?.chat == chat
+            }
+        }
+
+        @JavascriptInterface
+        fun readAllVariables(key: String, script: String): String {
+            val source = binding
+            val port = messagePort ?: return ""
+            val owner = if (panel) panelMessageKey ?: return "" else null
+            val valid = variableAccess(key)
+            return port.allVariables(source, TavernVariableStore, owner, script) {
+                accepts(source, port) && valid(port.chat)
             }
         }
 

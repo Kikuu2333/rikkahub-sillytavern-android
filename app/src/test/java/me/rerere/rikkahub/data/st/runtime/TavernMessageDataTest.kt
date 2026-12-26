@@ -128,6 +128,63 @@ class TavernMessageDataTest {
         updated.copy(id = Uuid.random()).reject(select)
     }
 
+    @Test fun aggregateUsesBoundHistoryAndScopedStorageWithoutMutation() {
+        val store = VariableStorage(background = false)
+        val binding = RuntimeBinding(chat.id.toString(), chat.assistantId.toString(), 1)
+        val pending = a.copy(
+            pendingGreetingNode = first.id,
+            mvuData = """{"stat_data":{"old":1},"past":true,"order":"past"}""",
+        )
+        val current = b.copy(mvuData = """{"stat_data":{"count":0},"order":"current"}""")
+        val prior = first.copy(messages = listOf(pending), selectIndex = 0)
+        val node = MessageNode(messages = listOf(a.copy(id = Uuid.random()), current), selectIndex = 1)
+        val future = UIMessage.assistant("future").copy(mvuData = """{"future":1}""").toMessageNode()
+        var snapshot = chat.copy(messageNodes = listOf(prior, node, future))
+        var offset = 0
+        var reads = 0
+        val port = TavernMessagePort(chat.id.toString(), {
+            reads++
+            snapshot.messageRows(null, it, offset)
+        }) { _, _ -> error("Read-only") }
+        val owner = "${node.id}#${current.id}"
+        fun read(key: String? = owner, script: String = "mine", source: RuntimeBinding = binding) =
+            port.allVariables(source, store, key, script) { true }
+        fun obj(data: String) = Json.parseToJsonElement(data).jsonObject
+        assertEquals("", read())
+        val dir = java.nio.file.Files.createTempDirectory("aggregate").toFile()
+        store.initialize(dir.resolve("vars.json"), emptyMap(), emptyMap())
+        store.replaceGlobal(obj("""{"order":"global","common":1,"actor":"global"}"""))
+        store.replaceScoped("char:${chat.assistantId}", obj("""{"order":"actor","actor":"bound","rank":1}"""))
+        store.replaceScoped("script:mine", obj("""{"order":"script","mine":true,"rank":2}"""))
+        for (scope in listOf("char:0", "char:default", "script:default", "script:other", "preset:mine")) {
+            store.replaceScoped(scope, obj("""{"leak":1}"""))
+        }
+        store.replaceChat(port.chat, obj("""{"order":"chat","local":true}"""))
+        val version = store.mutationVersion
+        reads = 0
+        val expected = obj("""{"common":1,"local":true,"actor":"bound","rank":1,"past":true,"stat_data":{"count":0},"order":"current"}""")
+        assertEquals(expected, obj(read()))
+        assertEquals(1, reads)
+        assertEquals(expected, obj(read("$owner#2#fullscreen")))
+        val inherited = obj("""{"common":1,"local":true,"actor":"bound","rank":1,"past":true,"stat_data":{"old":1},"order":"past"}""")
+        assertEquals(inherited, obj(read("${prior.id}#${pending.id}")))
+        offset = 1
+        assertEquals("", read("${prior.id}#${pending.id}"))
+        assertEquals(expected - "past", obj(read()))
+        offset = 0
+        snapshot = snapshot.copy(messageNodes = listOf(prior, node.copy(selectIndex = 0), future))
+        assertEquals("", read())
+        assertEquals(inherited, obj(read("${node.id}#${node.messages.first().id}")))
+        snapshot = snapshot.copy(messageNodes = emptyList())
+        assertEquals("", read())
+        assertEquals(obj("""{"common":1,"actor":"bound","rank":2,"mine":true,"order":"chat","local":true}"""), obj(read(null)))
+        assertEquals(obj("""{"common":1,"actor":"global","order":"chat","local":true}"""),
+            obj(read(null, "default", binding.bind(port.chat, null))))
+        assertEquals("", read(null, "mine", binding.bind(port.chat, Uuid.random().toString())))
+        assertEquals(version, store.mutationVersion)
+        assertTrue(dir.delete())
+    }
+
     @Test fun targetedReadsAndSwitches() {
         val next = chat.apply(chat.patch(1, 0)).apply(chat.patch())
         val row = Json.parseToJsonElement(next.messageRows(null, """{"range":-1}"""))

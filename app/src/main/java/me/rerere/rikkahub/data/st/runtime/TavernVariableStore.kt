@@ -198,6 +198,17 @@ internal open class VariableStorage(
         // messageVars is independent historical evidence, never a current chat variable.
     }
 
+    /** JSR assigns whole top-level values. Never consult shared/default buckets or legacy evidence. */
+    internal fun aggregate(chat: String, assistant: String?, script: String?, history: JsonObject) = synchronized(lock) {
+        checkScope(chat)
+        val result = LinkedHashMap(global)
+        if (assistant != null) result.putAll(scoped["char:$assistant"].orEmpty())
+        if (script != null) result.putAll(scoped["script:$script"].orEmpty())
+        result.putAll(chats[chat].orEmpty())
+        result.putAll(history)
+        JsonObject(result)
+    }
+
     fun snapshot(chat: String?): JsonObject = synchronized(lock) {
         checkScope(chat)
         buildJsonObject {

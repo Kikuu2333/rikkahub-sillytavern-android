@@ -172,6 +172,13 @@ export function createVariablePort(bridge, key, current) {
             }
         };
     }
-    const port = { key, read, replace, update, mirror, commit, add };
+    function aggregate(script = '') {
+        if (!current()) throw Error('Expired variable document');
+        const raw = bridge.readAllVariables(key, script);
+        if (!raw || !current()) throw Error('Variable snapshot rejected');
+        // Parsed once, with no source entry, mirror or message write history.
+        return object(JSON.parse(raw));
+    }
+    const port = { key, read, replace, update, mirror, commit, add, aggregate };
     return port;
 }

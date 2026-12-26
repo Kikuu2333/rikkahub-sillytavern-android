@@ -101,12 +101,7 @@ export function getVariables(option = { type: 'chat' }) {
 }
 
 export function getAllVariables() {
-    let result = _({});
-    result = result.assign(
-        get_variables_without_clone({ type: 'global' }),
-        get_variables_without_clone({ type: 'chat' }),
-    );
-    return deepClone(result.value());
+    return variablePort().aggregate();
 }
 
 export function replaceVariables(variables, option = { type: 'chat' }) {

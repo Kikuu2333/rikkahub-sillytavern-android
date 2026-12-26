@@ -129,6 +129,10 @@ async function open(t, scripts, mode = '') {
                 f.commits.push(p);
                 return true;
             },
+            readAllVariables(key, id) {
+                if (key !== f.generation) return "";
+                return json({ script: id });
+            },
             variableRequest(key, type, edit) {
                 const doc = f.vars[type];
                 if (key !== f.generation || !doc) return '';
@@ -634,4 +638,20 @@ test('P04 initialization listeners cannot wait on their own insertion receipt', 
     assert.equal(f.commits.length,1);
     assert.equal(await page.evaluate(() => document.getElementById('TH-script--consumer')
         .contentWindow.triggerSlash('/sys ready')), 'ok');
+});
+
+test('F19 only the explicit script identity is passed to the document snapshot', async t => {
+    const probe = id => script(id, `
+        parent.fixture.ids ??= {};
+        parent.fixture.ids[getScriptId()] = [
+            getAllVariables().script,
+            TavernHelper.getAllVariables('other').script,
+            TavernHelper._bind._getAllVariables().script,
+        ];
+    `);
+    const page = await open(t, [probe('first'), probe('second'), probe('')]);
+    const ids = await page.evaluate(() => fixture.ids);
+    assert.deepEqual(ids, {
+        first: Array(3).fill('first'), second: Array(3).fill('second'), 'runtime-character-2': Array(3).fill(''),
+    });
 });

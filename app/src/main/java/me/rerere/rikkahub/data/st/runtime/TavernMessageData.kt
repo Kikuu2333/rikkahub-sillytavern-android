@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.st.runtime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
@@ -59,6 +60,19 @@ private fun List<MessageNode>.ownerIndex(key: String): Int {
 internal fun Conversation.messageRows(settings: Settings?, request: String, offset: Int = 0): String {
     val query = Json.parseToJsonElement(request).jsonObject
     val size = messageNodes.size - offset
+    // Read only the selected branch of each visible node, up to the bound
+    // panel. A pending greeting's only materialized branch is its primary.
+    query["variablesThrough"]?.let { through ->
+        val history = linkedMapOf<String, JsonElement>()
+        if (through != JsonNull) {
+            val end = messageNodes.ownerIndex(through.jsonPrimitive.content)
+            require(end in offset until messageNodes.size)
+            for (i in offset..end) {
+                history.putAll(messageNodes[i].currentMessage.mvuData.messageVariables())
+            }
+        }
+        return """{"chat":"$id","assistant":"$assistantId","history":${JsonObject(history)}}"""
+    }
     if ("count" in query) {
         val last = messageNodes.lastOrNull()?.takeIf { size > 0 }
         return """{"chat":"$id","offset":$offset,"count":$size,"last":"${last?.id ?: ""}","rows":[]}"""
@@ -278,6 +292,28 @@ class TavernMessagePort internal constructor(
     private val read: (String) -> String,
     private val commit: (JsonObject, () -> Boolean) -> Boolean,
 ) {
+    // One immutable conversation projection, one store snapshot, no write
+    // stamps. The document and port must still belong to the original binding.
+    internal fun allVariables(
+        binding: RuntimeBinding,
+        store: VariableStorage,
+        panelKey: String?,
+        script: String,
+        valid: () -> Boolean,
+    ): String = runCatching {
+        check(binding.chatId == chat && valid())
+        val owner = panelKey?.split('#')?.take(2)?.joinToString("#")
+        val query = JsonObject(mapOf("variablesThrough" to JsonPrimitive(owner)))
+        val snapshot = Json.parseToJsonElement(read(query.toString())).jsonObject
+        check(snapshot["chat"] == JsonPrimitive(chat))
+        val assistant = binding.assistantId?.takeIf { it.isNotBlank() && it != "default" && it != "0" }
+        if (assistant != null) check(snapshot["assistant"] == JsonPrimitive(assistant))
+        val scriptId = script.takeIf { owner == null && it.isNotBlank() && it.trim() != "default" }
+        val result = store.aggregate(chat, assistant, scriptId, snapshot.getValue("history").jsonObject).toString()
+        check(valid())
+        result
+    }.getOrDefault("")
+
     internal fun rows(request: String, token: String): String = runCatching {
         """{"token":"$token","snapshot":${read(request)}}"""
     }.getOrDefault("null")

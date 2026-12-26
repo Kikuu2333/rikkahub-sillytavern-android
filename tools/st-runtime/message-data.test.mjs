@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { getChatMessages, setChatMessages, setChatMessage } from '../../app/src/main/assets/st-runtime/shims/chat-shims.js';
-import { getVariables, replaceVariables, updateVariablesWith } from '../../app/src/main/assets/st-runtime/shims/variable-shims.js';
+import { getAllVariables, getVariables, replaceVariables, updateVariablesWith } from '../../app/src/main/assets/st-runtime/shims/variable-shims.js';
 import { createMessageApi } from '../../app/src/main/assets/st-runtime/shims/message-data.js';
+import { createVariablePort } from '../../app/src/main/assets/st-runtime/shims/variable-port.js';
 
 const message = { type: 'message', message_id: 0 };
 
@@ -922,4 +923,39 @@ test('F14.3 independent surfaces and expired document', async t => {
     active = false;
     await assert.rejects(inline.setChatMessages(select), /Expired/);
     assert.equal(f.requests.length, 1);
+});
+
+test('F19 aggregate is detached and never advances, taints or clears optimistic reads', async t => {
+    const f = fixture(t);
+    const history = { guards: new Map(), reads: new Map() };
+    const api = window.__rikkaMessages = createMessageApi(f.bridge, undefined, undefined, undefined, undefined, history);
+    f.bridge.readAllVariables = () => JSON.stringify(f.raw.variables[f.raw.swipe_id]);
+    window.__rikkaVariables = createVariablePort(f.bridge, 'doc', () => true);
+    const [old] = getChatMessages(0);
+    const stamp = history.reads.get(0);
+    f.raw.variables[1] = { stat_data: { score: 1 } };
+    f.raw.revisions[1] = '5';
+    const state = getAllVariables();
+    state.stat_data.score++;
+    assert.equal(getAllVariables().stat_data.score, 1);
+    assert.equal(f.reads.length, 1);
+    assert.equal(history.reads.get(0), stamp);
+    assert.equal(history.guards.size, 0);
+    // No source for state: the next unstamped update still uses revision 4.
+    replaceVariables(state, message);
+    assert.equal(f.last().changes[0].revision, '4');
+    getChatMessages(0);
+    f.raw.revisions[1] = '6';
+    getChatMessages(0);
+    getAllVariables();
+    await assert.rejects(setChatMessages([{ message_id: 0, data: {} }]), /Ambiguous/);
+    await api.setChatMessages([{ message_id: 0, swipe_id: 0 }]);
+    f.raw.swipe_id = 0;
+    getAllVariables();
+    assert.equal(history.guards.get(0), null);
+    await assert.rejects(setChatMessages([{ message_id: 0, swipes_data: structuredClone(old.swipes_data) }]));
+    f.raw.id = 'different';
+    getChatMessages(0);
+    getAllVariables();
+    await assert.rejects(api.setChatMessages([{ message_id: 0, swipe_id: 1 }]), /Stale/);
 });

@@ -2466,6 +2466,7 @@ window.__rikkaFrameMessages = (valid, owner, frame) => {
     const arrayHistory = { guards: new Map(), reads: new Map() };
     const local = createMessageApi(window.RikkaBridge, valid, panelKey, reflectMessageWrites,
         () => owner?.eventTarget, arrayHistory);
+    const scriptId = frame?.__rikkaVariableScriptId || '';
     const scoped = new WeakMap();
     function currentApi() {
         const target = owner?.eventTarget;
@@ -2483,6 +2484,7 @@ window.__rikkaFrameMessages = (valid, owner, frame) => {
         'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getLastMessageId', 'saveChat']) {
         owned[name] = (...args) => {
             if (!valid()) throw Error('Expired message iframe');
+            if (name === 'getAllVariables') return variablePort().aggregate(scriptId);
             const previous = window.__rikkaMessages;
             const guard = window.__rikkaVariableGuard;
             window.__rikkaVariableGuard = valid;
@@ -3643,6 +3645,7 @@ function readCardScripts() {
     for (const [index, script] of enabled.entries()) {
         const source = ['global', 'character', 'preset'].includes(script._rikkaSource) ? script._rikkaSource : 'unknown';
         let id = String(script.id ?? '');
+        const variableScriptId = id.trim() && id !== 'mvu-standalone' ? id : '';
         if (!id.trim() || id === 'mvu-standalone') {
             id = 'runtime-' + source + '-' + index;
             while (used.has(id)) id += '_';
@@ -3657,7 +3660,7 @@ function readCardScripts() {
                 prior.source + ' selected=' + source + ' generation=' + activeRun.generation);
             byId.delete(id);
         }
-        byId.set(id, { ...script, id, source });
+        byId.set(id, { ...script, id, source, variableScriptId });
     }
     return [...byId.values()];
 }
@@ -4742,6 +4745,7 @@ function delayCardMount(signal) {
 function mountCard(run, script, publisher) {
     const frame = mountScriptIframe(script);
     run.identities.attach(frame, script.id, script.source);
+    frame.__rikkaVariableScriptId = script.variableScriptId;
     if (publisher) run.publishers.add(frame);
     return { frame, loaded: waitForCardFrame(run, frame).then(status => {
         if (status === 'error' && isCurrent(run)) {

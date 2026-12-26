@@ -90,6 +90,12 @@ object TavernBrowserFixture {
             val payload = request[1].jsonPrimitive.content
             val result = when (request[0].jsonPrimitive.content) {
                 "chat" -> inbox.chat
+                "version" -> variables.mutationVersion.toString()
+                "aggregate" -> {
+                    val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }
+                    val binding = RuntimeBinding(inbox.chat, chat.assistantId.toString(), 1)
+                    port.allVariables(binding, variables, parts[1], parts[2]) { inbox.ownsDocument(parts[0]) }
+                }
                 "buttons" -> {
                     val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }
                     val owner = RuntimeBinding(inbox.chat, null, 1)
