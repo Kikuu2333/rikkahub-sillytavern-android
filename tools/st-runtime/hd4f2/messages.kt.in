@@ -76,6 +76,44 @@ fun main() = runBlocking {
     }
     worker.cancel()
     TavernEvents.host = null
+    // Force a preview to take the suspended branch of publishChunk.
+    val gated = me.rerere.rikkahub.service.ConversationSession(key, chat, this, {})
+    val edit = gated.prepareEdit(chat, emptySet()) { it }
+    gated.saveMutex.lock()
+    check(gated.reserveCommit(edit))
+    var attached = true
+    val previewJob = async(start = CoroutineStart.UNDISPATCHED) {
+        gated.publishChunk(me.rerere.rikkahub.service.GenerationMessageTargets(chat),
+            listOf(greeting, UIMessage.assistant("late"))) { attached }
+    }
+    check(!previewJob.isCompleted)
+    attached = false
+    gated.releaseCommit(edit)
+    gated.saveMutex.unlock()
+    check(runCatching { previewJob.await() }.exceptionOrNull() is CancellationException)
+    check(gated.state.value == chat)
+    println("R20 queued preview rejected after commit lock")
+
+    // R20. The real loop must check the original guard across flowOn, after provider
+    // return and before retry. A recorded request is irreversible, its result is not.
+    for (stream in listOf(false, true)) for (limit in listOf(0, 1)) {
+        provider.calls.clear()
+        provider.scenario = if (stream) "retry" else "normal"
+        var finished = 0
+        var frames = 0
+        val error = runCatching {
+            withContext(GenerationPermit { provider.calls.size < limit }) {
+                loop.generateText(settings = settings, model = Model(modelId="probe"), messages = listOf(greeting),
+                    assistant = Assistant(actor, stream), conversationId = key,
+                    generationType = me.rerere.rikkahub.data.model.GenerationType.CONTINUE,
+                    onStepFinished = { finished++ }).collect { frames++ }
+            }
+        }.exceptionOrNull()
+        check(error is CancellationException && provider.calls.size == limit && finished == 0 && frames == 0) {
+            "stream=$stream limit=$limit calls=${provider.calls.size} frames=$frames error=$error"
+        }
+        println("R20 stream=$stream requests=$limit frames=$frames finished=$finished")
+    }
     for (stream in listOf(false, true)) for (kind in listOf("NORMAL","CONTINUE","REGENERATE","SWIPE")) {
         provider.calls.clear()
         provider.scenario = "retry"

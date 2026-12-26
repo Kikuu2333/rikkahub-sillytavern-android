@@ -17,13 +17,19 @@ import org.json.JSONObject
 import kotlin.uuid.Uuid
 
 // ACCESS
+// GENERATION
 private typealias ChatVM = Trial
 private typealias ToasterState = Unit
 private class ChatInputState {
     var text = "player"
-    fun isEditing() = false
-    fun setMessageText(value: String) { text = value }
+    var writes = 0
+    var editing = false
+    fun isEditing() = editing
+    fun setMessageText(value: String) { writes++; text = value }
 }
+private object ToastType { const val Success = 1; const val Warning = 2 }
+private data class Settings(val themeId: String = "base")
+private data class Quick(val title: String, val content: String)
 private class WebView {
     val replies = mutableListOf<JSONObject>()
     lateinit var lastScript: String
@@ -38,7 +44,7 @@ private object RegexStage { const val PERSIST = 1 }
 private class MessageRegexes(vararg args: Any?) {
     fun parts(parts: List<UIMessagePart>, role: MessageRole, stage: Int, slash: Boolean) = parts
 }
-private object R { object string { const val error_title_send_message = 1 } }
+private object R { object string { const val error_title_send_message = 1; const val slash_toast_draft_ready = 2 } }
 private const val TAG = "probe"
 
 private class Trial {
@@ -103,6 +109,7 @@ private class Trial {
         init { auxWebViews[host!!] = "panel" }
         fun remount() { attachment = null; attachment = Any() }
         // ACCEPTS
+        // BOUND
         // DOCUMENT
         // COMMAND
         fun queue(script: String, id: String = "one", startup: Boolean = false, kind: String = "trigger_slash") {
@@ -115,18 +122,91 @@ private class Trial {
     }
     val bridge = Bridge()
     // DISPATCH
+    suspend fun writeNarration(valid: () -> Boolean) {
+        val conversationId = _conversationId
+        val events = TavernEvents.operation(conversationId)
+        val at: Int? = null
+        val name: String? = null
+        val narration = "story"
+        // NARRATION
+    }
+    // FIXTURES
+    val ui = StandardTestDispatcher()
+    val viewModelScope = CoroutineScope(SupervisorJob() + ui)
+    val scope get() = viewModelScope
+    val slashDraft = checkNotNull(panelDraft)
+    val inputState get() = currentInputState.value
+    val input get() = currentInputState.value
+    var effects = 0
+    private val TavernVariableStore = object {
+        fun slash(chat: String, cmd: String, key: String, value: String, valid: () -> Boolean): String? {
+            check(valid())
+            effects++
+            return null
+        }
+    }
+    var macros = 0
+    var onExpansion: () -> Unit = {}
+    var config = Settings()
+    var settingsQueued = 0
+    fun patchSettings(transform: (Settings) -> Settings) {
+        settingsQueued++
+        viewModelScope.launch { config = transform(config) }
+    }
+    var repliesRead = 0
+    var quick = "/continue"
+    var draftCallback: ((String) -> Unit)? = null
+    var generationGuard: (() -> Boolean)? = null
+    fun launchMessageOperation(block: suspend () -> Unit) { viewModelScope.launch { block() } }
+    fun deleteMessages(chat: Uuid, ids: List<Uuid>, valid: () -> Boolean) { effects++ }
+    fun handleGenerateSystemNarration(p: String, n: String?, at: Int?, trim: Boolean, valid: () -> Boolean) {
+        generationGuard = valid
+        effects++
+    }
+    fun impersonateDraft(p: String, valid: () -> Boolean, write: (String) -> Unit) {
+        generationGuard = valid
+        draftCallback = write
+        effects++
+    }
+    fun quietGenerateSync(prompt: String, includeHistory: Boolean, systemPrompt: String, asRole: Any? = null,
+                          length: Int, name: String? = null, trim: Boolean, valid: () -> Boolean): Result<String> {
+        effects++
+        return Result.success(prompt)
+    }
+    fun handleMessageSend(parts: List<UIMessagePart>, valid: () -> Boolean) { sends++ }
+    fun updateConversationState(chat: Uuid, change: (Conversation) -> Conversation) {
+        val next = change(conversation.value)
+        if (next !== conversation.value) {
+            effects++
+            session.updateConversation(next)
+        }
+    }
+    fun saveConversationAsync() { effects++ }
+    fun regenerateAtMessage(msg: UIMessage, valid: () -> Boolean) { effects++ }
     // HOST
         fun worker() = true
         fun hasModel() = true
         fun slashError(reason: String) = "(slash error: $reason)"
+        val ChatService = object { val QuietPromptAs = object { val CHAR = 1; val SYSTEM = 0 } }
+        var workingSettings = config
+        fun latestSettings() = object {
+            val quickMessages = listOf(Quick("nested", quick)).also { repliesRead++ }
+        }
+        fun isGenerating() = false
+        fun toast(s: String, type: Int = 0) {}
+        fun runOnUiThread(block: () -> Unit) { mainHandler.post(block) }
+        // CALLBACKS
         val unused = java.lang.reflect.Proxy.newProxyInstance(StSlashHost::class.java.classLoader,
             arrayOf(StSlashHost::class.java)) { _, method, args ->
                 when (method.name) {
-                    "echo", "expandMacros" -> args[0]
-                    else -> error("unexpected call: " + method.name)
+                    "echo" -> args[0]
+                    "expandMacros" -> args[0].also { if ("{{" in it.toString()) { macros++; onExpansion() } }
+                    else -> { effects++; error("unexpected call: " + method.name) }
                 }
             } as StSlashHost
         return object : StSlashHost by unused {
+            // PERMISSIONS
+            // ACTIONS
             // INSERT
             // INPUT
         }
@@ -152,11 +232,15 @@ private class Trial {
     var attempts = 0
     var commits = 0
     var starts = 0
+    var continues = 0
+    fun continueGeneration(prompt: String, valid: () -> Boolean = { true }) { continues++ }
     var stamp: String? = null
     var beforeCommit: () -> Unit = {}
     var afterCommit: () -> Unit = {}
+    var beforeReply: suspend () -> Unit = {}
     val completed = CompletableDeferred<Unit>()
     suspend fun handleMessageComplete(id: Uuid, generationType: GenerationType, events: TavernOperation) {
+        beforeReply()
         check(commits == 1 && disk.messageNodes == conversation.value.messageNodes)
         starts++
         val targets = GenerationMessageTargets(conversation.value)
@@ -197,6 +281,7 @@ private class Trial {
     }
     fun drain() = mainHandler.drain()
     fun runQueue() { dispatcher.scheduler.runCurrent(); mainHandler.drain() }
+    var messageEvents = 0
     fun verify(count: Int, generated: Int = 0) {
         if (generated > 0) runBlocking { withTimeout(3000) { completed.await() } }
         runBlocking { session.getJob()?.join() }
@@ -205,6 +290,7 @@ private class Trial {
         val ids = mutableSetOf<Uuid>()
         for (node in disk.messageNodes.drop(1)) {
             val event = JSONObject(inbox.take(token))
+            messageEvents++
             check(event.getString("branch") == node.currentMessage.id.toString() && ids.add(node.currentMessage.id))
             check(event.getString("node") == node.id.toString() && event.getString("chat") == chat)
             check(event.getString("name") == if (node.currentMessage.role == MessageRole.ASSISTANT) "message_received" else "message_sent")
@@ -216,8 +302,10 @@ private fun trial(name: String, block: Trial.() -> Unit) {
     val t = Trial()
     try {
         t.block()
-        println("$name attempts=${t.attempts} commits=${t.commits} starts=${t.starts} replies=${t.bridge.replies}")
+        println("$name attempts=${t.attempts} commits=${t.commits} events=${t.messageEvents} triggers=${t.starts} continues=${t.continues} writes=${t.input.writes} effects=${t.effects} replies=${t.bridge.replies}")
     } finally {
+        StSlashExecutor.debugLogger = null
+        t.viewModelScope.cancel()
         t.runtimeScope.cancel()
         t.appScope.cancel()
         TavernEvents.host = null
@@ -225,6 +313,18 @@ private fun trial(name: String, block: Trial.() -> Unit) {
 }
 private const val pipe = "/send choice|/trigger"
 fun main(args: Array<String>) {
+    if (args[2].toBoolean()) {
+        trial("R4 before") {
+            afterCommit = { bridge.remount() }
+            bridge.queue("/send choice|/continue|/trigger")
+            runQueue()
+            verify(1, 1)
+            check(continues == 1 && bridge.replies.single().getBoolean("ok"))
+            println("old attachment continued=$continues")
+        }
+        return
+    }
+    // CASES
     val old = args[0].toBoolean()
     trial("B03") {
         atStartup = { bridge.attachment = null }

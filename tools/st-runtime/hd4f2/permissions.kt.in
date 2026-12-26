@@ -1,0 +1,250 @@
+    fun Trial.verifyRights(saved: Int, generated: Int = 0, writes: Int = 0, other: Int = 0, continued: Int = 0) {
+        ui.scheduler.runCurrent()
+        drain()
+        check(input.writes == writes && effects == other && continues == continued && sends == 0)
+        verify(saved, generated)
+        check(messageEvents == saved && attempts == saved)
+    }
+    fun Trial.denied() {
+        val receipt = bridge.replies.single()
+        check(!receipt.getBoolean("ok") && receipt.getString("error").startsWith("(slash error:")) { receipt }
+    }
+    trial("R1 attached") {
+        bridge.queue("/echo ok|/continue")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        verifyRights(0, continued = 1)
+    }
+    trial("R2 queued") {
+        bridge.queue("/continue|/trigger")
+        bridge.attachment = null
+        runQueue()
+        check(!bridge.replies.single().getBoolean("ok"))
+        verifyRights(0)
+    }
+    // Detach at the previous commit. No subsequent call (including a trailing trigger)
+    // may use the new attachment, even if both leases belong to the very same WebView.
+    for ((id, command) in listOf(
+        3 to "pass read", 4 to "continue", 5 to "sysgen test", 6 to "gen test", 6 to "genraw test",
+        7 to "swipe", 8 to "del 1", 8 to "hide", 9 to "stop", 10 to "fill lost", 10 to "setinput lost",
+        10 to "impersonate", 12 to "qr nested", 12 to "quick-reply nested",
+        19 to "echo {{getvar::secret}}", 19 to "send {{var::secret}}", 19 to "send {{setvar::k::x}} text",
+        19 to "setvar key=x value", 19 to "getvar x", 19 to "regenerate", 19 to "delay 1",
+        19 to "clipboard-set lost", 19 to "rename-char lost", 19 to "theme lost", 19 to "js test",
+        19 to "unknown {{other}}",
+    )) trial("R$id $command") {
+        afterCommit = { bridge.remount() }
+        bridge.queue("/send choice|/$command|/trigger")
+        runQueue()
+        denied()
+        check(macros == 0 && repliesRead == 0 && input.text == "player")
+        verifyRights(1)
+    }
+    for (cmd in listOf("qr nested", "run {: /send choice | /continue :}", "times 1 {: /send choice | /continue :}")) {
+        trial(if (cmd.startsWith("qr")) "R12 nested" else "R13 $cmd") {
+            quick = "/send choice|/continue"
+            afterCommit = { bridge.remount() }
+            bridge.queue("/$cmd|/trigger")
+            runQueue()
+            denied()
+            check(repliesRead == if (cmd.startsWith("qr")) 1 else 0)
+            verifyRights(1)
+        }
+    }
+    trial("R12 startup QR") {
+        quick = pipe
+        bridge.queue("/qr nested|/trigger", startup = true)
+        runQueue()
+        denied()
+        check(repliesRead == 1 && bridge.replies.single().getString("error").contains("MVU"))
+        verifyRights(0)
+    }
+    for (reason in listOf("remount", "edit", "manual", "owner", "valid")) trial("R11 $reason") {
+        bridge.queue("/impersonate test")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        draftCallback!!("first")
+        drain()
+        check(input.text == "first" && input.writes == 1)
+        draftCallback!!("late")
+        when (reason) {
+            "remount" -> bridge.remount()
+            "edit" -> input.editing = true
+            "manual" -> input.text = "player changed"
+            "owner" -> panelDraft = PanelDraft(chat, { "first" }, { error("wrong owner") })
+        }
+        drain()
+        check(input.text == when (reason) {
+            "valid" -> "late"
+            "manual" -> "player changed"
+            else -> "first"
+        })
+        input.editing = false
+        if (reason == "manual") input.text = "first"
+        draftCallback!!("last")
+        drain()
+        check(generationGuard!!() == (reason == "valid"))
+        check(input.text == if (reason == "valid") "last" else "first")
+        verifyRights(0, writes = if (reason == "valid") 3 else 1, other = 1)
+    }
+    for (reason in listOf("replacement", "document", "epoch", "binding")) {
+        for (command in listOf("continue", "send lost", "trigger", "fill lost")) {
+            trial("R${if (reason == "replacement") 14 else 15} $reason $command") {
+                StSlashExecutor.debugLogger = {
+                    when (reason) {
+                        "replacement" -> live = ConversationSession(_conversationId, initial, appScope, {})
+                        "document" -> bridge.invalidatePanelVariables()
+                        "epoch" -> inbox.open()
+                        "binding" -> binding = binding.bind(chat, "replacement")
+                    }
+                }
+                bridge.queue("/pass ready|/$command")
+                runQueue()
+                if (reason == "document" || reason == "binding") check(bridge.replies.isEmpty()) else denied()
+                if (reason == "replacement") check(live!!.state.value == initial)
+                verifyRights(0)
+            }
+        }
+    }
+    for ((id, script) in listOf(16 to "/send choice", 17 to pipe, 18 to pipe)) trial("R$id") {
+        if (id == 16) atStartup = { bridge.attachment = null }
+        if (id == 17) afterCommit = { bridge.remount() }
+        bridge.queue(script)
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        verifyRights(1, if (id == 16) 0 else 1)
+    }
+    trial("R20 macro") {
+        onExpansion = { bridge.remount() }
+        bridge.queue("/send {{other}}|/trigger")
+        runQueue()
+        denied()
+        check(macros == 1)
+        verifyRights(0)
+    }
+    for (command in listOf("swipe", "del 1", "stop")) trial("R20 queued $command") {
+        val busy = Job()
+        if (command == "stop") session.setJob(busy)
+        bridge.queue("/$command")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        bridge.remount()
+        ui.scheduler.runCurrent()
+        check(busy.isActive && !session.messageQueue.state.value.paused)
+        busy.complete()
+        verifyRights(0)
+    }
+    trial("R14 after SQL before publish") {
+        afterCommit = { live = ConversationSession(_conversationId, initial, appScope, {}) }
+        bridge.queue("/send choice|/continue|/trigger")
+        runQueue()
+        denied()
+        check(attempts == 1 && commits == 1 && disk.currentMessages.last().toText() == "choice")
+        check(live!!.state.value == initial && session.state.value == initial && inbox.take(token) == "null")
+        check(starts == 0 && continues == 0 && input.writes == 0 && effects == 0)
+    }
+    for (detach in listOf(false, true)) trial("R20 sysgen transaction detach=$detach") {
+        bridge.queue("/sysgen story")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok") && effects == 1)
+        if (detach) beforeCommit = { bridge.remount() }
+        val result = runCatching { runBlocking { writeNarration(generationGuard!!) } }
+        if (detach) check(result.exceptionOrNull()?.message == "Expired edit") else result.getOrThrow()
+        check(attempts == 1 && input.writes == 0 && continues == 0)
+        verify(if (detach) 0 else 1)
+    }
+    for (detach in listOf(false, true)) trial("R20 settings detach=$detach") {
+        bridge.queue("/theme new")
+        runQueue()
+        check(settingsQueued == 1 && config.themeId == "base" && bridge.replies.single().getBoolean("ok"))
+        if (detach) bridge.remount()
+        verifyRights(0)
+        check(config.themeId == if (detach) "base" else "new")
+    }
+    trial("R19 editing input in QR") {
+        input.editing = true
+        quick = "/impersonate draft"
+        bridge.queue("/qr nested|/send lost")
+        runQueue()
+        denied()
+        verifyRights(0)
+    }
+    trial("R19 delayed dispatch") {
+        StSlashExecutor.debugLogger = { if ("/delay " in it) bridge.remount() }
+        bridge.queue("/delay 0|/continue|/send lost")
+        runQueue()
+        denied()
+        verifyRights(0)
+    }
+    trial("R20 synchronous bridge") {
+        val anonymous = bridge.bridgeSlashAccess("")
+        val bound = bridge.bridgeSlashAccess(bridge.panelVariableKey())
+        check(anonymous.attached(chat) && !anonymous.messages(chat) && !anonymous.variables(chat))
+        check(bound.attached(chat) && bound.variables(chat) && !bound.ownsInput())
+        val run = checkNotNull(slashRunner)
+        check(run("/echo ok", anonymous, false) == "ok")
+        check(run("/send lost", anonymous, false).startsWith("(slash error:"))
+        bridge.remount()
+        for (access in listOf(anonymous, bound)) {
+            check(!access.attached(chat) && !access.messages(chat) && !access.variables(chat))
+            check(run("/continue", access, false).startsWith("(slash error:"))
+        }
+        verifyRights(0)
+    }
+    trial("R20 native owner") {
+        val access = nativeSlashAccess()
+        check(access.ownsInput() && access.attached(chat))
+        panelDraft = null
+        val run = checkNotNull(slashRunner)
+        check(run("/fill late|/continue", access, false).startsWith("(slash error:"))
+        verifyRights(0)
+    }
+    for (cmd in listOf("regenerate", "trigger")) trial("R20 accepted $cmd") {
+        val reached = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        beforeReply = {
+            reached.complete(Unit)
+            release.await()
+            checkGenerationPermit()
+        }
+        bridge.queue("/send choice|/$cmd")
+        runQueue()
+        check(bridge.replies.single().getBoolean("ok"))
+        runBlocking { withTimeout(3000) { reached.await() } }
+        val job = checkNotNull(session.getJob())
+        bridge.remount()
+        release.complete(Unit)
+        runBlocking { withTimeout(3000) { job.join() } }
+        check(job.isCancelled == (cmd == "regenerate"))
+        verifyRights(1, if (cmd == "trigger") 1 else 0)
+    }
+    for (cmd in listOf("setvar guard={: /continue :}", "getvar guard")) trial("R19 keyless $cmd") {
+        val unbound = bridge.bridgeSlashAccess("")
+        val result = checkNotNull(slashRunner)("/$cmd|/continue", unbound, false)
+        check(result.startsWith("(slash error:"))
+        check(StClosureStore.get(chat, "guard") == null)
+        verifyRights(0)
+    }
+    for (change in listOf("manual", "owner", "editing", "session", "attached")) trial("R11 builtin $change") {
+        val deliver = guardSlashDraft(input::setMessageText)
+        deliver("first")
+        ui.scheduler.runCurrent()
+        check(input.text == "first")
+        deliver("queued")
+        when (change) {
+            "manual" -> input.text = "player changed"
+            "owner" -> panelDraft = PanelDraft(chat, { "first" }, { error("wrong input") })
+            "editing" -> input.editing = true
+            "session" -> live = ConversationSession(_conversationId, initial, appScope, {})
+        }
+        ui.scheduler.runCurrent()
+        check(input.text == when (change) {
+            "manual" -> "player changed"
+            "attached" -> "queued"
+            else -> "first"
+        })
+        input.editing = false
+        if (change == "manual") input.text = "first"
+        deliver("last")
+        verifyRights(0, writes = if (change == "attached") 3 else 1)
+    }

@@ -55,6 +55,7 @@ fun main(args: Array<String>) = runBlocking {
             "slash" -> {
                 val host = Proxy.newProxyInstance(StSlashHost::class.java.classLoader, arrayOf(StSlashHost::class.java)) { _, method, data ->
                     when(method.name) {
+                        "checkCommand" -> if (valid()) Unit else throw SlashDenied("expired document")
                         "varOp" -> vars.slash(chat,data[0] as String,data[1] as String,data[2] as String,valid)
                         "getChatKey" -> chat
                         "expandMacros" -> evaluateMacrosFromJs(data[0] as String)

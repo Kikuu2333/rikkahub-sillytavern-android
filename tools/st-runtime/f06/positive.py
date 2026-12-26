@@ -93,6 +93,7 @@ class Host(val activeConversationId:String?, val nativeInjections:Boolean=true){
     val json=Json
     fun appendLog(level:String,s:String) = System.err.println(s)
     fun conversationKey()=activeConversationId!!
+    fun requireAttached() = check(activeConversationId != null)
     fun unavailable(cmd:String):String=error(cmd)
 '''+
     between(x,'        override fun injectPrompt(', '        override fun dupeChar(').replace('override fun','fun')+

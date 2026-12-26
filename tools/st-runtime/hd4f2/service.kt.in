@@ -29,8 +29,8 @@ internal class Service(
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
     private fun getConversationFlow(id: Uuid) = active.state
     private fun addError(e: Exception, id: Uuid, title: String): Nothing = throw e
-    private fun launchGenerationJob(conversationId: Uuid, keepAliveInBackground: Boolean, block: suspend () -> Unit) =
-        appScope.launch(start=CoroutineStart.LAZY) { block() }
+    private fun launchGenerationJob(conversationId: Uuid, keepAliveInBackground: Boolean, valid: (() -> Boolean)?, block: suspend () -> Unit) =
+        appScope.launch(valid?.let(::GenerationPermit) ?: kotlin.coroutines.EmptyCoroutineContext, start=CoroutineStart.LAZY) { block() }
     var saves = 0
     var successorInput: String? = null
     private fun finishInterruptedPendingTools(id: Uuid) {
