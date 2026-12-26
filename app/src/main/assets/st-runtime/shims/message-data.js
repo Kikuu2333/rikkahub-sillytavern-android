@@ -78,6 +78,15 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
     const seen = new Map();
     const ambiguous = new Set();
     const structureConflicts = new Set();
+    // Count-only reads also hand out absolute addresses. Retain the node
+    // until a full observation takes over, even if the tail moves meanwhile.
+    const counted = new Map();
+    function observeAddress(index, chat, token, id) {
+        const prior = counted.get(index) ?? seen.get(index);
+        if (prior && (prior.chat !== chat || prior.token !== token || (prior.raw?.id ?? prior.id) !== id)) {
+            structureConflicts.add(index);
+        }
+    }
     const replaced = new Set();
     // A successful stamped write rebinds structural operations. It cannot vouch
     // for detached Promise.all results still in flight. Keep those fences separate.
@@ -92,6 +101,10 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         return JSON.stringify([row.chat, row.token, row.raw.id, row.raw.swipe_id, row.raw.swipe_ids]);
     }
     function remember(key, row) {
+        if (key === row.index && counted.has(key)) {
+            observeAddress(key, row.chat, row.token, row.raw.id);
+            counted.delete(key);
+        }
         if (arrayHistory) {
             // Only share negative evidence, never a row or its write stamp.
             // A transition may be the first observation of a replacement.
@@ -187,7 +200,12 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
     let lastAddress;
     function getLastMessageId() {
         const { token, snapshot: { count, chat, last } } = snapshot({ count: true });
+        if (lastAddress && lastAddress.index >= count) structureConflicts.add(lastAddress.index);
         lastAddress = { token, chat, id: last, index: count - 1 };
+        if (count > 0) {
+            observeAddress(count - 1, chat, token, last);
+            counted.set(count - 1, lastAddress);
+        }
         return count - 1;
     }
     // A selection consumes the current structural stamp only. read records
@@ -271,6 +289,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         }
         if (remove || rotate) {
             // A detached initializer may still hold values for the previous occupants.
+            for (const { row } of entries) structureConflicts.add(row.index);
             const first = entries[0].row.index;
             const last = entries[entries.length - 1].row.index;
             for (const [key, prior] of seen) {
@@ -302,6 +321,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
                 // A selection cannot acknowledge an ambiguous variable snapshot.
                 if (!entries[i].selectionOnly) {
                     ambiguous.delete(key);
+                    counted.delete(key);
                     structureConflicts.delete(key);
                     replaced.delete(key);
                 }
@@ -387,7 +407,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         async createChatMessages(items, options = {}) {
             if (!Array.isArray(items) || !items.length) return;
             const at = options?.insert_at ?? options?.insert_before ?? 'end';
-            const { token, snapshot: { chat, rows } } = snapshot({ range: at === 'end' ? [] : at });
+            const { token, snapshot: { chat, rows, offset } } = snapshot({ range: at === 'end' ? [] : at });
             if (at !== 'end' && rows.length !== 1) throw RangeError('Invalid insert position');
             const inserts = items.map(m => ({
                 role: m?.role ?? (m?.is_user ? 'user' : 'assistant'), name: m?.name,
@@ -397,6 +417,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             const request = JSON.stringify({ chat, token, inserts, before: rows[0]?.id, owner: self() || undefined });
             check();
             if (!bridge.commitMessageRows(request)) throw Error('Rejected message insertion');
+            if (at !== 'end') structureConflicts.add(rows[0].message_id - offset);
             for (const [key, prior] of seen) {
                 if (key === 'latest' || key < 0 || (at !== 'end' && prior.raw.message_id >= rows[0].message_id)) {
                     blockDetachedArrays(key);

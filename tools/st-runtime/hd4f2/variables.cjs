@@ -47,4 +47,45 @@ module.exports = async page => {
             staleRead: true, staleUpdate: true, calls: 3, unchanged: true });
         console.log('F19 status', suffix || 'inline', result);
     }
+
+    // A real panel is bound to the selected UUID. Rebuild it between choices.
+    async function mount(step) {
+        await page.goto(url + '?step=' + step);
+        await page.waitForFunction(() => window.__rikkaVariables);
+    }
+    await mount('setup');
+    await page.evaluate(() => setChatMessages([{
+        message_id: 0, swipes: ['cover', 'menu', 'letter'],
+        swipes_data: [0, 1, 2].map(count => ({ stat_data: { count } })),
+    }]));
+    for (const step of [0, 1, 2]) {
+        await mount(step);
+        const result = await page.evaluate(async step => {
+            const [row] = getChatMessages(0);
+            const count = getAllVariables().stat_data.count;
+            const values = row.swipes_data.map(v => v.stat_data.count);
+            if (step === 2) return { count, values };
+            // A second writer advances just the selected variable revision.
+            const { token, snapshot: { chat, rows: [raw] } } = JSON.parse(rpc('read', '{"range":0}'));
+            const patch = {
+                message_id: 0, node: raw.id, selected: step, ids: raw.swipe_ids, edits: {},
+                changes: [{ id: raw.swipe_ids[step], revision: raw.revisions[step],
+                    value: { stat_data: { count: 10 + step } } }],
+            };
+            if (!RikkaBridge.commitMessageRows(JSON.stringify({ token, chat, patches: [patch] }))) throw Error('writer');
+            const updated = getAllVariables().stat_data.count;
+            window.__rikkaMessages.getMvuData({ message_id: 0 });
+            await setChatMessages([{ message_id: 0, swipe_id: step + 1 }]);
+            let expired = false;
+            try { getAllVariables(); } catch { expired = true; }
+            return { count, values, updated, expired };
+        }, step);
+        assert.equal(result.count, step);
+        assert.deepEqual(result.values, [0, 1, 2].map(i => i < step ? i + 10 : i));
+        if (step < 2) {
+            assert.equal(result.updated, step + 10);
+            assert.equal(result.expired, true);
+        }
+        console.log('F14.3/F19', step, result);
+    }
 };

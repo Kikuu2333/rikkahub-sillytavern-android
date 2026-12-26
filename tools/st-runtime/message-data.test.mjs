@@ -990,3 +990,24 @@ test('R03 pending scoped updater cannot publish through a replacement document',
     replaceVariables({ live: true }, option);
     assert.deepEqual(writes, [['B', 'script:shared', '{"live":true}']]);
 });
+
+for (const op of ['insert', 'delete', 'truncate']) test('F14.3 ' + op + ' also fences addresses observed without a full row', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    const id = api.getLastMessageId();
+    if (op === 'delete') await api.deleteChatMessages([id]);
+    if (op === 'insert') await api.createChatMessages(['new'], { insert_at: id });
+    if (op === 'truncate') {
+        Object.assign(f.source.snapshot, { count: 0, last: '' });
+        assert.equal(api.getLastMessageId(), -1);
+    }
+    f.raw.id = 'replacement';
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    api.getChatMessages(0);
+    await assert.rejects(api.setChatMessages([{ message_id: id, swipe_id: 0 }]), /Stale/);
+    const [fresh] = api.getChatMessages(id, { include_swipes: true });
+    fresh.swipe_id = 0;
+    await api.setChatMessages([fresh]);
+    assert.equal(f.last().node, 'replacement');
+});
