@@ -173,3 +173,45 @@ Chromium/JVM 对照中，修复前插入后用原地址删除，快照变化，�
 - 生产文件和测试文件的 `node --check`、`git diff --check` 通过。未改 Kotlin、Room、F19 或 R03 生产逻辑，未构建 APK 或执行真机测试。
 
 **HD-4F.2.2A-R2 候选完成，等待独立复审。**
+
+## HD-4F.2.2A-R3 负数删除区间端点身份校验
+
+起点为 `review/hd-4f-2-2a` 的 R2 提交 `5b4f3cb60eaa5659339d4e10c3c1492817670e24`，父节点为 R1 提交 `9763b0cda7a0271382aeeaaac81899cc3f807696`。开始时本地、跟踪分支及远端一致，工作区和暂存区干净。
+
+### 复现和根因
+
+修改生产代码前，先在 R2 上用现有记录桥运行新增 T1。对 A 至 E 调用 `getChatMessages(-1)`，外部追加 F 后调用 `deleteChatMessages("-2--1")`。记录桥收到一次带有 `delete: true` 的请求，目标为索引 4 的 E 和索引 5 的 F。R2 的 `message-data.js:444–454` 用 rows.some 查找旧节点。E 仍在结果中，绝对地址 4 也未被替换，因此这两项检查都放行了已经改指 F 的 -1。仅记录过末层的 lastAddress 检查也有相同缺口。
+
+### 快照和提交契约
+
+- `TavernRuntimeManager.kt:3244–3250` 在 readMessageRows 前后校验绑定，`TavernMessageData.kt:317–319` 包装 token 和原生投影。JS snapshot 保留调用前后的有效性检查。原生 messageRows 在同一个 Conversation 上按展示坐标解析范围，数组取并集、去重并升序排列。只有 count 查询返回展示总数，身份查询仅返回 chat、offset 和 rows，见 `TavernMessageData.kt:59–117`。
+- `message-data.js:227–258` 在删除含负数端点且未指定 -1 时，将 -1 加入同一次身份查询。用末行的 `message_id - offset + 1` 得到展示总数。原请求用正数明确包含末层时保留它，否则在冲突校验前移除额外查询的末层。没有额外的计数读取，也没有重读或覆盖 seen。
+- `message-data.js:445–480` 按 `count + key` 定位每一个负数端点。先检查 checkStructure，再核对该位置的 lastAddress 或 seen 记录。identity 包含会话、运行时代次、节点、当前 Swipe 和有序 Swipe UUID，排除变量 revision。整批通过后才提交。端点借用既有 commit 的 relative 字段，使原生 patchMessages 在提交时再次检查位置及身份，见 `TavernMessageData.kt:159–167`。隐藏前缀同时计入原生索引和原生总数，故 relative 无需再加 offset。
+- rotate 仅在第 491 行解构取得 rows，R2 的相对地址检查及排他 end 均未变化。未修改历史测试、Kotlin、Room、F19 或 R03 生产逻辑。
+
+### 回归结果
+
+`tools/st-runtime/message-data.test.mjs:1213–1335` 新增 9 项。记录桥模拟原生身份投影，不附带 count、变量或 revision。
+
+| 场景 | R3 实测 |
+|---|---|
+| T1 旧末层仍在删除范围内 | Stale relative message，零提交，JVM 快照确认 E、F 均保留 |
+| T2 未预读负数地址 | 按 D、E 顺序提交一次，端点分别为 -2、-1 |
+| T3 两端稳定，offset=3 | 展示索引 3、4 正确提交为原生索引 6、7 |
+| T4 变量 revision 从 4 变为 5 | 提交一次，所有 changes 和 edits 为空 |
+| 混合批次的非末层端点过期 | 整批拒绝，零提交 |
+| 额外读取的末层已有冲突 | 有效的多区间删除通过，未包含末层 |
+| 正数明确包含末层 | 原生去重后仍保留该目标且只提交一次 |
+| 单独删除 -2 | 只删除 D，保留末层 E |
+| 仅计数得到的旧末层仍在范围中 | Stale last message，零提交 |
+
+同环境 Node v24.22.3 对照，生产 JS 和测试文件的 node --check、git diff --check 均通过。
+
+- R1 10/10，R2 3/3，R3 9/9，含最早 16 项的 F14.3 共 38/38。完整 message-data 105/105，其中 F19 1/1，R03 2/2。
+- `node --test tools/st-runtime/*.test.mjs tools/st-runtime/hd4f2/draft.cjs` 在 R2 上为 154/155，在 R3 上为 163/164。两次唯一失败均为 `native-events.test.mjs:117` 的旧保存调用断言。对比 AssertionError 起的完整输出无差异。
+- `node tools/st-runtime/mvu-browser.cjs` 默认及 --f19、--f07-panel、--f07-page 四组均退出 0。默认组的 B15 按预期拒绝过期写入。
+- 在仓库外临时扩展同一 Chromium/JVM 运行器，复用已编译的 TavernBrowserFixture 和两份生产资产对照。首条由夹具提供 Welcome，其后为 B 至 E。外部追加 F 后，R2 实际删除 E、F，R3 零提交且内存会话逐字节不变。再删除混合范围后只剩 Welcome、F。在新的删除读取与提交之间注入追加 G，原生拒绝旧请求，保留 Welcome、F、G。新上下文正常删除末两条后只剩 Welcome。
+
+验证范围限于生产 shim、记录桥及 JVM 内存会话。未构建 APK，未执行 Android 真机或 Room 持久化验证。本轮不代表 HD-4F.2.2A 整体正式验收通过。
+
+**HD-4F.2.2A-R3 候选完成，等待独立复审。**

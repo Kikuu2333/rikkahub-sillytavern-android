@@ -1209,3 +1209,127 @@ test('F14.3 R2 T3 a revision change permits relative rotation without variable w
         })),
     });
 });
+
+function deletionFixture(t, offset = 0) {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    const nodes = Array.from('ABCDE', (id, i) => ({
+        ...structuredClone(f.raw), id, message_id: offset + i, swipe_ids: [id + '0', id + '1'],
+    }));
+    const snapshot = f.source.snapshot;
+    snapshot.offset = offset;
+    function append() {
+        nodes.push({ ...nodes[4], id: 'F', message_id: offset + 5, swipe_ids: ['F0', 'F1'] });
+    }
+    function observe(key) {
+        snapshot.rows = [nodes.at(key)];
+        assert.equal(api.getChatMessages(key)[0].message_id, nodes.length + key);
+    }
+    // Native identity projections contain neither count nor variable data.
+    function project(...indices) {
+        snapshot.rows = indices.map(i => {
+            const { id, message_id, swipe_id, swipe_ids } = nodes[i];
+            return { id, message_id, swipe_id, swipe_ids };
+        });
+    }
+    return { ...f, api, nodes, append, observe, project };
+}
+
+test('F14.3 R3 T1 the old tail inside a deletion range cannot stand in for its new endpoint', async t => {
+    const { api, append, observe, project, reads, requests } = deletionFixture(t);
+    observe(-1);
+    append();
+    project(4, 5);
+    const error = await api.deleteChatMessages('-2--1').catch(e => e);
+    assert.deepEqual(requests, []);
+    assert.match(error.message, /Stale relative message/);
+    assert.deepEqual(reads, [{ range: -1 }, { range: '-2--1', identities: true }]);
+});
+
+function expectDeletion(requests, targets) {
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], {
+        token: '1', chat: 'A', delete: true,
+        patches: targets.map(([node, message_id, relative]) => ({
+            node, message_id, selected: 1, ids: [node + '0', node + '1'], changes: [], edits: {},
+            ...(relative === undefined ? {} : { relative }),
+        })),
+    });
+}
+
+test('F14.3 R3 T2 a negative range without prior observations deletes in order', async t => {
+    const { api, project, requests, reads } = deletionFixture(t);
+    project(3, 4);
+    await api.deleteChatMessages('-2--1');
+    assert.deepEqual(reads, [{ range: '-2--1', identities: true }]);
+    expectDeletion(requests, [['D', 3, -2], ['E', 4, -1]]);
+});
+
+test('F14.3 R3 T3 stable negative endpoints resolve in visible coordinates', async t => {
+    const { api, observe, project, requests } = deletionFixture(t, 3);
+    observe(-2);
+    observe(-1);
+    project(3, 4);
+    await api.deleteChatMessages('-2--1');
+    expectDeletion(requests, [['D', 6, -2], ['E', 7, -1]]);
+});
+
+test('F14.3 R3 T4 a newer variable revision allows deletion without variable patches', async t => {
+    const { api, nodes, observe, project, requests } = deletionFixture(t);
+    observe(-1);
+    nodes[4].revisions[1] = '5';
+    project(3, 4);
+    await api.deleteChatMessages('-2--1');
+    expectDeletion(requests, [['D', 3, -2], ['E', 4, -1]]);
+});
+
+test('F14.3 R3 a stale non-tail endpoint rejects the whole mixed batch', async t => {
+    const { api, append, observe, project, requests, reads } = deletionFixture(t, 2);
+    observe(-2);
+    append();
+    project(0, 1, 3, 4, 5);
+    await assert.rejects(api.deleteChatMessages(['0-1', '3--2']), /Stale relative message/);
+    assert.deepEqual(reads, [{ range: -2 }, { range: ['0-1', '3--2', -1], identities: true }]);
+    assert.deepEqual(requests, []);
+});
+
+test('F14.3 R3 a probe outside mixed ranges neither blocks nor joins the deletion', async t => {
+    const { api, nodes, observe, project, requests, reads } = deletionFixture(t, 2);
+    observe(-1);
+    nodes[4].id = 'replacement';
+    observe(-1);
+    observe(-2);
+    project(0, 1, 2, 3, 4);
+    await api.deleteChatMessages(['0-1', '-2-2']);
+    assert.deepEqual(reads.at(-1), { range: ['0-1', '-2-2', -1], identities: true });
+    expectDeletion(requests, [['A', 2], ['B', 3], ['C', 4], ['D', 5, -2]]);
+});
+
+test('F14.3 R3 an explicit absolute tail survives native range deduplication', async t => {
+    const { api, observe, project, requests } = deletionFixture(t, 3);
+    observe(-3);
+    project(2, 3, 4);
+    await api.deleteChatMessages(['-3--2', 4]);
+    expectDeletion(requests, [['C', 5, -3], ['D', 6, -2], ['E', 7]]);
+});
+
+test('F14.3 R3 a single negative address excludes the tail probe', async t => {
+    const { api, observe, project, requests, reads } = deletionFixture(t);
+    observe(-2);
+    project(3, 4);
+    await api.deleteChatMessages(-2);
+    assert.deepEqual(reads, [{ range: -2 }, { range: [-2, -1], identities: true }]);
+    expectDeletion(requests, [['D', 3, -2]]);
+});
+
+test('F14.3 R3 a counted last node elsewhere in the range cannot authorize a new tail', async t => {
+    const { api, append, source, project, requests } = deletionFixture(t);
+    Object.assign(source.snapshot, { count: 5, last: 'E', rows: [] });
+    assert.equal(api.getLastMessageId(), 4);
+    delete source.snapshot.count;
+    delete source.snapshot.last;
+    append();
+    project(4, 5);
+    await assert.rejects(api.deleteChatMessages('-2--1'), /Stale last message/);
+    assert.deepEqual(requests, []);
+});

@@ -224,10 +224,20 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         }
         return row;
     }
-    function structuralRows(range) {
-        const query = { range, identities: true };
+    function structuralRows(range, deletionEndpoints) {
+        // Identity snapshots omit count. Native unions and sorts ranges, so a
+        // tail probe gives the visible length in the very same projection.
+        const probe = deletionEndpoints && !deletionEndpoints.has(-1);
+        const query = { range: probe ? [].concat(range, -1) : range, identities: true };
         const { token, snapshot: { chat, rows, offset } } = snapshot(query);
-        return rows.map(raw => {
+        let count;
+        if (deletionEndpoints && rows.length) {
+            count = rows[rows.length - 1].message_id - offset + 1;
+            // A positive endpoint can already name the tail. Only discard a probe
+            // outside the requested batch, before checking absolute conflicts.
+            if (probe && !deletionEndpoints.has(count - 1)) rows.pop();
+        }
+        const checked = rows.map(raw => {
             const index = raw.message_id - offset;
             // An identity-only lookup must not consume a count stamp or rebind
             // a slot. Compare its occupant before trusting the current projection.
@@ -244,6 +254,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             }
             return row;
         });
+        return { rows: checked, count };
     }
     function commit(entries, rotate, remove = false, silent = false, refreshVariables = false) {
         if (!entries.length) return;
@@ -434,26 +445,38 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         async deleteChatMessages(ids) {
             if (ids == null || ids === '' || (Array.isArray(ids) && !ids.length)) return;
             const values = Array.isArray(ids) ? ids : [ids];
-            const relatives = new Set();
+            const endpoints = new Set();
             for (const value of values) {
-                const endpoints = Number.isInteger(value) ? [value] : typeof value === 'string' &&
+                const parts = Number.isInteger(value) ? [value] : typeof value === 'string' &&
                     /^(-?\d+)(?:\s*-\s*(-?\d+))?$/.exec(value.trim())?.slice(1);
-                if (!endpoints) throw RangeError('Invalid deletion range');
-                for (const key of endpoints.map(Number)) if (key < 0) relatives.add(key);
+                if (!parts) throw RangeError('Invalid deletion range');
+                for (const part of parts) if (part !== undefined) endpoints.add(Number(part));
             }
-            const rows = structuralRows(ids);
-            if (lastAddress && relatives.has(-1) &&
-                !rows.some(row => row.raw.id === lastAddress.id && row.token === lastAddress.token &&
-                    row.chat === lastAddress.chat)) throw Error('Stale last message');
+            const relatives = [...endpoints].filter(key => key < 0);
+            const { rows, count } = structuralRows(ids, relatives.length ? endpoints : undefined);
+            const positions = new Map();
+            const entries = rows.map(row => {
+                const entry = { row, message: {} };
+                if (relatives.length) positions.set(row.index, entry);
+                return entry;
+            });
             for (const key of relatives) {
                 // A removal can drop seen while the alias remains invalid.
                 checkStructure(key);
+                const entry = positions.get(count + key);
+                if (!entry) throw Error('Stale relative message');
+                const { row } = entry;
+                if (key === -1 && lastAddress && (row.raw.id !== lastAddress.id ||
+                    row.token !== lastAddress.token || row.chat !== lastAddress.chat)) {
+                    throw Error('Stale last message');
+                }
                 const prior = seen.get(key);
-                if (prior && !rows.some(row => row.token === prior.token && row.chat === prior.chat &&
-                    row.raw.id === prior.raw.id)) throw Error('Stale relative message');
+                if (prior && identity(prior) !== identity(row)) throw Error('Stale relative message');
+                // Forward the endpoint so native can recheck its position at commit.
+                entry.message.message_id = key;
             }
             if (!rows.length) throw RangeError('Unknown message');
-            commit(rows.map(row => ({ row, message: {} })), undefined, true);
+            commit(entries, undefined, true);
         },
         rotate(begin, middle, end) {
             const length = getLastMessageId() + 1;
@@ -465,7 +488,7 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
             // Only begin and middle address nodes inside the half-open range.
             const relatives = [[bounds[0], b], [bounds[1], m]].filter(([key]) => key < 0);
             for (const [key] of relatives) checkStructure(key);
-            const rows = structuralRows(b + '-' + (e - 1));
+            const { rows } = structuralRows(b + '-' + (e - 1));
             if (rows.length !== e - b) throw RangeError('Invalid rotation');
             // An external append can move a relative boundary without replacing any absolute slot.
             for (const [key, index] of relatives) {
