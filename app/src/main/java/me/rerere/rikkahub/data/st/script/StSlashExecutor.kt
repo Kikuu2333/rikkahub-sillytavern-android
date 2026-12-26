@@ -2,7 +2,13 @@ package me.rerere.rikkahub.data.st.script
 
 import me.rerere.ai.core.MessageRole
 
+/** Permission failures must unwind nested commands, even through a pipe that ignores its input. */
+internal class SlashDenied(reason: String) : IllegalStateException("(slash error: $reason)")
+
 interface StSlashHost {
+    /** Empty command denotes a strict operation such as macro expansion. */
+    fun checkCommand(command: String = "")
+
     /** 当前对话键（变量作用域）；为空表示无对话上下文。 */
     val chatKey: String?
 
@@ -139,7 +145,7 @@ interface StSlashHost {
     fun authorNoteRole(role: String?): String? = null
 
     /** /qr：按标题触发快速回复（Quick Reply）。 */
-    fun quickReply(label: String): String? = null
+    fun quickReply(label: String, execute: (String) -> String): String? = null
 
     /** /qr-arg：设置快速回复执行上下文参数。 */
     fun quickReplyArg(name: String, value: String): String? = null
@@ -200,14 +206,21 @@ object StSlashExecutor {
     var debugLogger: ((String) -> Unit)? = null
 
     /** 执行一行 STscript，返回最终管道值。 */
-    fun execute(script: String, host: StSlashHost? = null): String =
+    fun execute(script: String, host: StSlashHost? = null): String = checked {
         execute(script, host, StSlashScope(), initialPipe = "")
+    }
+
+    private inline fun checked(block: () -> String): String = try {
+        block()
+    } catch (e: SlashDenied) {
+        e.message.orEmpty()
+    }
 
     // A listener awaited by MVU cannot itself await an insertion that needs MVU.
     // Delegate all other operations and keep this restriction in nested scripts.
     internal fun startupHost(host: StSlashHost): StSlashHost = object : StSlashHost by host {
-        override fun insertMessage(role: MessageRole, text: String, name: String?, at: Int?) =
-            "(slash error: MVU 初始化监听器不能等待消息插入)"
+        override fun insertMessage(role: MessageRole, text: String, name: String?, at: Int?): String =
+            throw SlashDenied("MVU 初始化监听器不能等待消息插入")
     }
 
     /** 循环迭代上限（对齐官方 SillyTavern variables.js:20 MAX_LOOPS = 100） */
@@ -230,6 +243,7 @@ object StSlashExecutor {
     ): String {
         if (!argsText.contains("{{")) return argsText
         fun expandPlain(part: String): String {
+            host?.checkCommand()
             var withPipe = part.replace("{{pipe}}", pipe, ignoreCase = true)
             for ((macroKey, macroVal) in scope.currentMacros()) {
                 withPipe = withPipe.replace("{{$macroKey}}", macroVal)
@@ -239,6 +253,7 @@ object StSlashExecutor {
                 val key = m.groupValues[1].trim()
                 val value = m.groupValues[2].trim()
                 if (key.isNotEmpty()) {
+                    host?.checkCommand()
                     scope.scopedVars[key] = value
                 }
                 ""
@@ -294,18 +309,26 @@ object StSlashExecutor {
         for (seg in segments) {
             if (scope.abort || scope.broken) break // /abort 或 /break：停止当前块
             if (!seg.isCommand || seg.command.isBlank()) continue // 对齐官方：游离文本丢弃
+            host?.checkCommand(seg.command)
             val isFirst = cmdIndex == 0
             // 官方：参数中的 {{pipe}} 与 {{var::name}} 宏在命令执行时替换（保留子闭包内的宏待子闭包执行时求值）
             val rawArgs = expandSegmentMacrosOutsideClosures(seg.args, pipe, host, scope)
+            if ("{{" in seg.args) host?.checkCommand()
+            host?.checkCommand(seg.command)
             val output = try {
                 runCommand(seg, rawArgs, host, pipe, isFirst, scope)
+            } catch (e: SlashDenied) {
+                throw e
             } catch (e: Exception) {
+                host?.checkCommand(seg.command)
                 // A later pipe segment must never turn a rejected edit into success.
                 if (seg.command in variableCommands) return "(slash error: 变量操作失败)"
                 "命令执行失败：/${seg.command}（${e.message ?: e.javaClass.simpleName}）"
             }
+            // A delay, callback or nested script may have outlived the original attachment.
+            host?.checkCommand(seg.command)
             debugLogger?.invoke("[slash] /${seg.command} resultLength=${output.length}")
-            if (seg.command in setOf("send", "sendas", "sys", "nar", "comment", "trigger", "fill", "setinput") &&
+            if (seg.command in setOf("send", "sendas", "sys", "nar", "comment", "trigger", "fill", "setinput", "impersonate") &&
                 (output.startsWith("(slash error:") || output.startsWith("命令执行失败") ||
                     output.startsWith("命令不可用") || output.startsWith("命令缺少"))) {
                 scope.abort = true
@@ -401,6 +424,7 @@ object StSlashExecutor {
             val closureAssignment = parseClosureAssignment(rawArgs)
             if (closureAssignment != null) {
                 scope.localClosures[closureAssignment.first] = closureAssignment.second
+                host?.checkCommand()
                 StClosureStore.put(host?.chatKey, closureAssignment.first, closureAssignment.second)
                 ""
             } else {
@@ -441,6 +465,7 @@ object StSlashExecutor {
             val closureAssignment = if (seg.command == "setvar") parseClosureAssignment(rawArgs) else null
             if (closureAssignment != null) {
                 scope.localClosures[closureAssignment.first] = closureAssignment.second
+                host?.checkCommand()
                 StClosureStore.put(host?.chatKey, closureAssignment.first, closureAssignment.second)
                 ""
             } else {
@@ -468,6 +493,7 @@ object StSlashExecutor {
                 }
                 if (seg.command == "flushvar") {
                     scope.localClosures.remove(key)
+                    host?.checkCommand()
                     StClosureStore.remove(host?.chatKey, key)
                 }
                 // The localized placeholder belongs only to direct command output.
@@ -814,7 +840,16 @@ object StSlashExecutor {
         "qr" -> {
             val (txt, named) = resolveText(rawArgs, host, pipe, isFirst, seg.noPipeInject)
             val label = txt.ifBlank { named["label"] ?: named["name"] ?: "" }
-            host?.quickReply(label) ?: unavailable(seg.command)
+            host?.quickReply(label) { content ->
+                host.checkCommand()
+                val nested = StSlashScope()
+                execute(content, host, nested).also {
+                    if (nested.abort) {
+                        scope.abort = true
+                        scope.abortReason = nested.abortReason
+                    }
+                }
+            } ?: unavailable(seg.command)
         }
 
         "qr-arg" -> {
@@ -1011,7 +1046,9 @@ object StSlashExecutor {
         isFirst: Boolean,
         noPipeInject: Boolean,
     ): Pair<String, Map<String, String>> {
+        host?.checkCommand()
         val expanded = host?.expandMacros(rawArgs) ?: rawArgs
+        host?.checkCommand()
         val (named, rest) = StSlashParser.extractNamedArgs(expanded)
         val text = resolveRest(rest, pipe, isFirst, noPipeInject).let(StSlashParser::unwrapQuotes)
         return text to named
@@ -1158,6 +1195,7 @@ object StSlashExecutor {
         }
         val unquoted = StSlashParser.unwrapQuotes(trimmed)
         if (unquoted.startsWith("/")) {
+            host?.checkCommand()
             return execute(unquoted, host, scope, initialPipe = pipe)
         }
         lookupClosure(unquoted, host, scope)?.let { closure ->
@@ -1276,6 +1314,7 @@ object StSlashExecutor {
         var lastResult = ""
         var iter = 0
         while (iter < maxLoops && !scope.abort) {
+            host?.checkCommand()
             val cond = evalCondition(
                 leftRaw = named["left"] ?: named["a"],
                 rightRaw = named["right"] ?: named["b"],
@@ -1336,6 +1375,7 @@ object StSlashExecutor {
         var lastResult = ""
         for (i in 0 until count) {
             if (scope.abort) break
+            host?.checkCommand()
             lastResult = if (closure != null) {
                 runClosure(
                     closure = closure,
@@ -1410,6 +1450,7 @@ object StSlashExecutor {
         label: String,
         injectedMacros: Map<String, String> = emptyMap(),
     ): String {
+        host?.checkCommand()
         if (scope.depth >= MAX_CLOSURE_DEPTH) {
             return "闭包递归深度超过上限（$MAX_CLOSURE_DEPTH）：$label"
         }
@@ -1777,10 +1818,11 @@ object StSlashExecutor {
         return callArgs
     }
 
-    fun invokeRegisteredSlashTool(name: String, argsJson: String, host: StSlashHost? = null): String {
+    fun invokeRegisteredSlashTool(name: String, argsJson: String, host: StSlashHost? = null): String = checked {
+        host?.checkCommand()
         val closure = headlessTools[name.trim()] ?: return ""
         val callArgs = parseToolCallArgsJson(argsJson)
-        return runClosure(
+        runClosure(
             closure = closure,
             provided = callArgs,
             host = host,
@@ -1800,6 +1842,7 @@ object StSlashExecutor {
         host: StSlashHost?,
         scope: StSlashScope,
     ): String {
+        host?.checkCommand()
         return when (cmd) {
             "clipboard-set" -> {
                 headlessClipboard.set(unnamed)

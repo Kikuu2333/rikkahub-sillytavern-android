@@ -584,7 +584,7 @@ class ConversationRepository(
         }
     }
 
-    suspend fun deleteConversation(conversation: Conversation) {
+    suspend fun deleteConversation(conversation: Conversation, valid: (() -> Boolean)? = null) {
         // 获取完整的 Conversation（包含 messageNodes）以正确清理文件
         val fullConversation = if (conversation.messageNodes.isEmpty()) {
             getConversationById(conversation.id) ?: conversation
@@ -592,15 +592,19 @@ class ConversationRepository(
             conversation
         }
         val conversationId = conversation.id.toString()
-        messageFtsManager.deleteConversation(conversationId)
+        if (valid == null) messageFtsManager.deleteConversation(conversationId)
         database.withTransaction {
+            if (valid?.invoke() == false) throw kotlinx.coroutines.CancellationException("Expired delete")
             // 收藏表和会话没有外键，要单独删
             favoriteDAO.deleteNodeFavoritesOfConversation(conversationId)
             // message_node 会通过 CASCADE 自动删除
             conversationDAO.delete(
                 conversationToConversationEntity(conversation)
             )
+            if (valid?.invoke() == false) throw kotlinx.coroutines.CancellationException("Expired delete")
         }
+        // The search index uses a separate connection. A rejected slash delete must leave it intact.
+        if (valid != null) messageFtsManager.deleteConversation(conversationId)
         TavernVariableStore.removeChat(conversationId)
         filesManager.deleteChatFiles(fullConversation.files)
     }

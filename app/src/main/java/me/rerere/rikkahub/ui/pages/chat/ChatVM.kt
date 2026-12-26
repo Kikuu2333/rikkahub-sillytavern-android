@@ -303,11 +303,11 @@ class ChatVM(
      * @param content 消息内容
      * @param answer 是否触发消息生成，如果为false，则仅添加消息到消息列表中
      */
-    fun handleMessageSend(content: List<UIMessagePart>,answer: Boolean = true) {
+    fun handleMessageSend(content: List<UIMessagePart>, answer: Boolean = true, valid: () -> Boolean = { true }) {
         if (content.isEmptyInputMessage()) return
         analytics?.logEvent("ai_send_message", null)
 
-        chatService.sendMessage(_conversationId, content, answer)
+        chatService.sendMessage(_conversationId, content, answer, valid)
     }
 
     fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid) {
@@ -370,16 +370,16 @@ class ChatVM(
     /**
      * 触发一次 AI 回复（/trigger，不添加新消息）
      */
-    fun handleTriggerGeneration(valid: () -> Boolean = { true }) {
-        chatService.triggerGeneration(_conversationId) { !cleared && conversationReady.value && valid() }
+    fun handleTriggerGeneration(valid: () -> Boolean = { true }, requireAttachment: Boolean = false) {
+        chatService.triggerGeneration(_conversationId, requireAttachment = requireAttachment) { !cleared && conversationReady.value && valid() }
     }
 
     /**
      * 生成系统旁白并插入聊天（/sysgen）
      */
-    fun handleGenerateSystemNarration(prompt: String, name: String? = null, at: Int? = null, trim: Boolean = false) {
+    fun handleGenerateSystemNarration(prompt: String, name: String? = null, at: Int? = null, trim: Boolean = false, valid: () -> Boolean = { true }) {
         if (prompt.isBlank()) return
-        chatService.generateSystemNarration(_conversationId, prompt, name, at, trim)
+        chatService.generateSystemNarration(_conversationId, prompt, name, at, trim, valid)
     }
 
     /**
@@ -399,8 +399,8 @@ class ChatVM(
         }
     }
 
-    suspend fun forkMessage(message: UIMessage): Conversation {
-        return chatService.forkConversationAtMessage(_conversationId, message.id)
+    suspend fun forkMessage(message: UIMessage, valid: (() -> Boolean)? = null): Conversation {
+        return chatService.forkConversationAtMessage(_conversationId, message.id, valid)
     }
 
     // 新会话发出第一条消息前跟随抽屉里选中的文件夹
@@ -452,10 +452,11 @@ class ChatVM(
 
     fun regenerateAtMessage(
         message: UIMessage,
-        regenerateAssistantMsg: Boolean = true
+        regenerateAssistantMsg: Boolean = true,
+        valid: (() -> Boolean)? = null,
     ) {
         analytics?.logEvent("ai_regenerate_at_message", null)
-        chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg)
+        chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg, valid)
     }
 
     fun handleToolApproval(
@@ -475,19 +476,19 @@ class ChatVM(
         chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer)
     }
 
-    fun stopGeneration() {
+    fun stopGeneration(valid: () -> Boolean = { true }) {
         viewModelScope.launch {
-            chatService.stopGeneration(_conversationId)
+            if (valid()) chatService.stopGeneration(_conversationId, valid)
         }
     }
     /** 官方 /continue：续写最后一条助手回复 */
-    fun continueGeneration(prompt: String) {
-        chatService.continueGeneration(_conversationId, prompt.ifBlank { null })
+    fun continueGeneration(prompt: String, valid: () -> Boolean = { true }) {
+        chatService.continueGeneration(_conversationId, prompt.ifBlank { null }, valid)
     }
 
     /** 官方 /impersonate：生成你的发言草稿，填入输入框待发送 */
-    fun impersonateDraft(prefill: String = "", onDraft: (String) -> Unit) {
-        chatService.impersonateDraft(_conversationId, prefill.ifBlank { null }, onDraft)
+    fun impersonateDraft(prefill: String = "", valid: () -> Boolean = { true }, onDraft: (String) -> Unit) {
+        chatService.impersonateDraft(_conversationId, prefill.ifBlank { null }, valid, onDraft)
     }
 
     /** 官方 /gen：安静生成，结果填入输入框待确认 */
@@ -506,6 +507,7 @@ class ChatVM(
         length: Int = 0,
         name: String? = null,
         trim: Boolean = false,
+        valid: () -> Boolean = { true },
     ): Result<String> = runCatching {
         val currentSettings = settings.value
         val currentConversation = conversation.value
@@ -516,24 +518,27 @@ class ChatVM(
         } else {
             listOf(UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text(systemPrompt))))
         }
-        val text = chatService.generateForAssistant(
-            assistant = if (name.isNullOrBlank()) currentAssistant else currentAssistant.copy(name = name),
-            settings = currentSettings,
-            prompt = prompt,
-            history = history,
-            conversationId = _conversationId,
-            generationType = GenerationType.QUIET,
-            promptRole = if (asRole == ChatService.QuietPromptAs.CHAR) MessageRole.ASSISTANT else MessageRole.USER,
-            extraSystemMessages = extraSystem,
-            maxTokensOverride = if (length > 0) length * 4 else null,
-        )
+        val text = kotlinx.coroutines.withContext(me.rerere.rikkahub.data.ai.GenerationPermit(valid)) {
+            check(valid())
+            chatService.generateForAssistant(
+                assistant = if (name.isNullOrBlank()) currentAssistant else currentAssistant.copy(name = name),
+                settings = currentSettings,
+                prompt = prompt,
+                history = history,
+                conversationId = _conversationId,
+                generationType = GenerationType.QUIET,
+                promptRole = if (asRole == ChatService.QuietPromptAs.CHAR) MessageRole.ASSISTANT else MessageRole.USER,
+                extraSystemMessages = extraSystem,
+                maxTokensOverride = if (length > 0) length * 4 else null,
+            )
+        }
         if (trim) text.trim() else text
     }
 
     /**
      * STscript /del：按节点索引删除消息，同步返回被删消息文本（/del cut 需要回显）。
      */
-    fun deleteChatMessageIndices(indices: Set<Int>): List<String> {
+    fun deleteChatMessageIndices(indices: Set<Int>, valid: () -> Boolean = { true }): List<String> {
         val nodes = conversation.value.messageNodes
         val targets = indices.sorted().mapNotNull { nodes.getOrNull(it) }
         if (targets.isEmpty()) return emptyList()
@@ -541,7 +546,7 @@ class ChatVM(
             (node.messages.getOrNull(node.selectIndex) ?: node.messages.firstOrNull())
         }.map { it.toText() }
         launchMessageOperation {
-            chatService.deleteMessages(_conversationId, targets.flatMap { node -> node.messages.map { it.id } })
+            if (valid()) chatService.deleteMessages(_conversationId, targets.flatMap { node -> node.messages.map { it.id } }, valid)
         }
         return texts
     }
@@ -562,6 +567,10 @@ class ChatVM(
         viewModelScope.launch {
             conversationRepo.deleteConversation(conversation)
         }
+
+    internal suspend fun deleteSlashConversation(conversation: Conversation, valid: () -> Boolean) {
+        conversationRepo.deleteConversation(conversation, valid)
+    }
 
     fun updatePinnedStatus(conversation: Conversation) {
         viewModelScope.launch {
@@ -599,8 +608,9 @@ class ChatVM(
         chatService.clearTranslationField(_conversationId, messageId)
     }
 
-    fun updateConversation(newConversation: Conversation) {
+    fun updateConversation(newConversation: Conversation, valid: () -> Boolean = { true }) {
         chatService.updateConversationState(_conversationId) {
+            check(valid()) { "Expired conversation edit" }
             newConversation
         }
     }

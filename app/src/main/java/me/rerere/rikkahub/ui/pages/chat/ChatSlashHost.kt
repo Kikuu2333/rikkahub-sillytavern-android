@@ -22,7 +22,7 @@ import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.SelectiveLogic
 import me.rerere.rikkahub.data.model.TavernBookEntry
-import me.rerere.rikkahub.data.st.script.StSlashExecutor
+import me.rerere.rikkahub.data.st.script.SlashDenied
 import me.rerere.rikkahub.data.st.runtime.isHidden
 import me.rerere.rikkahub.data.st.runtime.withHidden
 import me.rerere.rikkahub.data.st.runtime.withoutHidden
@@ -60,23 +60,33 @@ internal fun buildChatSlashHost(
     inputState: ChatInputState? = null,
     onOpenConversation: ((Uuid) -> Unit)? = null,
     nativeInjections: Boolean = true,
-    access: SlashAccess = SlashAccess(attached = { true }),
+    access: SlashAccess,
 ): StSlashHost {
-    val variableAccess = access.attached
     fun conversationKey(): String = vm.conversation.value.id.toString()
     val origin = conversationKey()
     fun current() = origin == conversationKey() && vm.isSlashSessionCurrent()
     fun active() = current() && access.messages(origin)
-    fun inputActive() = current() && access.ownsInput() && variableAccess(origin)
+    fun strict() = current() && access.attached(origin)
+    fun inputActive() = strict() && access.ownsInput()
+    // A keyless bridge can still issue ordinary attached commands. Deny variable
+    // operations explicitly, including closures stored outside TavernVariableStore.
+    fun variableAccess(chat: String): Boolean {
+        if (chat != origin || !strict() || !access.variables(chat)) throw SlashDenied("变量凭据已失效")
+        return true
+    }
+    fun requireAttached() {
+        if (!strict()) throw SlashDenied("expired document")
+    }
     fun worker() = android.os.Looper.myLooper() != android.os.Looper.getMainLooper() &&
         !TavernRuntimeManager.onBridgeThread()
     var workingSettings: Settings = vm.latestSettingsSnapshot()
-    fun latestSettings(): Settings = workingSettings
+    fun latestSettings(): Settings = workingSettings.also { requireAttached() }
     fun commitSettings(transform: (Settings) -> Settings) {
+        requireAttached()
         val next = transform(workingSettings)
         if (next !== workingSettings) {
             workingSettings = next
-            vm.patchSettings(transform)
+            vm.patchSettings { if (strict()) transform(it) else it }
         }
     }
     fun currentAssistant() = latestSettings().let { s ->
@@ -86,9 +96,9 @@ internal fun buildChatSlashHost(
     val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     fun runOnUiThread(block: () -> Unit) {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            block()
+            if (strict()) block()
         } else {
-            mainHandler.post(block)
+            mainHandler.post { if (strict()) block() }
         }
     }
     fun hasModel() = vm.currentChatModel.value != null
@@ -103,13 +113,18 @@ internal fun buildChatSlashHost(
 
     /** 等待生成解锁（对齐 ST waitUntilCondition）：最多等 [maxWaitMs] 毫秒；超时仍忙碌返回 false。 */
     suspend fun waitUntilNotGenerating(maxWaitMs: Long): Boolean = withTimeoutOrNull(maxWaitMs) {
-        while (isGenerating()) delay(100)
+        while (strict() && isGenerating()) delay(100)
     } != null
+
+    fun updateConversation(value: me.rerere.rikkahub.data.model.Conversation) {
+        requireAttached()
+        vm.updateConversation(value, ::strict)
+    }
 
     /** 切换某个消息节点的当前 swipe 变体索引（写回会话并持久化）。 */
     fun setNodeSelectIndex(nodeId: Uuid, newIndex: Int) {
         val c = vm.conversation.value
-        vm.updateConversation(
+        updateConversation(
             c.copy(
                 messageNodes = c.messageNodes.map { node ->
                     if (node.id == nodeId) node.copy(selectIndex = newIndex) else node
@@ -133,8 +148,18 @@ internal fun buildChatSlashHost(
     var expressionFallbackLabel: String = ExpressionLabels.DEFAULT_FALLBACK
 
     return object : StSlashHost {
+        override fun checkCommand(command: String) {
+            when (command) {
+                "send", "sendas", "sys", "nar", "comment", "trigger" ->
+                    if (!active()) throw SlashDenied("会话已失效")
+                "fill", "setinput", "impersonate" ->
+                    if (!inputActive()) throw SlashDenied("输入框已失效")
+                else -> requireAttached()
+            }
+        }
+
         override val chatKey: String?
-            get() = conversationKey()
+            get() = origin.also { variableAccess(it) }
 
         override fun varOp(cmd: String, name: String, value: String): String? {
             val chat = conversationKey()
@@ -153,7 +178,11 @@ internal fun buildChatSlashHost(
             return ""
         }
 
-        override fun trigger(): String? {
+        override fun trigger(): String? = startReply(messageOnly = true)
+
+        private fun startReply(messageOnly: Boolean): String? {
+            val valid = if (messageOnly) ::active else ::strict
+            if (!valid()) return slashError("会话已失效")
             // [v244 BUGFIX D2] 旧实现三条分支里只有一条（成功）会真的触发生成，另外两条**静默**返回字符串：
             // 卡片 `await triggerSlash('/trigger')` 拿到的是普通字符串（isError=false）→ 不抛错、不生成、
             // 用户只看到「AI 不自动回复」。这里把每条分支都写进 tavern-runtime.log。
@@ -169,30 +198,45 @@ internal fun buildChatSlashHost(
                 "info",
                 "[slash] /trigger → handleTriggerGeneration conv=" + vm.conversation.value.id,
             )
-            if (!active()) return slashError("会话已失效")
-            vm.handleTriggerGeneration(::active)
+            if (!valid()) return slashError("会话已失效")
+            vm.handleTriggerGeneration(valid, requireAttachment = !messageOnly)
             return ""
         }
 
         override fun continueGen(prompt: String): String? {
             if (!hasModel()) return slashError("未选择模型，无法生成")
-            vm.continueGeneration(prompt)
+            requireAttached()
+            vm.continueGeneration(prompt, ::strict)
             return ""
         }
 
         override fun impersonate(prompt: String): String? {
             if (!hasModel()) return slashError("未选择模型，无法生成")
             val state = inputState ?: return null
-            if (!inputActive()) return slashError("输入框已失效")
+            if (!worker() || !inputActive()) return slashError("输入框已失效")
+            val owner = access.draft ?: return slashError("输入框不可用")
+            // Main owns both the initial CAS version and every subsequent chunk. A conflict
+            // terminates this stream's right to edit, even if the text later changes back.
+            var expected = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                if (inputActive() && !state.isEditing()) owner.version() else null
+            } ?: return slashError("输入框正在编辑消息")
             var announced = false
-            vm.impersonateDraft(prompt) { draft ->
-                // 官方流式写输入框：每次 chunk 全量替换（主线程安全派发）
+            val conflicted = java.util.concurrent.atomic.AtomicBoolean()
+            fun writable() = !conflicted.get() && inputActive()
+            vm.impersonateDraft(prompt, ::writable) { draft ->
                 runOnUiThread {
-                    if (inputActive()) state.setMessageText(draft)
-                }
-                if (!announced) {
-                    announced = true
-                    toast(context.getString(R.string.slash_toast_draft_ready))
+                    if (!writable() || state.isEditing()) {
+                        conflicted.set(true)
+                        return@runOnUiThread
+                    }
+                    expected = owner.replace(expected, draft) ?: run {
+                        conflicted.set(true)
+                        return@runOnUiThread
+                    }
+                    if (!announced) {
+                        announced = true
+                        toast(context.getString(R.string.slash_toast_draft_ready))
+                    }
                 }
             }
             return ""
@@ -200,7 +244,8 @@ internal fun buildChatSlashHost(
 
         override fun sysgen(prompt: String, name: String?, at: Int?, trim: Boolean): String? {
             if (!hasModel()) return slashError("未选择模型，无法生成")
-            vm.handleGenerateSystemNarration(prompt, name, at, trim)
+            requireAttached()
+            vm.handleGenerateSystemNarration(prompt, name, at, trim, ::strict)
             return ""
         }
 
@@ -219,7 +264,9 @@ internal fun buildChatSlashHost(
             }
             return kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
                 kotlinx.coroutines.withTimeoutOrNull(60_000L) {
+                    requireAttached()
                     vm.quietGenerateSync(
+                        valid = ::strict,
                         prompt = prompt,
                         includeHistory = true,
                         systemPrompt = "",
@@ -241,7 +288,9 @@ internal fun buildChatSlashHost(
             if (!hasModel()) return slashError("未选择模型，无法生成")
             return kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
                 kotlinx.coroutines.withTimeoutOrNull(60_000L) {
+                    requireAttached()
                     vm.quietGenerateSync(
+                        valid = ::strict,
                         prompt = prompt,
                         includeHistory = false,
                         systemPrompt = systemPrompt,
@@ -323,14 +372,14 @@ internal fun buildChatSlashHost(
         }
 
         override fun js(code: String): String? {
-            TavernRuntimeManager.runScript(code)
+            TavernRuntimeManager.runScript(code, ::strict)
             return ""
         }
 
         override fun tavern(sub: String): String? {
             return when (sub) {
                 "reload" -> {
-                    TavernRuntimeManager.reloadMvu()
+                    TavernRuntimeManager.reloadMvu(::strict)
                     toast(
                         "正在重载酒馆运行时",
                         type = ToastType.Success,
@@ -339,7 +388,7 @@ internal fun buildChatSlashHost(
                 }
 
                 "status" -> {
-                    TavernRuntimeManager.queryMvuStatus { status ->
+                    TavernRuntimeManager.queryMvuStatus(::strict) { status ->
                         toast("酒馆状态：" + status)
                     }
                     ""
@@ -361,6 +410,7 @@ internal fun buildChatSlashHost(
             okButton: String?,
             cancelButton: String?,
         ): String? {
+            requireAttached()
             return TavernRuntimeManager.awaitSlashModal(
                 me.rerere.rikkahub.data.st.runtime.SlashModalRequest.Popup(
                     text = text,
@@ -377,6 +427,7 @@ internal fun buildChatSlashHost(
             title: String?,
             defaultValue: String,
         ): String? {
+            requireAttached()
             return TavernRuntimeManager.awaitSlashModal(
                 me.rerere.rikkahub.data.st.runtime.SlashModalRequest.Input(
                     prompt = prompt,
@@ -391,6 +442,7 @@ internal fun buildChatSlashHost(
             labels: List<String>,
             multiple: Boolean,
         ): String? {
+            requireAttached()
             return TavernRuntimeManager.awaitSlashModal(
                 me.rerere.rikkahub.data.st.runtime.SlashModalRequest.Buttons(
                     prompt = prompt,
@@ -414,6 +466,7 @@ internal fun buildChatSlashHost(
                 label.equals(ExpressionLabels.OPTION_EMOJI, ignoreCase = true) -> ExpressionLabels.OPTION_EMOJI
                 else -> ExpressionLabels.matchLabel(label)
             } ?: return ""
+            requireAttached()
             expressionFallbackLabel = normalized
             return normalized
         }
@@ -453,7 +506,7 @@ internal fun buildChatSlashHost(
                 }
             }
             if (changed > 0) {
-                vm.updateConversation(conv.copy(messageNodes = updatedNodes))
+                updateConversation(conv.copy(messageNodes = updatedNodes))
                 vm.saveConversationAsync()
                 toast(
                     if (unhide) "已取消隐藏 " + changed + " 条消息" else "已隐藏 " + changed + " 条消息",
@@ -469,11 +522,13 @@ internal fun buildChatSlashHost(
                 return ""
             }
             vm.viewModelScope.launch {
+                if (!strict()) return@launch
                 // 对齐 ST swipeChatCallback：先等生成解锁（10 秒超时），仍忙碌则提示并放弃
                 if (!waitUntilNotGenerating(10_000)) {
                     toast("生成仍在进行，稍后再试", type = ToastType.Warning)
                     return@launch
                 }
+                if (!strict()) return@launch
                 val conv = vm.conversation.value
                 val node = conv.messageNodes.lastOrNull() ?: return@launch
                 if (node.messages.isEmpty()) return@launch
@@ -499,11 +554,11 @@ internal fun buildChatSlashHost(
                         toast("未选择模型，无法生成", type = ToastType.Warning)
                         return@launch
                     }
-                    vm.regenerateAtMessage(current)
+                    vm.regenerateAtMessage(current, valid = ::strict)
                     if (await) {
                         // 先等本轮生成真正开始，再等它结束（避免任务启动竞态）
-                        withTimeoutOrNull(15_000) { while (!isGenerating()) delay(50) }
-                        while (isGenerating()) delay(100)
+                        withTimeoutOrNull(15_000) { while (strict() && !isGenerating()) delay(50) }
+                        while (strict() && isGenerating()) delay(100)
                     }
                 } else {
                     // 其余（用户消息 / 已隐藏消息）：回绕到第一条变体（ST LOOP）
@@ -541,8 +596,9 @@ internal fun buildChatSlashHost(
             }
             val message = node.messages.firstOrNull() ?: return ""
             vm.viewModelScope.launch {
+                if (!strict()) return@launch
                 try {
-                    val fork = vm.forkMessage(message)
+                    val fork = vm.forkMessage(message, ::strict)
                     runOnUiThread { onOpenConversation?.invoke(fork.id) }
                 } catch (e: Exception) {
                     toast(
@@ -576,7 +632,7 @@ internal fun buildChatSlashHost(
                     (start..maxIndex).toSet()
                 }
             }
-            val removed = vm.deleteChatMessageIndices(indices)
+            val removed = vm.deleteChatMessageIndices(indices, ::strict)
             return if (cut) removed.joinToString("\n") else ""
         }
 
@@ -591,6 +647,7 @@ internal fun buildChatSlashHost(
         ): String? {
             require(nativeInjections) { "Unbound JS slash host. Use injectPrompts/uninjectPrompts" }
             val key = conversationKey()
+            requireAttached()
             InjectedPromptStore.command(
                 key, id, if (content.isBlank()) null else
                     InjectedPromptStore.InjectedPrompt(id, position, depth, role, content, scan, once),
@@ -621,6 +678,7 @@ internal fun buildChatSlashHost(
         override fun flushInjects(id: String): String? {
             require(nativeInjections) { "Unbound JS slash host. Use injectPrompts/uninjectPrompts" }
             val key = conversationKey()
+            requireAttached()
             if (id.isBlank()) {
                 InjectedPromptStore.clearCommands(key)
             } else {
@@ -929,7 +987,7 @@ internal fun buildChatSlashHost(
             return mapped.name.lowercase()
         }
 
-        override fun quickReply(label: String): String? {
+        override fun quickReply(label: String, execute: (String) -> String): String? {
             val target = label.trim()
             if (target.isEmpty()) return ""
             val qr = latestSettings().quickMessages.firstOrNull {
@@ -938,9 +996,10 @@ internal fun buildChatSlashHost(
             val content = qr.content.trim()
             if (content.isEmpty()) return ""
             return if (content.startsWith("/")) {
-                StSlashExecutor.execute(content, this)
+                execute(content)
             } else {
-                vm.handleMessageSend(listOf(UIMessagePart.Text(content)))
+                requireAttached()
+                vm.handleMessageSend(listOf(UIMessagePart.Text(content)), valid = ::strict)
                 content
             }
         }
@@ -965,6 +1024,7 @@ internal fun buildChatSlashHost(
             if (!hasModel()) return ""
             val actualPrompt = prompt.ifBlank { "请简要总结当前对话的核心剧情与状态进展。" }
             val summary = gen(prompt = actualPrompt, asRole = "system", lock = false, length = 0, name = null, trim = true).orEmpty()
+            requireAttached()
             if (summary.isNotBlank()) {
                 val ck = conversationKey()
                 TavernVariableStore.local(ck) { variableAccess(ck) }.set("summary", summary)
@@ -1011,12 +1071,14 @@ internal fun buildChatSlashHost(
                     namedArgs = namedArgs,
                     unnamedArgs = unnamedArgs,
                     pipe = pipe,
+                    valid = ::strict,
                 )
             }
         }
 
         override fun expandMacros(text: String): String {
             if (!text.contains("{{")) return text
+            variableAccess(origin)
             val s = latestSettings()
             val ck = conversationKey()
             val assistant = currentAssistant()
@@ -1404,7 +1466,7 @@ internal fun buildChatSlashHost(
                 "renamechat" -> {
                     val newTitle = unnamed.trim()
                     if (newTitle.isNotEmpty()) {
-                        vm.updateConversation(vm.conversation.value.copy(title = newTitle))
+                        updateConversation(vm.conversation.value.copy(title = newTitle))
                     }
                     newTitle
                 }
@@ -1419,7 +1481,7 @@ internal fun buildChatSlashHost(
                         val newMessages = last.messages + added
                         val switchIdx = if (named["switch"]?.equals("true", ignoreCase = true) == true) newMessages.lastIndex else last.selectIndex
                         nodes[nodes.lastIndex] = last.copy(messages = newMessages, selectIndex = switchIdx)
-                        vm.updateConversation(conv.copy(messageNodes = nodes))
+                        updateConversation(conv.copy(messageNodes = nodes))
                     }
                     text
                 }
@@ -1435,16 +1497,16 @@ internal fun buildChatSlashHost(
                                 messages = newMessages,
                                 selectIndex = last.selectIndex.coerceAtMost(newMessages.lastIndex),
                             )
-                            vm.updateConversation(conv.copy(messageNodes = nodes))
+                            updateConversation(conv.copy(messageNodes = nodes))
                         }
                     }
                     ""
                 }
                 "regenerate" -> {
-                    trigger()
+                    startReply(messageOnly = false)
                 }
                 "stop" -> {
-                    vm.stopGeneration()
+                    vm.stopGeneration(::strict)
                     ""
                 }
                 "message-name", "sysname" -> {
@@ -1456,7 +1518,7 @@ internal fun buildChatSlashHost(
                         val updatedMsg = msg.copy(name = unnamed.trim())
                         val newMessages = node.messages.toMutableList().apply { set(node.selectIndex, updatedMsg) }
                         val newNodes = conv.messageNodes.toMutableList().apply { set(idx, node.copy(messages = newMessages)) }
-                        vm.updateConversation(conv.copy(messageNodes = newNodes))
+                        updateConversation(conv.copy(messageNodes = newNodes))
                         unnamed.trim()
                     } else {
                         msg.name.orEmpty()
@@ -1470,7 +1532,7 @@ internal fun buildChatSlashHost(
                     val updatedMsg = msg.copy(name = null)
                     val newMessages = node.messages.toMutableList().apply { set(node.selectIndex, updatedMsg) }
                     val newNodes = conv.messageNodes.toMutableList().apply { set(idx, node.copy(messages = newMessages)) }
-                    vm.updateConversation(conv.copy(messageNodes = newNodes))
+                    updateConversation(conv.copy(messageNodes = newNodes))
                     ""
                 }
                 "message-role" -> {
@@ -1487,7 +1549,7 @@ internal fun buildChatSlashHost(
                         val updatedMsg = msg.copy(role = newRole)
                         val newMessages = node.messages.toMutableList().apply { set(node.selectIndex, updatedMsg) }
                         val newNodes = conv.messageNodes.toMutableList().apply { set(idx, node.copy(messages = newMessages)) }
-                        vm.updateConversation(conv.copy(messageNodes = newNodes))
+                        updateConversation(conv.copy(messageNodes = newNodes))
                         newRole.name.lowercase()
                     } else {
                         msg.role.name.lowercase()
@@ -1616,6 +1678,7 @@ internal fun buildChatSlashHost(
                     val label = ExpressionLabels.matchLabel(unnamed.trim()) ?: unnamed.trim()
                     if (label.isNotEmpty()) {
                         val lastMsgId = vm.conversation.value.currentMessages.lastOrNull()?.id?.toString() ?: "manual"
+                        requireAttached()
                         me.rerere.rikkahub.data.st.expressions.ExpressionStore.select(ck, lastMsgId, label)
                     }
                     label
@@ -1680,9 +1743,11 @@ internal fun buildChatSlashHost(
                 "delchat" -> {
                     val curConv = vm.conversation.value
                     val newId = Uuid.random()
-                    runOnUiThread {
-                        vm.deleteConversation(curConv)
-                        onOpenConversation?.invoke(newId)
+                    vm.viewModelScope.launch {
+                        if (strict()) {
+                            vm.deleteSlashConversation(curConv, ::strict)
+                            if (strict()) onOpenConversation?.invoke(newId)
+                        }
                     }
                     ""
                 }
@@ -1747,6 +1812,7 @@ internal fun buildChatSlashHost(
                     }
                 }
                 "forcesave" -> {
+                    variableAccess(ck)
                     if (TavernVariableStore.flushNow()) "" else slashError("变量保存失败")
                 }
                 else -> null

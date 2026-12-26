@@ -462,10 +462,10 @@ private fun ChatPageContent(
     val currentToaster = rememberUpdatedState(toaster)
     val currentInputState = rememberUpdatedState(inputState)
     val openSlashConversation: (Uuid) -> Unit = remember(navController, scope) {
-        { id -> scope.launch { navigateToChatPage(navController, chatId = id) } }
+        { id -> navigateToChatPage(navController, chatId = id) }
     }
-    DisposableEffect(vm, inputState, conversation.id) {
-        val draft = me.rerere.rikkahub.data.st.runtime.PanelDraft(
+    val slashDraft = remember(vm, inputState, conversation.id) {
+        me.rerere.rikkahub.data.st.runtime.PanelDraft(
             conversation.id.toString(),
             read = {
                 if (!vm.conversationReady.value || inputState.isEditing()) null
@@ -473,9 +473,11 @@ private fun ChatPageContent(
             },
             write = inputState::setMessageText,
         )
-        TavernRuntimeManager.panelDraft = draft
+    }
+    DisposableEffect(slashDraft) {
+        TavernRuntimeManager.panelDraft = slashDraft
         onDispose {
-            if (TavernRuntimeManager.panelDraft === draft) TavernRuntimeManager.panelDraft = null
+            if (TavernRuntimeManager.panelDraft === slashDraft) TavernRuntimeManager.panelDraft = null
         }
     }
     DisposableEffect(vm) {
@@ -493,8 +495,8 @@ private fun ChatPageContent(
             )
             StSlashExecutor.execute(script, if (startupListener) StSlashExecutor.startupHost(host) else host)
         }
-        TavernRuntimeManager.quietGenerator = { prompt, raw, sys ->
-            val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
+        TavernRuntimeManager.quietGenerator = { prompt, raw, sys, access ->
+            val host = buildChatSlashHost(currentContext.value, vm, access = access)
             if (raw) {
                 host.genRaw(prompt = prompt, systemPrompt = sys).orEmpty()
             } else {
@@ -613,9 +615,34 @@ private fun ChatPageContent(
         )
     }
 
+    // Built-in /gen and /impersonate bypass StSlashExecutor. ChatInput clears the
+    // command before calling us. Compare and apply its formatted result on Main.
+    fun guardSlashDraft(write: (String) -> Unit): (String) -> Unit {
+        val access = TavernRuntimeManager.nativeSlashAccess()
+        var expected = slashDraft.version()
+        return { value ->
+            scope.launch {
+                if (expected == null || access.draft !== slashDraft || !access.ownsInput() ||
+                    !vm.isSlashSessionCurrent() || !access.attached(slashDraft.chat) ||
+                    inputState.isEditing() || slashDraft.version() != expected
+                ) {
+                    expected = null
+                    return@launch
+                }
+                write(value)
+                expected = slashDraft.version()
+            }
+        }
+    }
+
     // 输入框里未被 ChatInput 内置命令命中的 / 文本走完整 StSlashExecutor
     fun runSlashScript(script: String) {
-        val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
+        val access = TavernRuntimeManager.nativeSlashAccess()
+        if (access.draft !== slashDraft) return
+        val host = buildChatSlashHost(
+            currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation,
+            access = access,
+        )
         scope.launch {
             val result = runCatching {
                 kotlinx.coroutines.runInterruptible(kotlinx.coroutines.Dispatchers.IO) {
@@ -920,14 +947,14 @@ private fun ChatPageContent(
                             toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                         } else {
                             var announced = false
-                            vm.impersonateDraft(prefill) { draft ->
+                            vm.impersonateDraft(prefill, onDraft = guardSlashDraft { draft ->
                                 // 官方流式写输入框：每次 chunk 全量替换
                                 inputState.setMessageText(draft)
                                 if (!announced) {
                                     announced = true
                                     toaster.show(context.getString(R.string.slash_toast_draft_ready))
                                 }
-                            }
+                            })
                         }
                     },
                     onSlashRerollPick = { seedArg ->
@@ -948,7 +975,7 @@ private fun ChatPageContent(
                         if (currentChatModel == null) {
                             toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                         } else {
-                            vm.quietGenerate(args, onDraft)
+                            vm.quietGenerate(args, guardSlashDraft(onDraft))
                         }
                     },
                     onSlashVar = { op, name, value ->

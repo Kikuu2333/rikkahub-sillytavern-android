@@ -203,16 +203,21 @@ class ConversationSession(
 
     // GenerationMessageTargets mutates its slot map. Consume each chunk exactly once, against
     // the winning snapshot. Only the narrow commit → publication interval waits for saveMutex.
-    internal suspend fun publishChunk(targets: GenerationMessageTargets, messages: List<UIMessage>) {
+    internal suspend fun publishChunk(
+        targets: GenerationMessageTargets,
+        messages: List<UIMessage>,
+        valid: (() -> Boolean)? = null,
+    ) {
+        fun publish() {
+            // A queued preview may have lost its attachment while waiting for an edit.
+            // Completed steps still use the separate cancellation handoff below.
+            if (valid?.invoke() == false) throw CancellationException("Expired slash preview")
+            updateConversation(targets.merge(state.value, messages))
+        }
         synchronized(this) {
-            if (committing == null) {
-                updateConversation(targets.merge(state.value, messages))
-                return
-            }
+            if (committing == null) return publish()
         }
-        saveMutex.withLock {
-            synchronized(this) { updateConversation(targets.merge(state.value, messages)) }
-        }
+        saveMutex.withLock { synchronized(this) { publish() } }
     }
 
     // Called only after the flow producer and collector have stopped. Never replay

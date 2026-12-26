@@ -118,6 +118,18 @@ sealed interface GenerationChunk {
     ) : GenerationChunk
 }
 
+/** Only strict slash generations install this element. flowOn and retries inherit the
+ * original credential. Never interrupt the handoff between finish transforms and onStepFinished. */
+internal class GenerationPermit(val valid: () -> Boolean) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<GenerationPermit>
+}
+
+internal suspend fun checkGenerationPermit() {
+    val permit = currentCoroutineContext()[GenerationPermit] ?: return
+    if (!permit.valid()) throw kotlinx.coroutines.CancellationException("Expired slash generation")
+}
+
 class GenerationLoop(
     private val context: Context,
     private val providerManager: ProviderManager,
@@ -153,6 +165,7 @@ class GenerationLoop(
         onStepFinished: (List<UIMessage>) -> Unit = {},
         onFinalReply: (UIMessage) -> Unit = {},
     ): Flow<GenerationChunk> = flow {
+        checkGenerationPermit()
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
 
@@ -411,12 +424,14 @@ class GenerationLoop(
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
                 val previous = messages.lastOrNull()
+                checkGenerationPermit()
                 generateInternal(
                     firstStep = stepIndex == 0,
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
                     onUpdateMessages = {
+                        checkGenerationPermit()
                         messages = it.transforms(
                             transformers = outputTransformers,
                             context = context,
@@ -475,6 +490,7 @@ class GenerationLoop(
                     conversationId = conversationId,
                     workspaceCwd = workspaceCwd,
                 )
+                checkGenerationPermit()
                 currentCoroutineContext().ensureActive()
                 messages = messages.onGenerationFinish(
                     previousOutput = previous,
@@ -1051,6 +1067,7 @@ class GenerationLoop(
         // Keep provenance outside the messages. Normal copy-based transforms retain UUIDs.
         val knownIds = pluginSource?.let { assembled.mapTo(hashSetOf()) { it.id } }
         dynamicPrompts?.checkOwner(conversationId.toString(), assistant.id.toString(), generationHooks)
+        checkGenerationPermit()
         val internalMessages = assembled.transforms(
             transformers = transformers,
             context = context,
@@ -1117,6 +1134,7 @@ class GenerationLoop(
         val original = HookRequest(internalMessages, originalParams)
         val redactions = pluginPrompts.filter { it.isNotBlank() }.flatMap { listOf(it, it.escapeXmlTags()) }.distinct()
         val result = try {
+            checkGenerationPermit()
             dynamicPrompts?.validate()
             generationHooks?.runGenerationHooks(original, assistant.id.toString(), stream, generationType.value, redactions, protectedIds)
                 ?: HookResult(HookStatus.UNAVAILABLE, original)
@@ -1145,6 +1163,7 @@ class GenerationLoop(
         var prepared: HookRequest? = null
         var modified = result.status == HookStatus.MODIFIED
         suspend fun attempt(emptyRetries: Int): HookRequest {
+            checkGenerationPermit()
             currentCoroutineContext().ensureActive()
             while (true) {
                 if (modified && generationHooks?.valid() != true) {
@@ -1212,11 +1231,13 @@ class GenerationLoop(
                     // 防空回复：重试时对请求副本的末条用户消息做微扰（历史消息不动）
                     try {
                         val (requestMessages, params) = attempt(emptyRetryCount)
+                        checkGenerationPermit()
                         recordingProvider.streamText(
                             providerSetting = provider,
                             messages = requestMessages,
                             params = params
                         ).collect { chunk ->
+                            checkGenerationPermit()
                             try {
                                 if (retryCount > 0 || emptyRetryCount > 0) {
                                     processingStatus.value = null
@@ -1289,6 +1310,7 @@ class GenerationLoop(
                         enabled = settings.networkSetting.enableAutoRetry,
                     ) {
                         val (requestMessages, params) = attempt(emptyRetryCount)
+                        checkGenerationPermit()
                         recordingProvider.generateText(
                             providerSetting = provider,
                             messages = requestMessages,
@@ -1296,6 +1318,7 @@ class GenerationLoop(
                         )
                     }
                     val generationTime = stepMark.elapsedNow()
+                    checkGenerationPermit()
                     messages = generationBaseMessages.handleTextGenerationResult(result = result, model = model)
                         .let { it.dropLast(1) + it.last().withStepStats(generationBase, generationTime) }
                     if (settings.huadengSettings.enableAntiEmptyResponse &&
@@ -1486,6 +1509,7 @@ private suspend fun executeToolCall(
             }
             Log.i(TAG, "generateText: executing tool ${toolDef.name} with args: $args")
 
+            checkGenerationPermit()
             val result = toolDef.execute(args)
 
             tool.copy(output = result)

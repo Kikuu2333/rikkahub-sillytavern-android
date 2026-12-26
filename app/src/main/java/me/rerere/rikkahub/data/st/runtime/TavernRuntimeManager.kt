@@ -86,7 +86,9 @@ data class JsFunctionToolSpec(
 internal class SlashAccess(
     val attached: (String) -> Boolean,
     val messages: (String) -> Boolean = attached,
-    val ownsInput: () -> Boolean = { true },
+    val variables: (String) -> Boolean = attached,
+    val draft: PanelDraft? = null,
+    val ownsInput: () -> Boolean = { false },
 )
 
 /** STscript `/popup`、`/input`、`/buttons` 交互弹窗请求（后台协程挂起等待 UI 响应）。 */
@@ -739,8 +741,25 @@ object TavernRuntimeManager {
     @Volatile internal var panelDraft: PanelDraft? = null
     @Volatile internal var slashRunner: ((String, SlashAccess, Boolean) -> String)? = null
 
+    // Native input has no WebView lease. Its Compose owner and original run delimit the call.
+    internal fun nativeSlashAccess(): SlashAccess {
+        val owner = panelDraft
+        val source = binding
+        val runner = slashRunner
+        val inbox = TavernEvents.host
+        val epoch = inbox?.captureEpoch()
+        return SlashAccess(
+            attached = { chat ->
+                owner != null && owner === panelDraft && owner.chat == chat && runner === slashRunner &&
+                    source === binding && inbox === TavernEvents.host && epoch?.invoke() != false
+            },
+            draft = owner,
+            ownsInput = { owner != null && owner === panelDraft },
+        )
+    }
+
     /** 由 UI 层注入：静默生成直连通道（prompt, raw, systemPrompt -> 生成文本），不受管道符 `|` 切分干扰。 */
-    @Volatile var quietGenerator: ((String, Boolean, String) -> String)? = null
+    @Volatile internal var quietGenerator: ((String, Boolean, String, SlashAccess) -> String)? = null
 
     /**
      * [v229 A1] 由 ChatService 注入：跑一次「JSR 生成的回复」。
@@ -2127,10 +2146,11 @@ object TavernRuntimeManager {
         script: String,
         result: ((String) -> Unit)? = null,
         conversationScoped: Boolean = true,
+        valid: () -> Boolean = { true },
     ) {
         val target = webView ?: return
         mainHandler.post {
-            if (!snapshot.accepts(binding, target, webView, conversationScoped)) return@post
+            if (!valid() || !snapshot.accepts(binding, target, webView, conversationScoped)) return@post
             target.evaluateJavascript(script) { value ->
                 if (result != null && snapshot.accepts(binding, target, webView, conversationScoped)) {
                     result(value ?: "null")
@@ -2140,15 +2160,16 @@ object TavernRuntimeManager {
     }
 
     /** 在运行时（WebView）中执行一段 JS 脚本（/js 命令）。结果经 emitEvent("js_result") 异步回传。 */
-    fun runScript(code: String) {
-        eval("window.__rikkaRunScript && window.__rikkaRunScript(${JSONObject.quote(code)});")
+    fun runScript(code: String, valid: () -> Boolean = { true }) {
+        postBound(binding, "window.__rikkaRunScript && window.__rikkaRunScript(${JSONObject.quote(code)});", valid = valid)
     }
 
     /** 手动重载 MVU（v182 C2：错误 toast / 命令入口调用），复用 JS 侧 __rikkaMvuReload。 */
-    fun reloadMvu() {
+    fun reloadMvu(valid: () -> Boolean = { true }) {
+        if (!valid()) return
         isMvuActive = false
         val snapshot = binding
-        postBound(snapshot, "window.__rikkaMvuReload && window.__rikkaMvuReload('${snapshot.generation}');")
+        postBound(snapshot, "window.__rikkaMvuReload && window.__rikkaMvuReload('${snapshot.generation}');", valid = valid)
     }
 
     /** Only the main runtime that reported this button can receive the click. */
@@ -2238,11 +2259,11 @@ object TavernRuntimeManager {
     }
 
     /** 查询 MVU 状态（JSON 文本回调）。 */
-    fun queryMvuStatus(callback: (String) -> Unit) {
-        eval("window.__rikkaMvuStatus ? JSON.stringify(window.__rikkaMvuStatus()) : '{}'") { raw ->
+    fun queryMvuStatus(valid: () -> Boolean = { true }, callback: (String) -> Unit) {
+        postBound(binding, "window.__rikkaMvuStatus ? JSON.stringify(window.__rikkaMvuStatus()) : '{}'", valid = valid, result = { raw ->
             val text = runCatching { json.parseToJsonElement(raw).jsonPrimitive.content }.getOrDefault(raw)
             callback(text)
-        }
+        })
     }
 
     fun setActiveAssistantId(assistantId: String?) {
@@ -2331,6 +2352,7 @@ object TavernRuntimeManager {
         unnamedArgs: String,
         pipe: String = "",
         timeoutMs: Long = 5_000L,
+        valid: () -> Boolean = { true },
     ): String? {
         if (isInJavaBridgeCall()) return null
         if (name.trim().lowercase() !in jsSlashCommandNames) return null
@@ -2347,6 +2369,7 @@ object TavernRuntimeManager {
         val pipeQuoted = JSONObject.quote(pipe)
         mainHandler.post {
             runCatching {
+                check(valid() && webView === wv && pageReady)
                 wv.evaluateJavascript(
                     "if (window.__rikkaExecuteJsSlashCommand) { window.__rikkaExecuteJsSlashCommand($nameQuoted, $namedJsonQuoted, $unnamedQuoted, $pipeQuoted, $seq); } else if (window.RikkaBridge && window.RikkaBridge.onSlashResult) { window.RikkaBridge.onSlashResult($seq, '{\"found\":false}'); }",
                     null,
@@ -2578,6 +2601,7 @@ object TavernRuntimeManager {
                     val access = SlashAccess(
                         attached = { chat -> messages(chat) && attached() },
                         messages = ::messages,
+                        draft = draft,
                         ownsInput = { draft != null && draft === panelDraft && draft.chat == activeConversationId },
                     )
                     val result = runCatching { runner(script, access, obj.optBoolean("startupListener")) }.getOrElse { e ->
@@ -3337,22 +3361,39 @@ object TavernRuntimeManager {
         @JavascriptInterface
         fun triggerSlash(script: String): String = triggerBoundSlash("", script)
 
+        private fun bridgeSlashAccess(key: String): SlashAccess {
+            // Pin even legacy keyless calls to the document at entry. They never gain
+            // a variable, input or message credential by discovering its key here.
+            val lease = attachment
+            val inbox = TavernEvents.host
+            val epoch = inbox?.captureEpoch()
+            val runner = slashRunner
+            val document = variableAccess(key.ifEmpty {
+                if (panel) panelVariableKey() else inbox?.hooks?.key.orEmpty()
+            })
+            fun attached(chat: String) = (!panel || (lease != null && lease === attachment)) &&
+                document(chat) && runner === slashRunner && inbox === TavernEvents.host && epoch?.invoke() != false
+            fun bound(chat: String) = key.isNotEmpty() && attached(chat)
+            return SlashAccess(
+                attached = ::attached,
+                messages = ::bound,
+                variables = ::bound,
+                ownsInput = { false },
+            )
+        }
+
         @JavascriptInterface
         fun triggerBoundSlash(key: String, script: String): String {
-            val document = variableAccess(key)
-            val lease = attachment
-            fun attached() = !panel || (lease != null && lease === attachment)
-            fun access(chat: String) = attached() && document(chat)
-            // Unbound legacy commands retain their original (non-writing) variable credential.
-            if (!attached() || (panel && panelVariableKey().isEmpty()) ||
-                (key.isNotEmpty() && !access(activeConversationId.orEmpty()))
-            ) return "(slash error: expired document)"
+            val runner = slashRunner
+            val access = bridgeSlashAccess(key)
+            if (runner !== slashRunner || !access.attached(activeConversationId.orEmpty())) {
+                return "(slash error: expired document)"
+            }
             // [v244 BUGFIX D2] 旧实现用 `slashRunner?.invoke(script) ?: "(slash runner not ready)"`，
             // slashRunner 为空时**静默**返回一个字符串。而 JS 侧 st-compat/slash-commands.js 的
             // toExecutionResult 把 "(slash runner not ready)" 判成 isError=true →
             // 第三方扩展（JSR）的 triggerSlash 会 `throw Error(...)` → 卡片 `await triggerSlash('/trigger')`
             // 整条开局链路断掉，日志里却一条都不打。这里必须留痕，否则真机无法定位。
-            val runner = slashRunner
             if (runner == null) {
                 appendLog(
                     "error",
@@ -3366,7 +3407,7 @@ object TavernRuntimeManager {
             inJavaBridgeCall.set(true)
             activeJavaBridgeBlockingCalls.incrementAndGet()
             return try {
-                runner.invoke(script, SlashAccess(::access), false)
+                runner.invoke(script, access, false)
             } catch (e: Exception) {
                 appendLog("error", "[slash] triggerSlash failed: ${e.message}")
                 "(slash error: ${e.message})"
@@ -3385,11 +3426,13 @@ object TavernRuntimeManager {
             if (prompt.isBlank()) return ""
             val qg = quietGenerator
             if (qg != null) {
+                val access = bridgeSlashAccess("")
+                if (qg !== quietGenerator || !access.attached(activeConversationId.orEmpty())) return ""
                 val prevInBridge = inJavaBridgeCall.get() == true
                 inJavaBridgeCall.set(true)
                 activeJavaBridgeBlockingCalls.incrementAndGet()
                 return try {
-                    runCatching { qg.invoke(prompt, raw, systemPrompt) }.getOrDefault("")
+                    runCatching { qg.invoke(prompt, raw, systemPrompt, access) }.getOrDefault("")
                 } finally {
                     activeJavaBridgeBlockingCalls.decrementAndGet()
                     inJavaBridgeCall.set(prevInBridge)
