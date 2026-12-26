@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -772,7 +773,7 @@ class ChatService(
             keepAliveInBackground = answer,
         ) {
             try {
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session)
 
                 val settings = settingsStore.awaitLoaded()
                 // Do not append a user floor or freeze macros while the greeting is being initialized.
@@ -871,7 +872,7 @@ class ChatService(
                 val settings = settingsStore.awaitLoaded()
                 events.awaitMvu { needsMvuStartup(settings, settings.getAssistantOf(session.state.value)) }
                 check(valid())
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session, valid)
                 val current = session.state.value
                 val parts = if (role == MessageRole.USER || role == MessageRole.ASSISTANT) {
                     MessageRegexes(settings, settings.getAssistantOf(current), current.modeInjectionIds, conversationId)
@@ -916,7 +917,7 @@ class ChatService(
         session.startCommand(scope) {
             try {
                 check(valid())
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session, valid)
                 check(valid())
                 handleMessageComplete(conversationId, generationType = generationType, events = events)
                 _generationDoneFlow.emit(conversationId)
@@ -983,7 +984,7 @@ class ChatService(
             try {
                 runCatching { previousJob?.join() }
                 if (!valid()) return@launch
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session, valid)
 
                 if (!valid()) return@launch
                 val currentConversation = session.state.value
@@ -1278,7 +1279,7 @@ class ChatService(
         }) {
             try {
                 checkGenerationPermit()
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session, valid)
 
                 val settings = settingsStore.settingsFlow.first()
                 checkGenerationPermit()
@@ -1418,7 +1419,7 @@ class ChatService(
             try {
                 runCatching { previousJob?.join() }
                 checkGenerationPermit()
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session, valid)
 
                 val settings = settingsStore.settingsFlow.first()
                 checkGenerationPermit()
@@ -1523,7 +1524,7 @@ class ChatService(
         val job = appScope.launch {
             try {
                 runCatching { previousJob?.join() }
-                finishInterruptedPendingTools(conversationId)
+                finishInterruptedPendingTools(session)
 
                 val settings = settingsStore.settingsFlow.first()
                 val conversation = getConversationFlow(conversationId).value
@@ -2158,23 +2159,36 @@ class ChatService(
         }
     }
 
-    private suspend fun finishInterruptedPendingTools(conversationId: Uuid) {
-        val currentConversation = getConversationFlow(conversationId).value
-        val lastNode = currentConversation.messageNodes.lastOrNull() ?: return
-        val lastMessage = lastNode.currentMessage
-        val updatedMessage = lastMessage.finishPendingTools(::cancelToolByUser)
-        if (updatedMessage == lastMessage) {
-            return
-        }
+    private suspend fun finishInterruptedPendingTools(
+        session: ConversationSession,
+        valid: () -> Boolean = { true },
+    ) {
+        val original = session.state.value
+        val node = original.messageNodes.lastOrNull() ?: return
+        val target = node.currentMessage
+        if (target.parts.none { it is UIMessagePart.Tool && !it.isExecuted }) return
 
-        val updatedConversation = currentConversation.copy(
-            messageNodes = currentConversation.messageNodes.dropLast(1) + lastNode.copy(
-                messages = lastNode.messages.map { message ->
-                    if (message.id == lastMessage.id) updatedMessage else message
-                }
-            )
-        )
-        saveConversation(conversationId, updatedConversation)
+        // A queued cleanup belongs to this session and selected tail, never a replacement.
+        fun eligible(value: Conversation): Boolean {
+            val tail = value.messageNodes.lastOrNull() ?: return false
+            return valid() && sessionManager.get(session.id) === session &&
+                value.rescueEpoch == original.rescueEpoch && value.messageEpoch == original.messageEpoch &&
+                tail.id == node.id && tail.currentMessage.id == target.id && tail.currentMessage.parts == target.parts
+        }
+        fun requireEligible(value: Conversation) {
+            if (!eligible(value)) throw CancellationException("Expired tool cleanup")
+        }
+        requireEligible(original)
+        saveCurrent(session.id, editNodes = setOf(node.id), valid = {
+            requireEligible(session.state.value)
+            true
+        }) { live ->
+            requireEligible(live)
+            val tail = live.messageNodes.last()
+            val updated = tail.currentMessage.finishPendingTools(::cancelToolByUser)
+            val branches = tail.messages.toMutableList().apply { set(tail.selectIndex, updated) }
+            live.copy(messageNodes = live.messageNodes.dropLast(1) + tail.copy(messages = branches))
+        }
     }
 
     // ---- 跨窗口生活流 ----
@@ -3208,6 +3222,7 @@ class ChatService(
         editNodes: Set<Uuid>? = null,
         valid: () -> Boolean = { true },
         shrinkFrom: Conversation? = null,
+        onEditStored: (() -> Unit)? = null,
     ): Boolean {
         // 防线 0（最强）：session 内容不可信就一律不写。
         //
@@ -3361,6 +3376,8 @@ class ChatService(
                         caller.ensureActive()
                         stamp
                     }
+                    // Attachment ownership passes to the stored row even if the session has gone away.
+                    onEditStored?.invoke()
                     synchronized(owner) {
                         if (sessionManager.get(conversationId) !== owner || !owner.publishEdit(edit)) {
                             Log.w(TAG, "Native edit committed after session expired")
@@ -3498,47 +3515,60 @@ class ChatService(
         messageId: Uuid,
         valid: (() -> Boolean)? = null,
     ): Conversation {
-        val currentConversation = getConversationFlow(conversationId).value
+        val source = getConversationFlow(conversationId)
+        val currentConversation = source.value
+        fun authorized() = valid == null || (valid() && sessionManager.get(conversationId)?.state === source)
+        check(authorized())
         val targetNodeIndex = currentConversation.messageNodes.indexOfFirst { node ->
             node.messages.any { it.id == messageId }
         }
-        if (targetNodeIndex == -1) {
-            throw NotFoundException("Message not found")
-        }
+        if (targetNodeIndex == -1) throw NotFoundException("Message not found")
 
-        val copiedNodes = currentConversation.messageNodes
-            .subList(0, targetNodeIndex + 1)
-            .map { node ->
-                check(valid?.invoke() != false)
+        val copies = mutableListOf<Uri>()
+        var stored = false
+        try {
+            val copiedNodes = currentConversation.messageNodes.take(targetNodeIndex + 1).map { node ->
+                check(authorized())
                 node.copy(
                     id = Uuid.random(),
                     messages = node.messages.map { message ->
-                        message.copy(
-                            parts = message.parts.map { part ->
-                                part.copyWithForkedFileUrl()
-                            }
-                        )
-                    }
+                        message.copy(parts = message.parts.map { it.copyWithForkedFileUrl(copies) })
+                    },
                 )
             }
-
-        // 上游 2.5.6：收集同助手下的现有标题，避免 fork 出的标题撞号
-        val existingTitles = conversationRepo
-            .getConversationsOfAssistant(currentConversation.assistantId)
-            .first()
-            .mapTo(mutableSetOf()) { it.title }
-        val forkConversation = createForkConversation(currentConversation, copiedNodes, existingTitles)
-
-        if (valid == null) {
-            saveConversation(forkConversation.id, forkConversation)
-        } else {
-            check(valid())
-            saveCurrent(forkConversation.id, editNodes = copiedNodes.mapTo(mutableSetOf()) { it.id }, valid = valid) {
-                forkConversation
+            val existingTitles = conversationRepo
+                .getConversationsOfAssistant(currentConversation.assistantId)
+                .first()
+                .mapTo(mutableSetOf()) { it.title }
+            val forkConversation = createForkConversation(currentConversation, copiedNodes, existingTitles)
+            check(authorized())
+            sessionManager.withSession(forkConversation.id) { target ->
+                target.saveMutex.withLock {
+                    val empty = target.state.value
+                    check(authorized() && empty.historyOwner == null && empty.title.isBlank() &&
+                        empty.messageNodes.isEmpty() && target.committedStamp == null)
+                    // Validate the complete new conversation. The empty session is only the
+                    // expected pre-edit state, not the candidate to run the empty-chat guard on.
+                    check(saveConversationLocked(
+                        forkConversation.id, forkConversation, allowShrink = false,
+                        editNodes = copiedNodes.mapTo(mutableSetOf()) { it.id },
+                        change = { live ->
+                            check(live === empty && authorized())
+                            forkConversation
+                        },
+                        valid = {
+                            authorized() && sessionManager.get(forkConversation.id) === target &&
+                                target.state.value === empty
+                        },
+                        onEditStored = { stored = true },
+                    ))
+                }
             }
+            if (authorized()) memoryConsolidationScheduler.onConversationForked(forkConversation)
+            return forkConversation
+        } finally {
+            if (!stored && copies.isNotEmpty()) filesManager.deleteChatFiles(copies)
         }
-        memoryConsolidationScheduler.onConversationForked(forkConversation)
-        return forkConversation
     }
 
     suspend fun selectMessageNode(
@@ -3625,10 +3655,11 @@ class ChatService(
         changeMessages(conversationId, targets.keys, valid = valid, allowShrink = true) { it.deleteBranches(targets) }
     }
 
-    private fun UIMessagePart.copyWithForkedFileUrl(): UIMessagePart {
+    private fun UIMessagePart.copyWithForkedFileUrl(copies: MutableList<Uri>): UIMessagePart {
         fun copyLocalFileIfNeeded(url: String): String {
             if (!url.startsWith("file:")) return url
             val copied = filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()
+            if (copied != null && copied != url.toUri()) copies += copied
             return copied?.toString() ?: url
         }
 
@@ -3672,7 +3703,7 @@ class ChatService(
         }
         if (jobs.isEmpty()) return
         jobs.forEach { it.join() }
-        finishInterruptedPendingTools(conversationId)
+        finishInterruptedPendingTools(session, valid)
     }
 
     // ---- 后台触发源辅助接口（微信/QQ Bot、AI 主动发消息） ----

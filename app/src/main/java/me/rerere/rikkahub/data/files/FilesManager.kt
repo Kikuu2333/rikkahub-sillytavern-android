@@ -111,14 +111,14 @@ class FilesManager(
             dir.mkdirs()
         }
         uris.forEach { uri ->
+            var created: File? = null
             runCatching {
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
                 val file = dir.resolve(fileName)
-                if (!file.exists()) {
-                    file.createNewFile()
-                }
+                check(file.createNewFile()) { "Upload destination already exists" }
+                created = file
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Failed to open input stream for $uri")
                 inputStream.use { input ->
@@ -135,6 +135,8 @@ class FilesManager(
                 )
                 newUris.add(file.toUri())
             }.onFailure {
+                // No URI is returned on failure, so the caller cannot release a partial copy.
+                created?.delete()
                 it.printStackTrace()
                 Log.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
                 Logging.log(
