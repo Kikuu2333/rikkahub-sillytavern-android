@@ -69,6 +69,14 @@ internal class TavernInbox(
     @Synchronized
     fun ownsDocument(key: String) = !closed && key == token
 
+    // A panel can survive navigation of the main runtime. Pin the same epoch as capture(),
+    // including startup before open() assigns the first document token.
+    @Synchronized
+    fun captureEpoch(): () -> Boolean {
+        val owner = epoch
+        return { synchronized(this) { !closed && epoch === owner } }
+    }
+
     @Synchronized
     fun reset() {
         initialized = false

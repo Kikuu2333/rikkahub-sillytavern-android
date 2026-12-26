@@ -480,12 +480,16 @@ private fun ChatPageContent(
     }
     DisposableEffect(vm) {
         StSlashExecutor.debugLogger = { msg -> TavernRuntimeManager.appendLog("info", msg) }
-        TavernRuntimeManager.slashRunner = { script, variables, startupListener ->
+        TavernRuntimeManager.slashRunner = runner@{ script, access, startupListener ->
+            // Final async admission on this VM, before even the first pipe segment runs.
+            if (!TavernRuntimeManager.onBridgeThread() &&
+                (!vm.isSlashSessionCurrent() || !access.attached(vm.conversation.value.id.toString()))
+            ) return@runner "(slash error: expired document)"
             // The variable credential does not grant native injection authority.
             val host = buildChatSlashHost(
                 currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation,
                 nativeInjections = false,
-                variableAccess = variables,
+                access = access,
             )
             StSlashExecutor.execute(script, if (startupListener) StSlashExecutor.startupHost(host) else host)
         }

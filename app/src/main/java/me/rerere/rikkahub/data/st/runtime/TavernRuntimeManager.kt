@@ -31,6 +31,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,6 +80,13 @@ data class JsFunctionToolSpec(
     val description: String = "",
     val parametersJson: String = "{}",
     val stealth: Boolean = false,
+)
+
+/** Per invocation. Only insertMessage and trigger may outlive a physical panel attachment. */
+internal class SlashAccess(
+    val attached: (String) -> Boolean,
+    val messages: (String) -> Boolean = attached,
+    val ownsInput: () -> Boolean = { true },
 )
 
 /** STscript `/popup`、`/input`、`/buttons` 交互弹窗请求（后台协程挂起等待 UI 响应）。 */
@@ -729,7 +737,7 @@ object TavernRuntimeManager {
 
     /** 由 UI 层注入：STscript 执行入口（JS `triggerSlash` / 快速回复共用；返回管道值）。 */
     @Volatile internal var panelDraft: PanelDraft? = null
-    @Volatile var slashRunner: ((String, (String) -> Boolean, Boolean) -> String)? = null
+    @Volatile internal var slashRunner: ((String, SlashAccess, Boolean) -> String)? = null
 
     /** 由 UI 层注入：静默生成直连通道（prompt, raw, systemPrompt -> 生成文本），不受管道符 `|` 切分干扰。 */
     @Volatile var quietGenerator: ((String, Boolean, String) -> String)? = null
@@ -2429,12 +2437,14 @@ object TavernRuntimeManager {
         return true
     }
 
-    /**
-     * 面板命令总线（问题 2）：所有命令都带 requestId，宿主处理完广播 ack；
-     * JS 侧 4 秒超时并显示明确错误，绝不允许「只变颜色、没有动作」。
-     */
-    private fun dispatchPanelCommand(payloadJson: String, source: WebView, variables: (String) -> Boolean): Boolean {
-        val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
+    private fun dispatchPanelCommand(
+        obj: JSONObject,
+        source: WebView,
+        document: (String) -> Boolean,
+        inTime: () -> Boolean,
+        attached: () -> Boolean,
+    ): Boolean {
+        fun variables(chat: String) = document(chat) && inTime() && attached()
         val requestId = obj.optString("requestId", "").ifBlank { return false }
         val kind = obj.optString("kind", "").trim()
         val text = obj.optString("text", "")
@@ -2450,9 +2460,13 @@ object TavernRuntimeManager {
                 put("error", error)
                 if (result.isNotEmpty()) put("result", result)
             }.toString()
-            val js = "window.__rikkaPanelCommandResult && window.__rikkaPanelCommandResult(" +
+            // A WebView may navigate between posting and evaluating this reply.
+            val slash = kind == "trigger_slash"
+            val guard = if (slash) "window.__rikkaVariables?.key === " + JSONObject.quote(obj.optString("variableKey")) + " && " else ""
+            val js = guard + "window.__rikkaPanelCommandResult && window.__rikkaPanelCommandResult(" +
                 JSONObject.quote(requestId) + "," + JSONObject.quote(ackJson) + ");"
             mainHandler.post {
+                if (slash && !document(activeConversationId.orEmpty())) return@post
                 if (source === webView || auxWebViews.containsKey(source)) {
                     runCatching { source.evaluateJavascript(js, null) }
                 }
@@ -2544,8 +2558,11 @@ object TavernRuntimeManager {
                     return true
                 }
                 val runner = slashRunner
+                val inbox = TavernEvents.host
+                val epoch = inbox?.captureEpoch()
+                fun currentRun() = runner === slashRunner && inbox === TavernEvents.host && epoch?.invoke() != false
                 runtimeScope.launch {
-                    if (!variables(activeConversationId.orEmpty()) || runner !== slashRunner) {
+                    if (!variables(activeConversationId.orEmpty()) || !currentRun()) {
                         ack(false, "expired document")
                         return@launch
                     }
@@ -2553,7 +2570,17 @@ object TavernRuntimeManager {
                         ack(false, "slash runner 未接线（当前不在聊天页）")
                         return@launch
                     }
-                    val result = runCatching { runner(script, variables, obj.optBoolean("startupListener")) }.getOrElse { e ->
+                    // The runner must validate attached access before interpretation. A trigger can start
+                    // after this launcher completes normally, but never after its cancellation.
+                    val command = checkNotNull(coroutineContext[Job])
+                    fun messages(chat: String) = !command.isCancelled && currentRun() &&
+                        inTime() && document(chat)
+                    val access = SlashAccess(
+                        attached = { chat -> messages(chat) && attached() },
+                        messages = ::messages,
+                        ownsInput = { draft != null && draft === panelDraft && draft.chat == activeConversationId },
+                    )
+                    val result = runCatching { runner(script, access, obj.optBoolean("startupListener")) }.getOrElse { e ->
                         ack(false, "slash 执行失败: ${e.message}")
                         return@launch
                     }
@@ -3076,7 +3103,7 @@ object TavernRuntimeManager {
         variableChat: String? = null,
         private val panelMessageKey: String? = null,
     ) {
-        // Parking detaches the same WebView. Work queued before detach never regains authority.
+        // Parking revokes queued calls and input access. Reattachment always starts a new lease.
         @Volatile private var attachment: Any? = null
         init {
             if (panel) {
@@ -3312,8 +3339,14 @@ object TavernRuntimeManager {
 
         @JavascriptInterface
         fun triggerBoundSlash(key: String, script: String): String {
-            val access = variableAccess(key)
-            if (key.isNotEmpty() && !access(activeConversationId.orEmpty())) return "(slash error: expired document)"
+            val document = variableAccess(key)
+            val lease = attachment
+            fun attached() = !panel || (lease != null && lease === attachment)
+            fun access(chat: String) = attached() && document(chat)
+            // Unbound legacy commands retain their original (non-writing) variable credential.
+            if (!attached() || (panel && panelVariableKey().isEmpty()) ||
+                (key.isNotEmpty() && !access(activeConversationId.orEmpty()))
+            ) return "(slash error: expired document)"
             // [v244 BUGFIX D2] 旧实现用 `slashRunner?.invoke(script) ?: "(slash runner not ready)"`，
             // slashRunner 为空时**静默**返回一个字符串。而 JS 侧 st-compat/slash-commands.js 的
             // toExecutionResult 把 "(slash runner not ready)" 判成 isError=true →
@@ -3333,7 +3366,7 @@ object TavernRuntimeManager {
             inJavaBridgeCall.set(true)
             activeJavaBridgeBlockingCalls.incrementAndGet()
             return try {
-                runner.invoke(script, access, false)
+                runner.invoke(script, SlashAccess(::access), false)
             } catch (e: Exception) {
                 appendLog("error", "[slash] triggerSlash failed: ${e.message}")
                 "(slash error: ${e.message})"
@@ -3489,18 +3522,18 @@ object TavernRuntimeManager {
             reportFloatingTargetResult(target, ok, reason)
         }
 
-        /** 面板 → 宿主命令的统一入口（发送 / slash / 事件 / 停止生成等），结果经广播回 panel。 */
+        /** Capture the source here. Returning true only means queued, not admitted. */
         @JavascriptInterface
         fun panelCommand(payloadJson: String): Boolean {
-            val key = runCatching { JSONObject(payloadJson).optString("variableKey") }.getOrDefault("")
-            val access = variableAccess(key)
             val lease = attachment
-            val deadline = android.os.SystemClock.elapsedRealtime() +
-                runCatching { JSONObject(payloadJson).optLong("timeoutMs", 5000L) }.getOrDefault(5000L).coerceIn(1000L, 120000L)
-            return dispatchPanelCommand(payloadJson, host ?: return false) { chat ->
-                (!panel || (lease != null && lease === attachment)) &&
-                    android.os.SystemClock.elapsedRealtime() < deadline && access(chat)
-            }
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
+            val document = variableAccess(obj.optString("variableKey"))
+            val deadline = android.os.SystemClock.elapsedRealtime() + obj.optLong("timeoutMs", 5000L).coerceIn(1000L, 120000L)
+            return dispatchPanelCommand(
+                obj, host ?: return false, document,
+                inTime = { android.os.SystemClock.elapsedRealtime() < deadline },
+                attached = { !panel || (lease != null && lease === attachment) },
+            )
         }
 
         /** 面板事件转发到主运行时（避免 panel 独立 eventSource realm 丢失事件）。 */

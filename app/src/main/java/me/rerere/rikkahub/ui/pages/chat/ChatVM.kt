@@ -352,6 +352,9 @@ class ChatVM(
         }
     }
 
+    internal fun isSlashSessionCurrent(): Boolean =
+        !cleared && conversationReady.value && chatService.ownsSession(_conversationId, conversation)
+
     /**
      * 插入指定角色消息（/sys、/sendas，不触发生成）
      */

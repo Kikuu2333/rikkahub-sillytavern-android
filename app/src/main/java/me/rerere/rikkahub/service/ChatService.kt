@@ -524,6 +524,10 @@ class ChatService(
         return session.state
     }
 
+    // A cleared session can be recreated with the same UUID. Never acquire it for an old VM.
+    internal fun ownsSession(id: Uuid, state: StateFlow<Conversation>): Boolean =
+        sessionManager.get(id)?.state === state
+
     /**
      * 该对话当前是否有前台生成在跑。
      *

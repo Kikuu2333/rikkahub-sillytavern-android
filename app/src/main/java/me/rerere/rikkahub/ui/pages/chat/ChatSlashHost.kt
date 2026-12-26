@@ -30,6 +30,7 @@ import me.rerere.rikkahub.data.st.script.togglePresetEntryForAssistant
 import me.rerere.rikkahub.data.st.script.togglePresetGroupForAssistant
 import me.rerere.rikkahub.data.st.expressions.ExpressionLabels
 import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore
+import me.rerere.rikkahub.data.st.runtime.SlashAccess
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import me.rerere.rikkahub.data.st.runtime.extractWorldName
@@ -59,11 +60,14 @@ internal fun buildChatSlashHost(
     inputState: ChatInputState? = null,
     onOpenConversation: ((Uuid) -> Unit)? = null,
     nativeInjections: Boolean = true,
-    variableAccess: (String) -> Boolean = { true },
+    access: SlashAccess = SlashAccess(attached = { true }),
 ): StSlashHost {
+    val variableAccess = access.attached
     fun conversationKey(): String = vm.conversation.value.id.toString()
     val origin = conversationKey()
-    fun active() = origin == conversationKey() && vm.conversationReady.value && variableAccess(origin)
+    fun current() = origin == conversationKey() && vm.isSlashSessionCurrent()
+    fun active() = current() && access.messages(origin)
+    fun inputActive() = current() && access.ownsInput() && variableAccess(origin)
     fun worker() = android.os.Looper.myLooper() != android.os.Looper.getMainLooper() &&
         !TavernRuntimeManager.onBridgeThread()
     var workingSettings: Settings = vm.latestSettingsSnapshot()
@@ -179,11 +183,12 @@ internal fun buildChatSlashHost(
         override fun impersonate(prompt: String): String? {
             if (!hasModel()) return slashError("未选择模型，无法生成")
             val state = inputState ?: return null
+            if (!inputActive()) return slashError("输入框已失效")
             var announced = false
             vm.impersonateDraft(prompt) { draft ->
                 // 官方流式写输入框：每次 chunk 全量替换（主线程安全派发）
                 runOnUiThread {
-                    state.setMessageText(draft)
+                    if (inputActive()) state.setMessageText(draft)
                 }
                 if (!announced) {
                     announced = true
@@ -818,7 +823,7 @@ internal fun buildChatSlashHost(
             if (!worker()) return slashError("需要异步命令通道")
             // Explicit /fill replaces the draft. Check ownership on Main at the actual edit.
             return kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.Main.immediate) {
-                if (!active() || input.isEditing()) return@runBlocking slashError("输入框已失效或正在编辑消息")
+                if (!inputActive() || input.isEditing()) return@runBlocking slashError("输入框已失效或正在编辑消息")
                 input.setMessageText(text)
                 text
             }
