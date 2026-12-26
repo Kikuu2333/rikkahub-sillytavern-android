@@ -88,4 +88,25 @@ module.exports = async page => {
         }
         console.log('F14.3/F19', step, result);
     }
+
+    // R1: use the JVM's actual insertion and deletion, including the original
+    // panel owner moving to a different index. Do not read through the shim
+    // between counting and attempting the stale delete.
+    await mount('count-only');
+    const result = await page.evaluate(async () => {
+        const id = getLastMessageId();
+        await createChatMessages(['inserted'], { insert_at: id });
+        const snapshot = rpc('snapshot');
+        let rejected = false;
+        try { await deleteChatMessages(id); } catch (e) { rejected = /Stale/.test(e.message); }
+        const unchanged = snapshot === rpc('snapshot');
+        const [fresh] = getChatMessages(id);
+        fresh.data.confirmed = true;
+        await setChatMessages([fresh]);
+        await deleteChatMessages(id);
+        const rows = getChatMessages('all');
+        return { rejected, unchanged, inserted: fresh.message, remaining: rows.map(m => m.message) };
+    });
+    assert.deepEqual(result, { rejected: true, unchanged: true, inserted: 'inserted', remaining: ['letter'] });
+    console.log('F14.3 R1 count-only', result);
 };

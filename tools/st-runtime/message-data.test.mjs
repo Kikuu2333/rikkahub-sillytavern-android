@@ -612,16 +612,20 @@ test('R02 failed rebind retains last address, success protects replacement again
     assert.equal(f.last().node, 'new');
 });
 
-test('R02 refreshed selection on the same node does not block rotation', t => {
+test('R02 an external selection needs stamped confirmation before rotation', async t => {
     const f = fixture(t);
     const api = window.__rikkaMessages;
     api.getChatMessages(0);
     f.raw.swipe_id = 0;
-    api.getChatMessages(0);
+    const [fresh] = api.getChatMessages(0);
     Object.assign(f.source.snapshot, { count: 2, last: 'other' });
     f.source.snapshot.rows.push({ ...f.raw, id: 'other', message_id: 1 });
+    assert.throws(() => api.rotate(0, 1, 2), /Stale/);
+    assert.equal(f.requests.length, 0);
+    fresh.data.confirmed = true;
+    await api.setChatMessages([fresh]);
     api.rotate(0, 1, 2);
-    assert.equal(f.requests[0].rotate, 1);
+    assert.equal(f.requests[1].rotate, 1);
 });
 
 test('R02 a post-commit lookup discovering a different occupant cannot auto-rebind', async t => {
@@ -1010,4 +1014,157 @@ for (const op of ['insert', 'delete', 'truncate']) test('F14.3 ' + op + ' also f
     fresh.swipe_id = 0;
     await api.setChatMessages([fresh]);
     assert.equal(f.last().node, 'replacement');
+});
+
+// Keep the existing recording bridge. Each snapshot below is the next native
+// response, and rejected operations must never reach commitMessageRows.
+test('F14.3 R1 T1 insertion at a counted address cannot redirect deletion to the new node', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    const id = api.getLastMessageId();
+    await api.createChatMessages(['inserted'], { insert_at: id });
+    assert.equal(f.requests[0].before, 'node');
+    f.raw.id = 'inserted';
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    assert.equal(f.requests.length, 1);
+});
+
+test('F14.3 R1 T1 earlier insertion leaves a shifted count-only address outside the insertion anchor', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 2, last: 'tail', offset: 3 });
+    const id = api.getLastMessageId();
+    f.raw.message_id = 3;
+    await api.createChatMessages(['inserted'], { insert_at: 0 });
+    f.raw.message_id = 4; // previous first visible node, now occupying the old tail index
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    api.getChatMessages(id);
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    assert.equal(f.requests.length, 1);
+});
+
+test('F14.3 R1 T2 deleting a counted node fences its reused address even after another read', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    const id = api.getLastMessageId();
+    await api.deleteChatMessages(id);
+    assert.equal(f.last().node, 'node');
+    f.raw.id = 'new';
+    api.getChatMessages(id);
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    assert.equal(f.requests.length, 1);
+});
+
+test('F14.3 R1 T2 deleting the tail cannot retarget its recorded relative alias', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    f.raw.message_id = 2;
+    api.getChatMessages(-1);
+    await api.deleteChatMessages(2);
+    f.raw.message_id = 1;
+    f.raw.id = 'previous';
+    await assert.rejects(api.deleteChatMessages(-1), /Stale/);
+    await assert.rejects(api.deleteChatMessages('-1--1'), /Stale/);
+    Object.assign(f.source.snapshot, { count: 2, last: 'previous' });
+    f.source.snapshot.rows = [{ ...f.raw, id: 'first', message_id: 0 }, f.raw];
+    assert.throws(() => api.rotate(0, -1, 2), /Stale/);
+    assert.equal(f.requests.length, 1);
+    f.source.snapshot.rows = [f.raw];
+    const [fresh] = api.getChatMessages(-1);
+    fresh.data.confirmed = true;
+    await api.setChatMessages([fresh]);
+    await api.deleteChatMessages(-1);
+    assert.equal(f.last().node, 'previous');
+});
+
+test('F14.3 R1 T3 recounting a truncated and refilled tail cannot authorize deletion', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    const id = api.getLastMessageId();
+    Object.assign(f.source.snapshot, { count: 0, last: '', rows: [] });
+    assert.equal(api.getLastMessageId(), -1);
+    f.raw.id = 'refilled';
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id, rows: [f.raw] });
+    assert.equal(api.getLastMessageId(), id);
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    assert.equal(f.requests.length, 0);
+});
+
+test('F14.3 R1 T4 rotation invalidates the former positions for both delete and rotate', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    const other = { ...f.raw, id: 'other', message_id: 1 };
+    Object.assign(f.source.snapshot, { count: 2, last: other.id, rows: [f.raw, other] });
+    const id = api.getLastMessageId();
+    api.rotate(0, 1, 2);
+    assert.equal(f.requests[0].rotate, 1);
+    assert.deepEqual(f.requests[0].patches.map(p => p.node), ['node', 'other']);
+    f.raw.message_id = 1;
+    other.message_id = 0;
+    Object.assign(f.source.snapshot, { last: f.raw.id, rows: [f.raw] });
+    api.getChatMessages(id);
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    f.source.snapshot.rows = [other, f.raw];
+    assert.throws(() => api.rotate(0, 1, 2), /Stale/);
+    assert.equal(f.requests.length, 1);
+});
+
+for (const op of ['delete', 'rotate']) test('F14.3 R1 T5 one stale interior count rejects the entire ' + op, async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 2, last: 'former' });
+    assert.equal(api.getLastMessageId(), 1);
+    const middle = { ...f.raw, id: 'replacement', message_id: 1 };
+    const end = { ...f.raw, id: 'end', message_id: 2 };
+    Object.assign(f.source.snapshot, { count: 3, last: end.id, rows: [f.raw, middle, end] });
+    assert.equal(api.getLastMessageId(), 2);
+    if (op === 'delete') await assert.rejects(api.deleteChatMessages([0, 1, 2]), /Stale/);
+    else assert.throws(() => api.rotate(0, 1, 3), /Stale/);
+    assert.equal(f.requests.length, 0);
+});
+
+test('F14.3 R1 T6 only a successful stamped write reclaims the replacement for deletion', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    const id = api.getLastMessageId();
+    await api.createChatMessages(['replacement'], { insert_at: id });
+    f.raw.id = 'replacement';
+    const [fresh] = api.getChatMessages(id);
+    await assert.rejects(api.setChatMessages([{ message_id: id, swipe_id: 0 }]), /Stale/);
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    fresh.data.confirmed = true;
+    const accept = f.bridge.commitMessageRows;
+    f.bridge.commitMessageRows = () => false;
+    await assert.rejects(api.setChatMessages([fresh]), /Stale/);
+    f.bridge.commitMessageRows = accept;
+    await assert.rejects(api.deleteChatMessages(id), /Stale/);
+    await api.setChatMessages([fresh]);
+    await api.deleteChatMessages(id);
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests[2].delete, true);
+    assert.equal(f.last().node, 'replacement');
+});
+
+test('F14.3 R1 T6 stable identities allow Swipe and deletion across variable revisions', async t => {
+    const f = fixture(t);
+    const api = window.__rikkaMessages;
+    Object.assign(f.source.snapshot, { count: 1, last: f.raw.id });
+    const id = api.getLastMessageId();
+    api.getChatMessages(id);
+    f.raw.revisions[1] = '5';
+    api.getMvuData(message);
+    await api.setChatMessages([{ message_id: id, swipe_id: 0 }]);
+    assert.deepEqual(f.last().edits, { swipe_id: 0 });
+    f.raw.swipe_id = 0;
+    api.getChatMessages(id);
+    f.raw.revisions[0] = '1';
+    api.getChatMessages(id);
+    await api.deleteChatMessages(id);
+    assert.equal(f.requests[1].delete, true);
+    assert.equal(f.last().selected, 0);
+    assert.deepEqual(f.last().changes, []);
 });

@@ -208,14 +208,16 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         }
         return count - 1;
     }
+    function checkStructure(key) {
+        if (structureConflicts.has(key) || replaced.has(key)) throw Error('Stale message structure');
+    }
     // A selection consumes the current structural stamp only. read records
     // transitions before we check both aliases, including after a local write.
     function selectionTarget(id) {
         const [row] = read({ range: id });
         if (!row) throw RangeError('Unknown message');
-        for (const key of [id, row.index]) {
-            if (structureConflicts.has(key) || replaced.has(key)) throw Error('Stale message structure');
-        }
+        checkStructure(row.index);
+        if (id !== row.index) checkStructure(id);
         if (lastAddress?.index === row.index &&
             (lastAddress.id !== row.raw.id || lastAddress.chat !== row.chat || lastAddress.token !== row.token)) {
             throw Error('Stale last message');
@@ -227,18 +229,20 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         const { token, snapshot: { chat, rows, offset } } = snapshot(query);
         return rows.map(raw => {
             const index = raw.message_id - offset;
-            if (replaced.has(index)) throw Error('Stale message structure');
+            // An identity-only lookup must not consume a count stamp or rebind
+            // a slot. Compare its occupant before trusting the current projection.
+            if (counted.has(index)) observeAddress(index, chat, token, raw.id);
+            const row = { raw, index, token, chat, owner: seen, query };
             const prior = seen.get(index);
-            if (prior && (prior.chat !== chat || prior.token !== token || prior.raw.id !== raw.id ||
-                prior.raw.swipe_id !== raw.swipe_id ||
-                JSON.stringify(prior.raw.swipe_ids) !== JSON.stringify(raw.swipe_ids))) {
+            checkStructure(index);
+            if (prior && identity(prior) !== identity(row)) {
                 throw Error('Stale message structure');
             }
             if (lastAddress?.index === index &&
                 (lastAddress.id !== raw.id || lastAddress.chat !== chat || lastAddress.token !== token)) {
                 throw Error('Stale last message');
             }
-            return { raw, index, token, chat, owner: seen, query };
+            return row;
         });
     }
     function commit(entries, rotate, remove = false, silent = false, refreshVariables = false) {
@@ -430,15 +434,20 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         async deleteChatMessages(ids) {
             if (ids == null || ids === '' || (Array.isArray(ids) && !ids.length)) return;
             const values = Array.isArray(ids) ? ids : [ids];
-            if (!values.every(value => typeof value === 'number' ? Number.isInteger(value) :
-                typeof value === 'string' && /^-?\d+(?:\s*-\s*-?\d+)?$/.test(value.trim()))) {
-                throw RangeError('Invalid deletion range');
+            const relatives = new Set();
+            for (const value of values) {
+                const endpoints = Number.isInteger(value) ? [value] : typeof value === 'string' &&
+                    /^(-?\d+)(?:\s*-\s*(-?\d+))?$/.exec(value.trim())?.slice(1);
+                if (!endpoints) throw RangeError('Invalid deletion range');
+                for (const key of endpoints.map(Number)) if (key < 0) relatives.add(key);
             }
             const rows = structuralRows(ids);
-            if (lastAddress && values.some(value => Number(value) === -1) &&
+            if (lastAddress && relatives.has(-1) &&
                 !rows.some(row => row.raw.id === lastAddress.id && row.token === lastAddress.token &&
                     row.chat === lastAddress.chat)) throw Error('Stale last message');
-            for (const key of values.map(Number).filter(i => i < 0)) {
+            for (const key of relatives) {
+                // A removal can drop seen while the alias remains invalid.
+                checkStructure(key);
                 const prior = seen.get(key);
                 if (prior && !rows.some(row => row.token === prior.token && row.chat === prior.chat &&
                     row.raw.id === prior.raw.id)) throw Error('Stale relative message');
@@ -448,10 +457,13 @@ export function createMessageApi(bridge, valid = () => true, self = () => null, 
         },
         rotate(begin, middle, end) {
             const length = getLastMessageId() + 1;
-            const [b, m, e] = [begin, middle, end].map(Number).map(i => i < 0 ? length + i : i);
+            const bounds = [begin, middle, end].map(Number);
+            const [b, m, e] = bounds.map(i => i < 0 ? length + i : i);
             if (![b, m, e].every(Number.isInteger) || b < 0 || b >= m || m >= e || e > length) {
                 throw RangeError('Invalid rotation');
             }
+            // Only begin and middle address nodes inside the half-open range.
+            for (const key of bounds.slice(0, 2)) if (key < 0) checkStructure(key);
             const rows = structuralRows(b + '-' + (e - 1));
             if (rows.length !== e - b) throw RangeError('Invalid rotation');
             commit(rows.map(row => ({ row, message: {} })), m - b);

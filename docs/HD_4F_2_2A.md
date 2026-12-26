@@ -104,3 +104,45 @@ Gradle 9.6.0、JDK 21、SDK Platform 37.0、Build Tools 36.0.0。当前工作区
 - F20 需按其上游契约单独设计提示词上下文和缓存。现有 ejs-render.js 已有对 shim 的调用，调用结果会受本轮语义变化影响。本轮没有新增 EJS 缓存或把此 API 指定为未来默认来源。
 
 **HD-4F.2.2A 候选完成，等待独立复审。**
+
+## HD-4F.2.2A-R1 结构地址保护复审修订
+
+启动时本地和远端 review/hd-4f-2-2a 均为 `f3bef4d2ba718fb633af1e20068b6fec28b6b506`，工作区及暂存区干净。该候选在业务基线 `7dba7da722892d8c96b36acff6a393ec9e70a989` 上追加了 5 个提交。本次在原审查分支追加一次修订。
+
+### 根因与变更
+
+候选 `shims/message-data.js:225–243` 的 structuralRows 从原生取得当前身份后，只校验 replaced、seen 和 lastAddress。仅查末层时地址保存在 counted。插入会清掉 lastAddress，删除和轮转还会移除部分 seen。完整重读也可能已将 counted 的旧身份差异转记到 structureConflicts。这两种证据原来都未参与删除和轮转的检查，导致以新节点的有效 UUID 提交旧请求。原生端只能核验收到的当前凭据，无法还原调用者此前看到的地址。
+
+- 生产变更限于 `message-data.js`。按展示索引扣除 offset，复用 observeAddress 核对尚存的 counted 凭据，不消费它。结构操作与纯 Swipe 选择共用 checkStructure 拒绝 structureConflicts 和 replaced。对 seen 使用 identity 比较会话、代次、节点、选中分支和有序 Swipe UUID，保留 lastAddress 检查。变量 revision 不参与此比较。
+- 删除和轮转在整批校验完成后才进入 commit。删除的负数地址及区间端点、轮转范围内的负数起点和分界点也检查已记录的冲突，防止删除清除 seen 后相对地址被复用。未改 remember、commit、变量修订校验、旧 Promise 或数组保护。身份投影和普通重读均不能自行解锁，成功提交与最近完整快照匹配的带来源写入后才可重新操作。
+- `tools/st-runtime/message-data.test.mjs` 复用原记录桥补充 10 项。原 R02 中一项直接相关的旧预期允许外部切换 Swipe 后仅重读就轮转，与 R1 要求冲突。保留轮转成功检查，并在它之前验证重读仍拒绝、无原生提交、带来源写入成功后可轮转。原 16 项 F14.3 用例和 native-events 断言未改。
+- `tools/st-runtime/hd4f2/variables.cjs` 仅在已有联合用例后追加 T1 的 Chromium/JVM 实测。未改 F19 聚合、R03、Kotlin 或存储实现。
+
+### 复现与回归
+
+在仓库外展开起点提交的生产资产，使用同一份新增测试对照。10 项专项由 **1/10** 变为 **10/10**。修复前只有稳定身份对照通过。
+
+| 场景 | 预期 | 修订后实测 |
+|---|---|---|
+| T1a 在末层地址插入 | 拒绝旧删除，保留新消息 | 记录桥只有插入提交。JVM 会话快照在拒绝前后完全一致 |
+| T1b 在更早位置插入 | 保护未被插入锚点直接标记的旧末层 | 带隐藏前缀 offset=3，重读前后均拒绝 |
+| T2a 删除后复用 | 不可再次删除新节点 | 只提交首次合法删除 |
+| T2b 旧相对地址 | 不得改指前一层 | -1、-1--1 和负数轮转分界点均拒绝，确认新身份后允许删除 |
+| T3 截断后再计数 | 拒绝同序号新节点 | 重查末层后仍拒绝，零提交 |
+| T4 轮转后复用 | 首次正常轮转，随后拒绝旧地址 | 只提交首次轮转，删除和再次轮转均拒绝 |
+| T5a 批量删除 | 中间一层过期即整体拒绝 | 三层批次零提交 |
+| T5b 批量轮转 | 中间一层过期即整体拒绝 | 三层批次零提交 |
+| T6a 重新认领 | 纯选择、重读、提交失败均不能解锁 | 成功写入新鲜对象后可有意删除替换节点 |
+| T6b 变量修订变化 | 合法 Swipe 及删除不受影响 | 两次操作均成功，删除不含变量覆盖 |
+
+Chromium/JVM 对照中，修复前插入后用原地址删除，快照变化，原地址已经读到 letter。修复后旧删除被拒，原地址仍为 inserted，完整读取并带来源写入后有意删除 inserted，最终仅保留 letter。验证使用内存 Conversation 和测试 RPC，未覆盖 Android 真机或 Room。
+
+| 检查 | 结果 |
+|---|---|
+| `node --test --test-name-pattern='F14.3 R1' tools/st-runtime/message-data.test.mjs` | 10/10 |
+| `node --test tools/st-runtime/message-data.test.mjs` | 93/93，含原 F14.3 16/16、F19 1/1、R03 2/2 |
+| `node --test tools/st-runtime/*.test.mjs tools/st-runtime/hd4f2/draft.cjs` | 修订前 141/142，修订后 151/152。唯一失败仍是 native-events.test.mjs:117 的旧保存形式断言，测试定义位于第 108 行。对比失败位置和正则相同 |
+| `node tools/st-runtime/mvu-browser.cjs` 默认及 --f19、--f07-panel、--f07-page | 4 条命令均退出 0。复用上轮 JVM 编译类，三分支最终值仍为 [10,11,2] |
+| 生产 shim 与两个测试文件的 node --check、git diff --check | 通过 |
+
+本次未构建 APK、未修改其他分支。HD-4F.2.2A-R1 等待独立复审。
