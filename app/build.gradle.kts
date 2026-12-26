@@ -56,6 +56,17 @@ if (enableFirebase) {
     apply(plugin = "com.google.gms.google-services")
     apply(plugin = "com.google.firebase.crashlytics")
 }
+// Dedicated unsigned CI output. The pinned test signer runs after Gradle exits.
+val hd4f22aR3 = providers.gradleProperty("hd4f22aR3Release").orNull == "true"
+if (hd4f22aR3) {
+    check(System.getenv("GITHUB_REF") == "refs/heads/test/hd-4f-2-2a-r3-release" &&
+        System.getenv("GITHUB_REPOSITORY") == "Kikuu2333/rikkahub-sillytavern-android" &&
+        System.getenv("GITHUB_EVENT_NAME") == "push" &&
+        gradle.startParameter.taskNames == listOf(":app:assembleRelease")) {
+        "HD-4F.2.2A-R3 is restricted to the dedicated test Release job"
+    }
+}
+
 // Python 引擎配置 — Chaquopy 新 DSL
 chaquopy {
     defaultConfig {
@@ -199,7 +210,7 @@ android {
         minSdk = 26
         targetSdk = 37
         // 版本号在本地线（238）上递增，保证覆盖安装
-        versionCode = 256
+        versionCode = if (hd4f22aR3) 258 else 256
         versionName = "3.4.0"
 
         // 插件解密密钥的派生因子之一：由签名口令做 HMAC，口令只存在于
@@ -301,9 +312,15 @@ android {
     }
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            if (hd4f22aR3) {
+                applicationIdSuffix = ".debug"
+                signingConfig = null
+            } else {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
+                if (hd4f22aR3) proguardFiles("../build-tools/hd-p1/focus.pro")
                 // 前端卡宿主桥走 WebView 反射，R8 看不见调用方，
                 // 会把 @JavascriptInterface 方法改名、把注入的 JS 常量整段删掉。
                 // 不挂这份规则时 debug 正常、release 静默失效，只在真机上表现为
@@ -337,6 +354,7 @@ android {
         }
     }
     sourceSets {
+        if (hd4f22aR3) getByName("release").res.srcDir("build/hd-p1/res")
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
     androidResources {
