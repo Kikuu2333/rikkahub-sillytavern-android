@@ -221,6 +221,14 @@ internal open class VariableStorage(
         JsonObject(result)
     }
 
+    internal fun promptScopes(chat: String) = synchronized(lock) {
+        checkScope(chat)
+        buildJsonObject {
+            put("global", JsonObject(global.toMap()))
+            put("local", JsonObject(chats[chat].orEmpty().toMap()))
+        }
+    }
+
     fun snapshot(chat: String?): JsonObject = synchronized(lock) {
         checkScope(chat)
         buildJsonObject {

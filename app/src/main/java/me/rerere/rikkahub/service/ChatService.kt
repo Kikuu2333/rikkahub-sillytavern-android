@@ -1346,6 +1346,9 @@ class ChatService(
                 val continuation = try {
                     DynamicPrompts.start(
                         conversationId.toString(), assistant.id.toString(), events.hooks, "continue",
+                        templateNodes = if (settings.huadengSettings.enableTavernMode && settings.huadengSettings.enablePromptEjs) {
+                            nodes.take(lastAssistantIndex + 1)
+                        } else null,
                     ).use { snapshot ->
                         generateForAssistant(
                             dynamicPrompts = snapshot,
@@ -1681,6 +1684,10 @@ class ChatService(
                 } else {
                     snapshot = DynamicPrompts.start(
                         conversationId.toString(), assistant.id.toString(), events.hooks, generationType.value,
+                        templateNodes = if (settings.huadengSettings.enableTavernMode && settings.huadengSettings.enablePromptEjs) {
+                            val start = messageRange?.start ?: 0
+                            conversation.messageNodes.subList(start, start + generationMessages.size)
+                        } else null,
                     )
                 }
 

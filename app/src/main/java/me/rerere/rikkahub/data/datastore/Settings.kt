@@ -241,6 +241,7 @@ data class HuaDengSettings(
     val enablePythonLibraryHints: Boolean = true,
     // 系统提示词转义：将系统消息中的 < > 转为 HTML 实体
     val enableSystemPromptEscape: Boolean = false,
+    val enablePromptEjs: Boolean = false,
 
     // 酒馆助手全局世界书（RikkaHub 无全局概念，此处仅保存酒馆脚本写入的绑定）
     val globalWorldbookNames: List<String> = emptyList(),

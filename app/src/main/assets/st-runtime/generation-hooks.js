@@ -112,7 +112,10 @@ export function installGenerationHooks(bus, types, bridge, getRun, current, prep
                 }
             }
             const rows = messages.map(row => ({ ...row, _rikkaId: row[identity] }));
-            finish(JSON.stringify({ messages: rows, sampling }));
+            // ST-Prompt-Template exposes EjsTemplate even when generation is disabled.
+            // Its own switches must win. Never use a host pass to retry its output.
+            const owner = typeof globalThis.EjsTemplate?.evalTemplate === 'function';
+            finish(JSON.stringify({ messages: rows, sampling, extensionEjs: owner || undefined }));
         } catch {
             finish('INVALID');
         }

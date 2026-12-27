@@ -18,7 +18,7 @@ internal enum class HookStatus {
 }
 
 internal data class HookRequest(val messages: List<UIMessage>, val params: TextGenerationParams)
-internal data class HookResult(val status: HookStatus, val request: HookRequest)
+internal data class HookResult(val status: HookStatus, val request: HookRequest, val extensionEjs: Boolean = false)
 
 /** One main-host document AND one ready chat run. A logical generation captures this object once. */
 class GenerationHooks internal constructor(
@@ -116,8 +116,8 @@ class GenerationHooks internal constructor(
             }
             currentCoroutineContext().ensureActive()
             if (!valid()) return fallback(HookStatus.STALE)
-            return if (updated == original) fallback(HookStatus.UNCHANGED)
-            else HookResult(HookStatus.MODIFIED, updated)
+            val status = if (updated == original) HookStatus.UNCHANGED else HookStatus.MODIFIED
+            return HookResult(status, updated, projection.extensionEjs)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

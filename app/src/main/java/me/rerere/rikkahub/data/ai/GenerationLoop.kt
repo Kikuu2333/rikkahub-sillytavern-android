@@ -1150,14 +1150,21 @@ class GenerationLoop(
         if (result.status !in setOf(HookStatus.UNAVAILABLE, HookStatus.NO_LISTENERS)) {
             Log.i(TAG, "generation hook: ${result.status}")
         }
-        fun prepare(request: HookRequest): HookRequest {
+        suspend fun prepare(request: HookRequest): HookRequest {
+            val renderer = dynamicPrompts?.ejs?.takeUnless { result.extensionEjs }
+            val rendered = renderer?.render(
+                context, request.messages, protectedIds, settings.displaySetting.userNickname.ifBlank { "User" },
+                assistant.name, result.status,
+            ) ?: request.messages
+            checkGenerationPermit()
+            dynamicPrompts?.validate()
             val escaped = if (settings.huadengSettings.enableSystemPromptEscape) {
-                request.messages.map { msg ->
+                rendered.map { msg ->
                     msg.copy(parts = msg.parts.map { part ->
                         if (part is UIMessagePart.Text) part.copy(text = part.text.escapeXmlTags()) else part
                     })
                 }
-            } else request.messages
+            } else rendered
             return request.copy(messages = escaped)
         }
         var prepared: HookRequest? = null

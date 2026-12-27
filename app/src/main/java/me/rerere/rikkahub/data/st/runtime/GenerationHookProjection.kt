@@ -34,7 +34,7 @@ private data class Input(
 )
 
 @Serializable
-private data class Output(val messages: List<Row>, val sampling: Sampling)
+private data class Output(val messages: List<Row>, val sampling: Sampling, val extensionEjs: Boolean = false)
 
 internal class GenerationHookProjection(
     private val source: HookRequest,
@@ -70,8 +70,12 @@ internal class GenerationHookProjection(
     fun encode(stream: Boolean, type: String): String =
         Json.encodeToString(Input(entries.map { it.row }, sampling, source.params.model.modelId, stream, type))
 
+    var extensionEjs = false
+        private set
+
     fun apply(result: String): HookRequest {
-        val (rows, values) = Json.decodeFromString<Output>(result)
+        val (rows, values, owner) = Json.decodeFromString<Output>(result)
+        extensionEjs = owner
         require(rows.isNotEmpty())
         // Even an insertion between a legacy call and its result can invalidate the protocol.
         if (entries.any { it.tool }) require(rows.map { it._rikkaId } == entries.map { it.id })

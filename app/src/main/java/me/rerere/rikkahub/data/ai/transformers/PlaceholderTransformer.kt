@@ -538,6 +538,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 part.copy(text = render(part.text, textIndex++))
             })
         }
+        ctx.macroSources?.let { history -> ctx.dynamicPrompts?.ejs?.capture(messages, result, history.keys) }
         // Preserve author-note anchors, real message selectors and turn keys.
         // Dynamic rows are already expanded and must not re-enter MacroEngine.
         return ctx.dynamicPrompts?.insert(result, ctx.chatIds, ctx.mainId) ?: result

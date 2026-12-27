@@ -5,6 +5,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore as Store
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.uuid.Uuid
@@ -16,6 +17,7 @@ class DynamicPrompts private constructor(
     private val document: InjectionDocument?,
     private val batch: List<Store.Entry>,
     private val active: List<Store.Entry>,
+    internal val ejs: PromptEjs?,
 ) : AutoCloseable {
     private val closed = AtomicBoolean()
     private var prompts = active.map { it.prompt }
@@ -69,6 +71,7 @@ class DynamicPrompts private constructor(
 
         internal suspend fun start(
             chat: String, assistant: String, hooks: GenerationHooks?, type: String,
+            templateNodes: List<MessageNode>? = null,
         ): DynamicPrompts? {
             if (chat.isBlank() || type !in setOf("normal", "swipe", "regenerate", "continue")) return null
             // A missing/stale host must not turn an ordinary unmodified F05 request into an abort.
@@ -76,7 +79,7 @@ class DynamicPrompts private constructor(
             doc?.before(type)
             currentCoroutineContext().ensureActive()
             val batch = Store.claim(chat, doc)
-            if (batch.isEmpty()) return null
+            if (batch.isEmpty() && templateNodes == null) return null
             try {
                 // Claim is the start boundary. Even a denied once entry has spent its opportunity.
                 val allowed = doc?.allowed(batch).orEmpty()
@@ -88,7 +91,9 @@ class DynamicPrompts private constructor(
                 // Commands and denied filters carry no JS input into a request.
                 // The claim still owns once cleanup, even without a live document.
                 val source = doc?.takeIf { active.any { entry -> entry.frame != null } }
-                val operation = DynamicPrompts(chat, assistant, source, batch, active)
+                val operation = DynamicPrompts(
+                    chat, assistant, source, batch, active, templateNodes?.let { PromptEjs(chat, type, it) },
+                )
                 operation.validate()
                 source?.track(operation)
                 return operation

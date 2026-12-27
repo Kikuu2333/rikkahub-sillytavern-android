@@ -214,6 +214,23 @@ fun SettingHuaDengCompatPage(vm: SettingVM = koinViewModel()) {
                             )
                         },
                     )
+                    item(
+                        headlineContent = { Text("EJS 动态提示词") },
+                        supportingContent = {
+                            Text("仅酒馆模式。允许可信提示词读取全局、聊天和消息变量并发给模型。仅支持缓存写入，模板错误会停止发送。安装提示词模板扩展时由扩展处理。")
+                        },
+                        trailingContent = {
+                            Switch(
+                                enabled = settings.huadengSettings.enableTavernMode,
+                                checked = settings.huadengSettings.enablePromptEjs,
+                                onCheckedChange = { enabled ->
+                                    vm.updateSettings {
+                                        it.copy(huadengSettings = it.huadengSettings.copy(enablePromptEjs = enabled))
+                                    }
+                                },
+                            )
+                        },
+                    )
                     // ── 通用能力 ──
                     item(
                         headlineContent = { Text(stringResource(R.string.huadeng_python_hints_title)) },
