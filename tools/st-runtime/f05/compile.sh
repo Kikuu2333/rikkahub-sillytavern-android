@@ -10,7 +10,7 @@ i=ai/src/main/java/me/rerere/ai
 http=common/src/main/java/me/rerere/common/http
 cp=$(echo "$F05_LIB"/*.jar | tr ' ' :)
 shopt -s nullglob
-java -Xmx3g -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -nowarn \
+java -Xmx3g -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -jvm-target 11 -no-stdlib -no-reflect -nowarn \
  -Xplugin="$F05_LIB/kotlin-serialization-compiler-plugin-embeddable-2.4.21.jar" -cp "$cp" -d "$F05_OUT" \
  $a/data/ai/transformers/ThinkTagTransformer.kt $a/ui/components/message/ChatMessageCot.kt $a/utils/Json.kt $a/data/repository/NodeIntegrity.kt app/src/test/java/me/rerere/rikkahub/data/ai/CustomThoughtTest.kt \
  common/src/{main,test}/java/me/rerere/common/novelai/*.kt ai/src/test/java/me/rerere/ai/provider/providers/{novelai,claude,google,openai,chatgpt}/*Test.kt \
@@ -22,4 +22,4 @@ java -Xmx3g -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-
  $a/data/sync/PendingRestore.kt app/src/test/java/me/rerere/rikkahub/{data/sync/PendingRestoreTest,service/ConversationSessionTest,service/ConversationSessionDraftTest}.kt \
  app/src/test/java/me/rerere/rikkahub/capability/DataLossPreventionTest.kt $a/service/{ConversationSession,ConversationSessionManager,MessageQueue}.kt $a/data/model/{GenerationType,Conversation,Persona}.kt \
  $a/data/ai/{GenerationLoop,ToolApprovalPolicy,PromptDebugCache,transformers/Transformer,prompts/SystemPromptAssembler}.kt \
- $a/data/st/macro/*.kt $r/{TavernVariableStore,LegacyMessageData,RuntimeBinding,ScriptButtons,TavernChatJson,TavernMessageVisibility,MessageFlush,TavernMessageData,TavernEvents,InjectedPromptStore,InjectionDocument,DynamicPrompts,GenerationHook*}.kt $t/*.kt
+ $a/data/st/preset/SpresetJsRuntime.kt $r/PromptEjs.kt $a/data/st/macro/*.kt $r/{TavernVariableStore,LegacyMessageData,RuntimeBinding,ScriptButtons,TavernChatJson,TavernMessageVisibility,MessageFlush,TavernMessageData,TavernEvents,InjectedPromptStore,InjectionDocument,DynamicPrompts,GenerationHook*}.kt $t/*.kt

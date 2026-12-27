@@ -132,10 +132,13 @@ else:
     put('Probe.kt',probe)
 jar=Path(os.environ['F05_OUT'])
 cp=':'.join([str(jar),*map(str,Path(os.environ['F05_LIB']).glob('*.jar'))])
-sp.run(['java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-nowarn',
+sp.run(['java','-cp',cp,'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-jvm-target','11','-no-stdlib','-no-reflect','-nowarn',
         *(['-Xplugin='+os.environ['F05_LIB']+'/kotlin-serialization-compiler-plugin-embeddable-2.4.21.jar'] if '--f08' in sys.argv else []),
         '-Xfriend-paths='+str(jar),'-cp',cp,'-d',out/'probe.jar',*out.glob('*.kt')],check=True)
 run=['java','-cp',f'{out}/probe.jar:{cp}']
+if '--f20' in sys.argv:
+    sp.run(run+['fixture.F08Kt',str(out)],check=True,timeout=60)
+    sys.exit()
 if '--f08' in sys.argv:
     if '--f10' in sys.argv:
         probe=run+['fixture.F08Kt',str(out)]

@@ -92,7 +92,7 @@ import me.rerere.ai.provider.*''').replace('class Assistant(','''class Assistant
     config=read(out/'Config.kt')
     s=read(f/'stubs/Settings.kt')
     put('Config.kt',config.replace('class DisplaySetting(', 'class DisplaySetting(val customThought:CustomThoughtSettings=CustomThoughtSettings(),')
-        .replace('class Huadeng(', 'class Huadeng(val enableProxyFix:Boolean=false,val enableSystemPromptEscape:Boolean=false,val enableAntiEmptyResponse:Boolean=true,val enableToolResultTruncation:Boolean=false,val enableTransientContentPrune:Boolean=false,val enableTavernMode:Boolean=true,val tavernModeKeepTools:Boolean=true,')
+        .replace('class Huadeng(', 'class Huadeng(val enablePromptEjs:Boolean=false,val enableProxyFix:Boolean=false,val enableSystemPromptEscape:Boolean=false,val enableAntiEmptyResponse:Boolean=true,val enableToolResultTruncation:Boolean=false,val enableTransientContentPrune:Boolean=false,val enableTavernMode:Boolean=true,val tavernModeKeepTools:Boolean=true,')
         .replace('class Settings(','''class Settings(
  val providers:List<me.rerere.ai.provider.ProviderSetting> = emptyList(),
  val enableSystemPromptEscape:Boolean=true,val enableAntiEmptyResponse:Boolean=true,
@@ -149,3 +149,9 @@ import me.rerere.rikkahub.data.datastore.Settings
             '        checkViewerScopes()\n        val key = chat.toString()'))
         import runpy
         runpy.run_path(str(here.parent/'hd4f2/service.py'),init_globals=globals())
+if '--f20' in sys.argv:
+    put('F08.kt',read(d/'requests.kt.in').replace('import kotlinx.coroutines.runBlocking','import kotlinx.coroutines.*').replace('// PIPELINE',read(here.parent/'f20/requests.kt.in')))
+    # Count production QuickJS batches without changing template inputs or mocking evaluation.
+    renderer=read(data/'st/runtime/PromptEjs.kt')
+    put('PromptEjs.kt',renderer.replace('val output = withSpresetQuickJs', 'fixture.batches++\n            fixture.onBatch?.complete(Unit)\n            val output = withSpresetQuickJs'))
+    put('Counter.kt','package fixture\nvar batches = 0\nvar onBatch: kotlinx.coroutines.CompletableDeferred<Unit>? = null\n')

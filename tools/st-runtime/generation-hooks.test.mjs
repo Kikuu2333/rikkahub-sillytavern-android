@@ -209,3 +209,15 @@ test('P01 JS and native settings snapshots share ST once and helper eventOnce co
     await Promise.all([js, request]);
     assert.deepEqual([native, helper], [1, 1]);
 });
+
+test('F20 preserves extension ownership even when its generation switch is off', async () => {
+    const f = fixture();
+    f.bus.on(settings, () => {});
+    globalThis.EjsTemplate = { evalTemplate() { assert.fail('host must not call the extension'); } };
+    try {
+        assert.equal((await f.submit()).extensionEjs, true);
+    } finally {
+        delete globalThis.EjsTemplate;
+    }
+    assert.equal((await f.submit()).extensionEjs, undefined);
+});

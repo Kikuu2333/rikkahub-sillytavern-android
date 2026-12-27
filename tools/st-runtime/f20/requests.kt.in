@@ -1,0 +1,135 @@
+        val provider = Recording(api)
+        val loop = GenerationLoop(Context(), ProviderManager(provider), Json, MemoryRepository(),
+            ConversationRepository(), PluginToolProvider(), UsageRecorder())
+        val config = Settings(providers = listOf(ProviderSetting.OpenAI(
+            baseUrl = "http://127.0.0.1:${server.address.port}", apiKey = "fixture")))
+        val program = """<% if (getvar('flag')) { %>YES<% } else { %>NO<% } %>"""
+        val role = MessageRole.SYSTEM
+        val mode = PromptInjection.ModeInjection(content = "Mode:<%=getLocalVar('x')%>", role = role)
+        val actor = Assistant(name = "Alice", systemPrompt = "Main", modeInjectionIds = setOf(mode.id))
+        val prior = MessageNode(messages = listOf(UIMessage.assistant("past").copy(mvuData = """{"n":1,"x":"old"}""")))
+        val branch = MessageNode(messages = listOf(
+            UIMessage.assistant("left").copy(mvuData = """{"x":"left","n":2}"""),
+            UIMessage.assistant("right").copy(mvuData = """{"x":"right","n":3}""")), selectIndex = 1)
+        val user = MessageNode(messages = listOf(UIMessage.user("chat")))
+        val history = listOf(prior, branch, user)
+        val key = chat.toString()
+        val other = Uuid.random()
+        vars.replaceGlobal(Json.parseToJsonElement("""{"x":"G","z":{"a":[0,null]}}""").jsonObject)
+        fun change(flag:Boolean) = vars.replaceChat(key, Json.parseToJsonElement("""{"x":"L","flag":$flag}""").jsonObject)
+        change(true)
+        vars.replaceChat(other.toString(), Json.parseToJsonElement("""{"x":"other"}""").jsonObject)
+
+        suspend fun send(source:String, nodes:List<MessageNode> = history, id:Uuid = chat,
+                         stream:Boolean = false, enabled:Boolean = true, scenario:String = "wire",
+                         type:GenerationType = GenerationType.NORMAL, hook:GenerationHooks? = null,
+                         includeMode:Boolean = false):String {
+            val book = Lorebook(entries = listOf(
+                PromptInjection.RegexInjection(constantActive = true, role = role, content = source),
+                PromptInjection.RegexInjection(keywords = listOf("NEVER"), content = "<% throw Error() %>")))
+            val reader = actor.copy(lorebookIds = setOf(book.id), streamOutput = stream)
+            val scan = object: InputMessageTransformer {
+                override suspend fun transform(ctx:TransformerContext, messages:List<UIMessage>) =
+                    transformMessages(messages, reader, if (includeMode) listOf(mode) else emptyList(),
+                        listOf(book), generationType = type)
+            }
+            provider.calls.clear()
+            provider.scenario = scenario
+            val op = DynamicPrompts.start(id.toString(), reader.id.toString(), hook, type.value,
+                templateNodes = nodes.takeIf { enabled })
+            op.use {
+                loop.generateText(settings = config, model = Model(modelId = "probe"), assistant = reader,
+                    conversationId = id, generationType = type, dynamicPrompts = it, generationHooks = hook,
+                    messages = nodes.map { node -> node.currentMessage },
+                    inputTransformers = listOf(RegexRequestTransformer, scan, PlaceholderTransformer),
+                    tools = if (scenario == "tool") listOf(me.rerere.ai.core.Tool("plugin_probe", "probe") {
+                        change(false)
+                        listOf(UIMessagePart.Text("done"))
+                    }) else emptyList()).collect()
+            }
+            if (scenario != "wire") return provider.calls.joinToString("|") { it.messages.first().toText() }
+            val request = Json.parseToJsonElement(bodies.remove()).jsonObject
+            println("HTTP $request")
+            check((request["stream"]?.jsonPrimitive?.boolean == true) == stream && bodies.isEmpty())
+            return request.getValue("messages").jsonArray.joinToString("\n") { it.jsonObject.getValue("content").toString() }
+        }
+        val version = vars.mutationVersion
+        val first = send("World:{{char}}-$program", includeMode = true)
+        check("World:Alice-YES" in first && "Mode:L" in first && "<%" !in first && batches == 1)
+        check(vars.mutationVersion == version)
+        println("C01 C09 PASS")
+        val scopes = """<%=getvar('x')%>/<%=getvar('x','global')%>/<%=getvar('x',{scope:'local'})%>/<%=getMessageVar('x')%>/<%=getvar('z.a[0]')%>/<%=getvar('z.a[1]',{defaults:7})===null%>/<%=getvar('missing',{defaults:8})%>/<%=variables.x%>"""
+        check("right/G/L/right/0/true/8/right" in send(scopes))
+        println("C02 PASS")
+        val swipes = """<%=getMessageVar('n',{withMsg:{id:0}})%>/<%=getMessageVar('n',{withMsg:{id:-2}})%>/<%=getMessageVar('n',{withMsg:{id:-1}})%>/<%=getMessageVar('n',{withMsg:{id:1,swipe_id:0},defaults:9})%>"""
+        check("1/3/3/9" in send(swipes))
+        check("1/2/2/2" in send(swipes, listOf(prior, branch.copy(selectIndex = 0), user)))
+        check("prev=1" in send("prev=<%=getvar('n')%>", listOf(prior, branch), type = GenerationType.CONTINUE))
+        check(user.currentMessage.mvuData == null && branch.selectIndex == 1 && vars.mutationVersion == version)
+        println("C03 PASS")
+        change(false)
+        check("NO" in send(program, stream = true))
+        change(true)
+        check("YES" in send(program, type = GenerationType.REGENERATE))
+        println("C04 PASS")
+        val start = batches
+        val v = vars.mutationVersion
+        val twice = send("""<% setvar('memo',1,'cache') %><%=getvar('memo')%>-$program""", scenario = "tool")
+        check(twice.split("1-YES").size == 3 && batches == start + 1 && vars.mutationVersion == v + 1) { twice }
+        check(vars.getChat(key)["memo"] == null)
+        val count = batches
+        send(program, scenario = "retry")
+        check(provider.calls.size == 3 && batches == count + 1)
+        val entered = CompletableDeferred<Unit>()
+        onBatch = entered
+        val deferred = launch(Dispatchers.Default) {
+            send("<% await new Promise(() => {}) %>")
+        }
+        withTimeout(5000) { entered.await() }
+        deferred.cancelAndJoin()
+        onBatch = null
+        check(provider.calls.isEmpty() && bodies.isEmpty() && vars.mutationVersion == v + 1)
+        println("C05 PASS")
+        check("scope=other" in send("scope=<%=getLocalVar('x')%>", id = other))
+        val old = DynamicPrompts.start(key, actor.id.toString(), null, "normal", history)!!
+        check(runCatching { old.checkOwner(other.toString(), actor.id.toString(), null) }.isFailure)
+        old.close()
+        check(runCatching { old.validate() }.isFailure)
+        println("C06 PASS")
+        val zero = batches
+        val literal = MessageNode(messages = listOf(UIMessage.user("<%=99%>")))
+        check("<%=99%>" in send("ordinary {{char}}", listOf(literal)))
+        check("<%=99%>" in send("ordinary {{lastUserMessage}}", listOf(literal)))
+        check("<%" in send(program, enabled = false) && batches == zero)
+        println("C07 PASS")
+        val binding = RuntimeBinding(key, actor.id.toString())
+        lateinit var endpoint: GenerationHooks
+        endpoint = GenerationHooks("owner", binding, { true }, { token ->
+            val input = Json.parseToJsonElement(endpoint.read(token)!!).jsonObject
+            endpoint.complete(token, buildJsonObject {
+                put("messages", input.getValue("messages"))
+                put("sampling", input.getValue("sampling"))
+                put("extensionEjs", true)
+            }.toString())
+            true
+        })
+        endpoint.listening = true
+        check("<%" in send(program, hook = endpoint) && batches == zero)
+        val beforeFailure = vars.mutationVersion
+        val pending = CompletableDeferred<String>()
+        val stale = GenerationHooks("stale", binding, { true }, { token -> pending.complete(token) })
+        stale.listening = true
+        val waiting = async(Dispatchers.Default) { runCatching { send(program, hook = stale) } }
+        val token = withTimeout(5000) { pending.await() }
+        stale.close()
+        stale.complete(token, "ABORTED")
+        check(waiting.await().isFailure && provider.calls.isEmpty() && batches == zero && stale.size == 0)
+        check("scope=other" in send("scope=<%=getLocalVar('x')%>", id = other))
+        for (bad in listOf("<% if ( %>", "<% throw Error('bad') %>", "<% setvar('x',1) %>", "<% while (true) {} %>")) {
+            val beforeBatch = batches
+            val failure = runCatching { send(bad) }.exceptionOrNull()
+            check(batches == beforeBatch + 1)
+            check(failure != null && failure.message.orEmpty().contains("EJS") && provider.calls.isEmpty()) { "$failure" }
+        }
+        check(vars.mutationVersion == beforeFailure && bodies.isEmpty())
+        println("C08 PASS")

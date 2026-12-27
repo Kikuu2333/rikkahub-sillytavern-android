@@ -9,6 +9,7 @@ download() {
 }
 for k in compiler-embeddable serialization-compiler-plugin-embeddable stdlib script-runtime daemon-embeddable; do download org/jetbrains/kotlin kotlin-$k 2.4.21; done
 download org/jetbrains/kotlin kotlin-reflect 2.4.21
+download io/github/dokar3 quickjs-kt-jvm 1.0.15
 download org/jetbrains annotations 26.0.2
 download org/jetbrains/kotlinx kotlinx-coroutines-core-jvm 1.11.0
 download org/jetbrains/kotlinx kotlinx-datetime-jvm 0.8.0
