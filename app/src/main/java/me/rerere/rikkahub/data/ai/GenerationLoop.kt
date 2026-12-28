@@ -1150,6 +1150,15 @@ class GenerationLoop(
         if (result.status !in setOf(HookStatus.UNAVAILABLE, HookStatus.NO_LISTENERS)) {
             Log.i(TAG, "generation hook: ${result.status}")
         }
+        // The extension may already have executed stateful templates. Its output and
+        // ownership cannot be discarded independently or replayed by the host.
+        fun checkEjsOwner() {
+            if (result.extensionEjs) {
+                check((result.status == HookStatus.MODIFIED || result.status == HookStatus.UNCHANGED) &&
+                    generationHooks?.valid() == true
+                ) { "EJS 扩展处理结果已失效，已停止本次生成，请重新发送" }
+            }
+        }
         suspend fun prepare(request: HookRequest): HookRequest {
             val renderer = dynamicPrompts?.ejs?.takeUnless { result.extensionEjs }
             val rendered = renderer?.render(
@@ -1173,7 +1182,8 @@ class GenerationLoop(
             checkGenerationPermit()
             currentCoroutineContext().ensureActive()
             while (true) {
-                if (modified && generationHooks?.valid() != true) {
+                checkEjsOwner()
+                if (modified && !result.extensionEjs && generationHooks?.valid() != true) {
                     modified = false
                     prepared = null
                 }
@@ -1198,7 +1208,7 @@ class GenerationLoop(
                 currentCoroutineContext().ensureActive()
                 // A reload during escaping, cache publication or perturbation invalidates the edit.
                 dynamicPrompts?.validate()
-                if (!modified || generationHooks?.valid() == true) return request
+                if (result.extensionEjs || !modified || generationHooks?.valid() == true) return request
             }
         }
         // 官方链由 AgentLoop 记录用量，本地链不经过那里，必须在这里自己记
@@ -1239,6 +1249,7 @@ class GenerationLoop(
                     try {
                         val (requestMessages, params) = attempt(emptyRetryCount)
                         checkGenerationPermit()
+                        checkEjsOwner()
                         recordingProvider.streamText(
                             providerSetting = provider,
                             messages = requestMessages,
@@ -1318,6 +1329,7 @@ class GenerationLoop(
                     ) {
                         val (requestMessages, params) = attempt(emptyRetryCount)
                         checkGenerationPermit()
+                        checkEjsOwner()
                         recordingProvider.generateText(
                             providerSetting = provider,
                             messages = requestMessages,

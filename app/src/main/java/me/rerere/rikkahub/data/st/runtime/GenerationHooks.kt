@@ -104,18 +104,19 @@ class GenerationHooks internal constructor(
                 task.reply.await()
             }
             if (result == "ABORTED") return fallback(HookStatus.ABORTED)
-            if (!valid()) return fallback(HookStatus.STALE)
+            // A completed JSON reply may already declare EJS ownership, even if
+            // the document closed before this coroutine resumed. Keep that fact.
             when (result) {
                 "TIMEOUT", "STALE", "INVALID", "NO_LISTENERS", "LISTENER_ERROR", "BRIDGE_ERROR" ->
-                    return fallback(HookStatus.valueOf(result))
+                    return fallback(if (valid()) HookStatus.valueOf(result) else HookStatus.STALE)
             }
             val updated = try {
                 projection.apply(result)
             } catch (e: IllegalArgumentException) {
-                return fallback(HookStatus.INVALID)
+                return HookResult(if (valid()) HookStatus.INVALID else HookStatus.STALE, original, projection.extensionEjs)
             }
             currentCoroutineContext().ensureActive()
-            if (!valid()) return fallback(HookStatus.STALE)
+            if (!valid()) return HookResult(HookStatus.STALE, original, projection.extensionEjs)
             val status = if (updated == original) HookStatus.UNCHANGED else HookStatus.MODIFIED
             return HookResult(status, updated, projection.extensionEjs)
         } catch (e: CancellationException) {

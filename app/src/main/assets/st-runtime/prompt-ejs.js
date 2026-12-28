@@ -5,9 +5,11 @@ async function renderPrompts({ global, local, floors, inPlace, texts, userName, 
     const initial = {};
     // ST-PT initializes a new floor from the nearest populated selected swipe. Simulate
     // the copy on the snapshot, never backfill an archived message or combine all floors.
-    if (current >= 0) {
+    // mvuData is a complete per-swipe snapshot. Even {} is authoritative after
+    // deletion or import, including legacy records with revision zero.
+    if (current >= 0 && floors[current].vars == null) {
         const previous = floors.slice(0, current).reverse().find(row => row.vars != null);
-        floors[current].vars = { ...previous?.vars, ...floors[current].vars };
+        floors[current].vars = _.cloneDeep(previous?.vars ?? {});
     }
     const variables = _.cloneDeep({ ...global, ...initial, ...local, ...floors[current]?.vars, _modify_id: 0 });
     function selected(filter) {
@@ -61,6 +63,8 @@ async function renderPrompts({ global, local, floors, inPlace, texts, userName, 
         const fn = ejs.compile(text, {
             async: true, outputFunctionName: 'print', _with: true, localsName: 'locals', client: true,
         });
+        // ST-Prompt-Template 49bc7ed, function/ejs.ts:652. Generation uses an
+        // identity escaper for <%=, unlike bare EJS or display-time formatting.
         output.push(await fn.call(env, env, value => value, () => { throw new Error('include'); }));
     }
     return JSON.stringify(output);
