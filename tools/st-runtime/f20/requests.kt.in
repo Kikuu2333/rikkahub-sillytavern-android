@@ -133,3 +133,98 @@
         }
         check(vars.mutationVersion == beforeFailure && bodies.isEmpty())
         println("C08 PASS")
+
+        // Revoke the WebView at real generation permit checkpoints. The permit itself
+        // always remains valid, so only the EJS ownership check can reject the request.
+        suspend fun handoff(whenClosed: String, stream: Boolean = false, owner: Boolean = true) {
+            val startCount = batches
+            var replies = 0
+            val marker = "rendered-" + Uuid.random()
+            lateinit var hooks: GenerationHooks
+            hooks = GenerationHooks("handoff", binding, { true }, { token ->
+                val input = Json.parseToJsonElement(hooks.read(token)!!).jsonObject
+                val rows = input.getValue("messages").jsonArray.map { row ->
+                    val content = row.jsonObject.getValue("content").jsonPrimitive.content
+                    if (whenClosed == "unchanged" || "<%" !in content) row
+                    else JsonObject(row.jsonObject + ("content" to JsonPrimitive(marker)))
+                }
+                hooks.complete(token, buildJsonObject {
+                    put("messages", JsonArray(rows))
+                    put("sampling", input.getValue("sampling"))
+                    put("extensionEjs", owner)
+                }.toString())
+                replies++
+                if (whenClosed == "reply") hooks.close()
+                true
+            })
+            hooks.listening = true
+            val retry = whenClosed == "retry"
+            val outcome = runCatching {
+                withContext(GenerationPermit {
+                    if (replies > 0 && when (whenClosed) {
+                        "early", "unchanged" -> true
+                        "prepared" -> PromptDebugCache.get(chat)?.contains(marker) == true
+                        "retry" -> provider.calls.isNotEmpty()
+                        else -> false
+                    }) hooks.close()
+                    true
+                }) {
+                    send(program, stream = stream, scenario = if (retry) "retry" else "wire", hook = hooks)
+                }
+            }
+            val raw = provider.calls.any { request -> request.messages.any { "<%" in it.toText() } }
+            println("R1 owner=$owner close=$whenClosed stream=$stream replies=$replies calls=${provider.calls.size} raw=$raw batches=${batches-startCount}")
+            check(replies == 1 && !raw && bodies.isEmpty())
+            if (whenClosed == "live") {
+                check(marker in outcome.getOrThrow() && provider.calls.size == 1 && batches == startCount)
+            } else if (!owner) {
+                check("YES" in outcome.getOrThrow() && provider.calls.size == 1 && batches == startCount + 1)
+            } else {
+                check(outcome.exceptionOrNull()?.message?.contains("EJS") == true) { outcome.toString() }
+                check(provider.calls.size == (if (retry) 1 else 0) && batches == startCount)
+                if (retry) check(marker in provider.calls.single().messages.first().toText())
+            }
+            hooks.close()
+        }
+        change(true)
+        handoff("live")
+        handoff("early")
+        handoff("reply")
+        handoff("unchanged")
+        for (stream in listOf(false, true)) {
+            handoff("prepared", stream)
+            handoff("retry", stream)
+        }
+        handoff("early", owner = false)
+        check("YES" in send(program))
+        println("R1 ownership PASS")
+
+        // Persist/reload snapshots using the actual UIMessage serializer, including legacy
+        // records without a revision. Empty snapshots must not restore deleted keys.
+        val template = """result=<%=getvar('n',{defaults:'missing'})%>/<%=getvar('removed',{defaults:'missing'})%>"""
+        val source = MessageNode(messages = listOf(UIMessage.assistant("source").copy(
+            mvuData = """{"n":4,"removed":"old"}""")))
+        fun snapshot(text: String, data: String?, revision: Long): UIMessage {
+            val value = UIMessage.user(text).copy(mvuData = data, mvuRevision = revision)
+            val encoded = Json.encodeToString(value)
+            if (revision == 0L) check("mvuRevision" !in encoded)
+            return Json.decodeFromString<UIMessage>(encoded)
+        }
+        val choices = MessageNode(messages = listOf(
+            snapshot("new", null, 0), snapshot("empty", "{}", 0),
+            snapshot("modified", """{"n":6}""", 2), snapshot("cleared", "{}", 3),
+            snapshot("legacy", """{"n":7}""", 0),
+        ))
+        val initial = vars.mutationVersion
+        for ((index, expected) in listOf(0 to "4/old", 1 to "missing/missing", 2 to "6/missing",
+            3 to "missing/missing", 4 to "7/missing", 2 to "6/missing", 0 to "4/old")) {
+            val nodes = listOf(source, choices.copy(selectIndex = index))
+            check("result=$expected" in send(template, nodes, type = GenerationType.REGENERATE))
+        }
+        check(vars.mutationVersion == initial && choices.messages.first().mvuData == null)
+        println("R1 inheritance PASS")
+        val symbols = "&<>\"'"
+        vars.replaceChat(key, buildJsonObject { put("symbols", symbols) })
+        val markup = send("""<xml><b><%=getvar('symbols')%></b><i><%-getvar('symbols')%></i></xml>""")
+        check(JsonPrimitive("<xml><b>$symbols</b><i>$symbols</i></xml>").toString().trim('"') in markup)
+        println("R1 escaping PASS")

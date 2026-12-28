@@ -56,3 +56,37 @@ test('F20 missing engine, malformed syntax and runtime failures reject', async (
     await assert.rejects(engine()(['<% if ( %>']));
     await assert.rejects(engine()(['<% throw Error("fixture") %>']), /fixture/);
 });
+
+test('R1 only an absent swipe snapshot inherits, including after re-selection', async () => {
+    const render = engine();
+    const read = "<%=getvar('score',{defaults:'none'})%>/<%=getvar('deleted',{defaults:'none'})%>";
+    const previous = { role: 'assistant', swipe: 0, count: 1, vars: { score: 1, deleted: 'old' } };
+    const current = { role: 'user', swipe: 0, count: 2 };
+    for (const [row, expected] of [
+        [current, '1/old'],
+        [{ ...current, vars: {} }, 'none/none'],
+        [{ ...current, vars: { score: 2 } }, '2/none'],
+        [{ ...current, swipe: 1, vars: { score: 3 } }, '3/none'],
+        [current, '1/old'],
+    ]) {
+        assert.deepEqual(await render([read], { floors: [previous, row] }), [expected]);
+    }
+    assert.deepEqual(await render([read], { inPlace: true, floors: [
+        previous, { ...current, vars: {} }, { ...previous, vars: { score: 4 } },
+    ] }), ['none/none']);
+});
+
+test('R1 ST-Prompt-Template 49bc7ed preserves both outputs, unlike bare EJS', async () => {
+    const value = "&<>\"'";
+    const source = '<xml><b><%= value %></b><i><%- value %></i></xml>';
+    const realm = vm.createContext({});
+    vm.runInContext(asset('vendor/lib/ejs.umd.js'), realm);
+    assert.equal(realm.ejs.render(source, { value }),
+        '<xml><b>&amp;&lt;&gt;&#34;&#39;</b><i>' + value + '</i></xml>');
+    assert.deepEqual(await engine()([
+        "<% const value = getvar('value'); %>" + source,
+        '<%=getvar("entity")%>|<%-getvar("entity")%>',
+    ], { local: { value, entity: '&amp;' } }), [
+        '<xml><b>' + value + '</b><i>' + value + '</i></xml>', '&amp;|&amp;',
+    ]);
+});

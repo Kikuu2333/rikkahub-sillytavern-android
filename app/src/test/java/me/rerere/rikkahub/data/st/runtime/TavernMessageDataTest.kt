@@ -379,6 +379,23 @@ class TavernMessageDataTest {
         assertTrue(queue.enqueue(setOf(second.id), false))
     }
 
+    @Test fun ejsNullEmptyAndDeletedSwipeSnapshotsSurviveRoundTrips() {
+        val empty = chat.apply(chat.patch(json = "{}"))
+        val populated = empty.apply(empty.patch(json = """{"score":8,"removed":1}"""))
+        val partial = populated.apply(populated.patch(json = """{"score":9}"""))
+        val cleared = partial.apply(partial.patch(json = "{}"))
+        for ((revision, state) in listOf(chat, empty, populated, partial, cleared).withIndex()) {
+            val original = state.messageNodes.first().messages
+            val restored = Json.decodeFromString<List<UIMessage>>(Json.encodeToString(original))
+            assertEquals(revision.toLong(), restored[1].mvuRevision)
+            assertNull(restored[0].mvuData)
+            val imported = importConversationFromStJsonl(exportConversationToStJsonl(state))
+            val snapshots = restored.map { it.mvuData }
+            assertEquals(snapshots, imported.messageNodes.first().messages.map { it.mvuData })
+            assertEquals(listOf(null, "{}", """{"score":8,"removed":1}""", """{"score":9}""", "{}")[revision], snapshots[1])
+        }
+    }
+
     @Test fun serializedRestartAndPlainMessages() {
         val written = chat.apply(chat.patch())
         val encoded = Json.encodeToString(written.messageNodes.first().messages)
