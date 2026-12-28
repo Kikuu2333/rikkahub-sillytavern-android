@@ -155,3 +155,6 @@ if '--f20' in sys.argv:
     renderer=read(data/'st/runtime/PromptEjs.kt')
     put('PromptEjs.kt',renderer.replace('val output = withSpresetQuickJs', 'fixture.batches++\n            fixture.onBatch?.complete(Unit)\n            val output = withSpresetQuickJs'))
     put('Counter.kt','package fixture\nvar batches = 0\nvar onBatch: kotlinx.coroutines.CompletableDeferred<Unit>? = null\n')
+    service = read(root/'service/ChatService.kt')
+    put('SnapshotHost.kt', read(here.parent/'f20/snapshot.kt.in').replace('    // SERVICE',
+        between(service, '    private fun ejsResolver(', '    suspend fun saveConversation(')))

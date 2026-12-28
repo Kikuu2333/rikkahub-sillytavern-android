@@ -26,6 +26,8 @@ internal class Service(
         fun get(id: Uuid) = active
     }
     private val settingsStore = SettingsStore(config)
+    private fun ejsResolver(session: ConversationSession, epoch: Long): suspend (EjsSnapshot) -> String =
+        { error("F10 does not enable Prompt EJS") }
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
     private fun getConversationFlow(id: Uuid) = active.state
     private fun addError(e: Exception, id: Uuid, title: String): Nothing = throw e

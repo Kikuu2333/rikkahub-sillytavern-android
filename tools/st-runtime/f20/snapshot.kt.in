@@ -1,0 +1,55 @@
+package fixture
+
+import android.util.Log
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withLock
+import me.rerere.rikkahub.utils.JsonInstant
+import kotlin.uuid.Uuid
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.ai.GenerationPermit
+import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.repository.*
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.service.ConversationSession
+
+// Run the actual ChatService handoff and flush. Replace Room with serialized branch rows.
+internal class SnapshotHost(private val appScope: CoroutineScope, initial: Conversation) {
+    val session = ConversationSession(initial.id, initial, appScope, {}).also { it.acquire() }
+    val live get() = session.state.value
+    val resolve = ejsResolver(session, initial.rescueEpoch)
+    val writes = mutableListOf<Uuid>()
+    var attached = true
+    var fail = false
+    var gate: CompletableDeferred<Unit>? = null
+    val writing = CompletableDeferred<Unit>()
+    private val rows = initial.messageNodes.associate { it.id to encodeBranches(it.messages) }.toMutableMap()
+    fun reload() = live.copy(messageNodes = live.messageNodes.map {
+        it.copy(messages = JsonInstant.decodeFromString<List<UIMessage>>(rows.getValue(it.id)))
+    })
+    private val sessionManager = object {
+        fun get(id: Uuid) = session.takeIf { attached && it.id == id }
+    }
+    private val conversationRepo = object {
+        suspend fun existsConversationById(id: Uuid) = true
+        suspend fun insertSession(value: Conversation): String = error("unexpected insert")
+        suspend fun saveBranchData(id: Uuid, targets: List<MessageNode>, epoch: Long, stamp: String): String {
+            check(id == live.id && epoch == live.rescueEpoch && stamp == session.committedStamp)
+            writing.complete(Unit)
+            gate?.await()
+            if (fail) throw StaleHistory()
+            for (node in targets) {
+                rows[node.id] = encodeBranches(node.messages)
+                writes += node.id
+            }
+            return "stored-" + writes.size
+        }
+    }
+    private val TAG = "snapshot"
+    private val settingsStore = object { fun awaitLoaded() = Unit }
+    private fun Conversation.bindConfig(settings: Unit) = this
+    private fun saveConversationLocked(id: Uuid, value: Conversation, shrink: Boolean, publish: Boolean): Boolean =
+        error("unexpected content write")
+    private fun addError(e: Exception, id: Uuid) { check(fail && e is StaleHistory) }
+
+    // SERVICE
+}

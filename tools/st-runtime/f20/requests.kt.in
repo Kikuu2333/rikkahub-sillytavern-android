@@ -23,7 +23,7 @@
         suspend fun send(source:String, nodes:List<MessageNode> = history, id:Uuid = chat,
                          stream:Boolean = false, enabled:Boolean = true, scenario:String = "wire",
                          type:GenerationType = GenerationType.NORMAL, hook:GenerationHooks? = null,
-                         includeMode:Boolean = false):String {
+                         includeMode:Boolean = false, store: SnapshotHost? = null):String {
             val book = Lorebook(entries = listOf(
                 PromptInjection.RegexInjection(constantActive = true, role = role, content = source),
                 PromptInjection.RegexInjection(keywords = listOf("NEVER"), content = "<% throw Error() %>")))
@@ -36,7 +36,7 @@
             provider.calls.clear()
             provider.scenario = scenario
             val op = DynamicPrompts.start(id.toString(), reader.id.toString(), hook, type.value,
-                templateNodes = nodes.takeIf { enabled })
+                templateNodes = nodes.takeIf { enabled }, resolveEjs = store?.resolve)
             op.use {
                 loop.generateText(settings = config, model = Model(modelId = "probe"), assistant = reader,
                     conversationId = id, generationType = type, dynamicPrompts = it, generationHooks = hook,
@@ -228,3 +228,155 @@
         val markup = send("""<xml><b><%=getvar('symbols')%></b><i><%-getvar('symbols')%></i></xml>""")
         check(JsonPrimitive("<xml><b>$symbols</b><i>$symbols</i></xml>").toString().trim('"') in markup)
         println("R1 escaping PASS")
+
+        val score = """score=<%=getvar('score',{defaults:'none'})%>"""
+        val ten = """{"score":10,"nested":[{"a":1}]}"""
+        fun row(data: String? = null, rev: Long = 0) = MessageNode(messages = listOf(
+            UIMessage.user("floor").copy(mvuData = data, mvuRevision = rev)))
+        fun host(vararg nodes: MessageNode) = SnapshotHost(this, Conversation(
+            id = chat, historyOwner = chat, assistantId = actor.id, loadedHistoryStamp = "initial",
+            messageNodes = nodes.toList()))
+        fun SnapshotHost.replace(index: Int, node: MessageNode) {
+            session.updateConversation(live.copy(messageNodes = live.messageNodes.toMutableList().apply { set(index, node) }))
+        }
+        fun SnapshotHost.setData(index: Int, data: String?, version: Long) {
+            val node = live.messageNodes[index]
+            replace(index, node.copy(messages = node.messages.toMutableList().apply {
+                set(node.selectIndex, node.currentMessage.copy(mvuData = data, mvuRevision = version))
+            }))
+        }
+        suspend fun SnapshotHost.ask(expected: String, type: GenerationType = GenerationType.NORMAL) {
+            check("score=$expected" in send(score, live.messageNodes, type = type, store = this))
+        }
+        val previous = row(ten)
+        val fresh = row()
+        val firstStore = host(row("""{"score":2}"""), previous, row("invalid"), row(), fresh)
+        val original = firstStore.live.messageNodes
+        firstStore.ask("10")
+        check(firstStore.live.messageNodes.dropLast(1) == original.dropLast(1))
+        val saved = firstStore.live.currentMessages.last()
+        check(saved.mvuData == ten && saved.mvuRevision == 1L && saved.id == fresh.currentMessage.id)
+        check(firstStore.reload().currentMessages.last() == saved)
+        println("T01 T02 PASS")
+        firstStore.setData(1, """{"score":20}""", 1)
+        repeat(2) { firstStore.ask("10", GenerationType.REGENERATE) }
+        check(firstStore.writes == listOf(fresh.id) && firstStore.live.currentMessages.last() == saved)
+        val retried = host(previous, fresh)
+        val evaluations = batches
+        send(score, retried.live.messageNodes, scenario = "retry", store = retried)
+        check(provider.calls.size == 3 && batches == evaluations + 1 && retried.writes == listOf(fresh.id))
+        check(provider.calls.all { "score=10" in it.messages.first().toText() })
+        println("T03 PASS")
+        for ((data, expected) in listOf("{}" to "none", """{"score":7}""" to "7")) {
+            val legacy = MessageNode(messages = listOf(snapshot("legacy", data, 0)))
+            val fixed = host(previous, legacy)
+            fixed.ask(expected)
+            check(fixed.live.messageNodes.last() == legacy && fixed.writes.isEmpty())
+        }
+        val empty = host(row(), row(null, 8))
+        empty.ask("none")
+        check(empty.reload().currentMessages.last().let { it.mvuData == "{}" && it.mvuRevision == 9L })
+        val barrier = host(previous, row("{}"), row())
+        barrier.ask("none")
+        check(barrier.reload().currentMessages.last().mvuData == "{}")
+        println("T04 T05 T06 T10 PASS")
+        val pair = MessageNode(messages = listOf(UIMessage.user("a"), UIMessage.user("b")), selectIndex = 1)
+        val parent = MessageNode(messages = listOf(row("""{"score":99}""").currentMessage,
+            previous.currentMessage), selectIndex = 1)
+        val swipeHost = host(parent, pair, UIMessage.assistant("prefill").toMessageNode())
+        swipeHost.ask("10", GenerationType.CONTINUE)
+        check(swipeHost.reload().messageNodes[1].messages.map { it.mvuData } == listOf(null, ten))
+        swipeHost.replace(0, parent.copy(selectIndex = 0))
+        swipeHost.replace(1, swipeHost.live.messageNodes[1].copy(selectIndex = 0))
+        swipeHost.ask("99", GenerationType.SWIPE)
+        swipeHost.replace(1, swipeHost.live.messageNodes[1].copy(selectIndex = 1))
+        swipeHost.ask("10", GenerationType.CONTINUE)
+        check(swipeHost.writes == listOf(pair.id, pair.id) && swipeHost.live.currentMessages.last().mvuData == null)
+        check(swipeHost.reload().messageNodes[1].messages.map { it.mvuData } == listOf("""{"score":99}""", ten))
+        println("T07 PASS")
+
+        // Both readers captured null. Pause the first durable write and make the second
+        // request observe its publication. Neither may finish before persistence.
+        val concurrent = host(previous, fresh)
+        val target = EjsSnapshot(key, 1, fresh)
+        concurrent.gate = CompletableDeferred()
+        val one = async(start = CoroutineStart.UNDISPATCHED) { concurrent.resolve(target) }
+        withTimeout(5000) { concurrent.writing.await() }
+        concurrent.setData(0, """{"score":20}""", 1)
+        val two = async(start = CoroutineStart.UNDISPATCHED) { concurrent.resolve(target) }
+        check(!one.isCompleted && !two.isCompleted)
+        concurrent.gate!!.complete(Unit)
+        check(one.await() == ten && two.await() == ten && concurrent.writes == listOf(fresh.id))
+        check(concurrent.reload().currentMessages.last().mvuRevision == 1L)
+        println("T08 PASS")
+        val winner = host(previous, fresh)
+        val staleNodes = winner.live.messageNodes
+        winner.setData(1, """{"score":55}""", 1)
+        check("score=55" in send(score, staleNodes, store = winner))
+        check(winner.writes.isEmpty())
+        val sameRevision = host(previous, fresh)
+        sameRevision.setData(1, "{}", 0)
+        check(sameRevision.resolve(target) == "{}" && sameRevision.writes.isEmpty())
+        val changed = host(previous, fresh)
+        changed.setData(1, null, 1)
+        check(runCatching { send(score, staleNodes, store = changed) }.isFailure)
+        check(changed.writes.isEmpty() && provider.calls.isEmpty())
+        val wrong = host(previous, pair)
+        val oldTarget = EjsSnapshot(key, 1, pair)
+        for (replacement in listOf(pair.copy(selectIndex = 0), pair.copy(id = Uuid.random()),
+            pair.copy(messages = listOf(pair.messages.first(), UIMessage.user("changed"))))) {
+            wrong.replace(1, replacement)
+            check(runCatching { wrong.resolve(oldTarget) }.isFailure)
+        }
+        wrong.replace(1, pair)
+        wrong.attached = false
+        check(runCatching { wrong.resolve(oldTarget) }.isFailure && wrong.writes.isEmpty())
+        // Switching during the write must abort this generation. The accepted
+        // initialization belongs to the originally selected branch only.
+        val switched = host(previous, pair)
+        switched.gate = CompletableDeferred()
+        val pendingSend = async { runCatching { send(score, switched.live.messageNodes, store = switched) } }
+        withTimeout(5000) { switched.writing.await() }
+        switched.replace(1, switched.live.messageNodes[1].copy(selectIndex = 0))
+        switched.gate!!.complete(Unit)
+        check(pendingSend.await().exceptionOrNull()?.message?.contains("Swipe") == true && provider.calls.isEmpty())
+        check(switched.reload().messageNodes[1].messages.map { it.mvuData } == listOf(null, ten))
+        val failed = host(previous, fresh).apply { fail = true }
+        check(runCatching { send(score, staleNodes, store = failed) }.isFailure)
+        check(failed.writes.isEmpty() && provider.calls.isEmpty() && !failed.session.contentTrusted)
+        // A newer sanctioned publication during I/O needs a second flush. The
+        // request must see the second durable snapshot, never the tentative 10.
+        val raced = host(previous, fresh)
+        raced.gate = CompletableDeferred()
+        val racing = async { send(score, staleNodes, store = raced) }
+        withTimeout(5000) { raced.writing.await() }
+        check(provider.calls.isEmpty())
+        check(raced.commitMessageData(chat, { true }, notify = false) { live ->
+            val last = live.messageNodes.last()
+            val edit = last.currentMessage.copy(mvuData = """{"score":77}""", mvuRevision = 2)
+            val nodes = live.messageNodes.dropLast(1) + last.copy(messages = listOf(edit))
+            MessageChange(live.copy(messageNodes = nodes), setOf(last.id), false)
+        })
+        raced.gate!!.complete(Unit)
+        check("score=77" in racing.await() && raced.writes == listOf(fresh.id, fresh.id))
+        check(raced.reload().currentMessages.last().mvuRevision == 2L)
+        println("T09 PASS")
+
+        val dry = host(previous, fresh)
+        val rows = listOf(UIMessage.system(score))
+        DynamicPrompts.start(key, actor.id.toString(), null, "normal", dry.live.messageNodes, dry.resolve)!!.use {
+            it.ejs!!.capture(rows, rows, emptySet())
+        }
+        check(DynamicPrompts.start(key, actor.id.toString(), null, "dry-run", staleNodes, dry.resolve) == null)
+        send("ordinary", staleNodes, store = dry)
+        send(score, staleNodes, enabled = false, store = dry)
+        send(score, staleNodes, hook = endpoint, store = dry)
+        check(dry.writes.isEmpty() && dry.live.currentMessages.last().mvuData == null)
+        println("T11 PASS")
+        val reloaded = importConversationFromStJsonl(exportConversationToStJsonl(swipeHost.reload()))
+        check(reloaded.messageNodes[1].selectIndex == 1)
+        check(reloaded.messageNodes[1].messages.map { it.mvuData } == listOf("""{"score":99}""", ten))
+        val next = host(*reloaded.messageNodes.toTypedArray())
+        next.ask("10", GenerationType.CONTINUE)
+        check(next.writes.isEmpty())
+        println("T12 PASS")
