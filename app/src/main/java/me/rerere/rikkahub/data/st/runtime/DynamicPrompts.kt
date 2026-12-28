@@ -72,6 +72,7 @@ class DynamicPrompts private constructor(
         internal suspend fun start(
             chat: String, assistant: String, hooks: GenerationHooks?, type: String,
             templateNodes: List<MessageNode>? = null,
+            resolveEjs: (suspend (EjsSnapshot) -> String)? = null,
         ): DynamicPrompts? {
             if (chat.isBlank() || type !in setOf("normal", "swipe", "regenerate", "continue")) return null
             // A missing/stale host must not turn an ordinary unmodified F05 request into an abort.
@@ -92,7 +93,7 @@ class DynamicPrompts private constructor(
                 // The claim still owns once cleanup, even without a live document.
                 val source = doc?.takeIf { active.any { entry -> entry.frame != null } }
                 val operation = DynamicPrompts(
-                    chat, assistant, source, batch, active, templateNodes?.let { PromptEjs(chat, type, it) },
+                    chat, assistant, source, batch, active, templateNodes?.let { PromptEjs(chat, type, it, resolveEjs) },
                 )
                 operation.validate()
                 source?.track(operation)

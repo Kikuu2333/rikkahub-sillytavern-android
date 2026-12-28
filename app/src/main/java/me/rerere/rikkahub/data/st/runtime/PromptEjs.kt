@@ -14,7 +14,16 @@ import kotlin.uuid.Uuid
 
 /** Owned by one DynamicPrompts operation, including approval pauses. No message bodies,
  * unselected swipes, live documents or mutable storage handles enter QuickJS. */
-internal class PromptEjs(private val chat: String, private val type: String, nodes: List<MessageNode>) {
+internal class PromptEjs(
+    private val chat: String,
+    private val type: String,
+    nodes: List<MessageNode>,
+    private val resolve: (suspend (EjsSnapshot) -> String)? = null,
+) {
+    private val inPlace = type == "continue" || type == "swipe"
+    private val index = nodes.lastIndex - if (inPlace) 1 else 0
+    private val target = nodes.getOrNull(index)?.let { EjsSnapshot(chat, index, it) }
+
     // Retain immutable strings, never the conversation. Plain requests need no JSON parsing.
     private class Floor(node: MessageNode) {
         private val role = node.currentMessage.role
@@ -22,11 +31,11 @@ internal class PromptEjs(private val chat: String, private val type: String, nod
         private val count = node.messages.size
         private val data = node.currentMessage.mvuData
 
-        fun json() = buildJsonObject {
+        fun json(snapshot: String? = data) = buildJsonObject {
             put("role", role.name.lowercase())
             put("swipe", swipe)
             put("count", count)
-            data?.let { put("vars", it.messageVariables()) }
+            snapshot?.let { put("vars", it.messageVariables()) }
         }
     }
 
@@ -84,12 +93,18 @@ internal class PromptEjs(private val chat: String, private val type: String, nod
     }
 
     private suspend fun evaluate(context: Context, texts: List<String>, user: String, character: String): List<String> {
+        // Only the first real host render reaches here. Preserve explicit CAS
+        // conflicts instead of wrapping them as template syntax errors.
+        currentCoroutineContext().ensureActive()
+        val saved = target?.let { resolve?.invoke(it) }
         try {
             currentCoroutineContext().ensureActive()
             val input = buildJsonObject {
                 TavernVariableStore.promptScopes(chat).forEach { (key, value) -> put(key, value) }
-                put("floors", JsonArray(floors.map { it.json() }))
-                put("inPlace", type == "continue" || type == "swipe")
+                put("floors", JsonArray(floors.mapIndexed { i, floor ->
+                    if (i == index && saved != null) floor.json(saved) else floor.json()
+                }))
+                put("inPlace", inPlace)
                 put("generateType", type)
                 put("userName", user)
                 put("charName", character)

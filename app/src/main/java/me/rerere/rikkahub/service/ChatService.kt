@@ -162,6 +162,7 @@ import me.rerere.rikkahub.data.model.localFileUrls
 import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.runtime.DynamicPrompts
+import me.rerere.rikkahub.data.st.runtime.EjsSnapshot
 import me.rerere.rikkahub.data.st.runtime.GenerationHooks
 import me.rerere.rikkahub.data.st.runtime.TavernEvents
 import me.rerere.rikkahub.data.st.runtime.TavernOperation
@@ -1346,6 +1347,7 @@ class ChatService(
                 val continuation = try {
                     DynamicPrompts.start(
                         conversationId.toString(), assistant.id.toString(), events.hooks, "continue",
+                        resolveEjs = ejsResolver(session, conversation.rescueEpoch),
                         templateNodes = if (settings.huadengSettings.enableTavernMode && settings.huadengSettings.enablePromptEjs) {
                             nodes.take(lastAssistantIndex + 1)
                         } else null,
@@ -1684,6 +1686,7 @@ class ChatService(
                 } else {
                     snapshot = DynamicPrompts.start(
                         conversationId.toString(), assistant.id.toString(), events.hooks, generationType.value,
+                        resolveEjs = ejsResolver(session, conversation.rescueEpoch),
                         templateNodes = if (settings.huadengSettings.enableTavernMode && settings.huadengSettings.enablePromptEjs) {
                             val start = messageRange?.start ?: 0
                             conversation.messageNodes.subList(start, start + generationMessages.size)
@@ -3081,6 +3084,17 @@ class ChatService(
         if (deletedFiles.isNotEmpty()) {
             filesManager.deleteChatFiles(deletedFiles)
             Log.w(TAG, "checkFilesDelete: $deletedFiles")
+        }
+    }
+
+    private fun ejsResolver(session: ConversationSession, epoch: Long): suspend (EjsSnapshot) -> String = { target ->
+        val context = currentCoroutineContext()
+        val valid = {
+            sessionManager.get(session.id) === session && context[Job]?.isActive != false &&
+                context[GenerationPermit]?.valid?.invoke() != false
+        }
+        target.resolve(session, epoch, valid) { transform ->
+            commitMessageData(session.id, valid, notify = false, transform = transform)
         }
     }
 

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.st.runtime
 
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -18,6 +19,7 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.rikkahub.service.ConversationSession
 import java.util.UUID
 import kotlin.uuid.Uuid
 
@@ -124,6 +126,76 @@ internal data class MessageChange(
     val deleted: Set<Uuid> = emptySet(),
 )
 
+/** Identity from the generation input, never a live "latest" selector. */
+internal class EjsSnapshot(private val chat: String, private val index: Int, node: MessageNode) {
+    private val nodeId = node.id
+    private val swipe = node.selectIndex
+    private val message = node.currentMessage.id
+    private val revision = node.currentMessage.mvuRevision
+    private val missing = node.currentMessage.mvuData == null
+
+    private fun target(live: Conversation): UIMessage {
+        val row = live.messageNodes.getOrNull(index)
+        check(live.id.toString() == chat && row != null && row.id == nodeId &&
+            row.selectIndex == swipe && row.messages.getOrNull(swipe)?.id == message
+        ) { "EJS 目标楼层或 Swipe 已变化，请重新生成" }
+        return row.currentMessage
+    }
+
+    // Called by commitMessageData under the session monitor. Re-read both the
+    // winner and the inheritance source here, never install a speculative copy.
+    private fun initialize(live: Conversation): MessageChange {
+        val current = target(live)
+        if (current.mvuData != null) return MessageChange(live, emptySet(), false)
+        check(missing && current.mvuRevision == revision && revision < Long.MAX_VALUE) {
+            "EJS 消息变量版本冲突，请重新生成"
+        }
+        val data = (index - 1 downTo 0).firstNotNullOfOrNull { floor ->
+            live.messageNodes[floor].currentMessage.mvuData?.let { raw ->
+                runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            }
+        } ?: JsonObject(emptyMap())
+        val nodes = live.messageNodes.toMutableList()
+        val row = nodes[index]
+        val branches = row.messages.toMutableList()
+        branches[swipe] = current.withMessageVariables(data)
+        nodes[index] = row.copy(messages = branches)
+        return MessageChange(live.copy(messageNodes = nodes), setOf(nodeId), false)
+    }
+
+    suspend fun resolve(
+        session: ConversationSession,
+        epoch: Long,
+        valid: () -> Boolean,
+        commit: (transform: (Conversation) -> MessageChange) -> Boolean,
+    ): String {
+        fun live(): Conversation {
+            val value = session.state.value
+            check(valid() && session.contentTrusted && !session.rescuing && value.historyOwner == session.id &&
+                value.rescueEpoch == epoch && value.id == session.id
+            ) { "EJS 消息快照所属会话已失效" }
+            return value
+        }
+        if (missing) {
+            check(commit { before ->
+                check(live() === before) { "EJS 会话已变化" }
+                initialize(before)
+            }) { "EJS 消息快照提交被拒绝" }
+        }
+        check(withTimeoutOrNull(10_000) { session.messageFlush.awaitSaved(nodeId) } != null) {
+            "EJS 消息快照保存超时"
+        }
+        return synchronized(session) {
+            val current = target(live())
+            check(!session.messageFlush.busy(nodeId)) { "EJS 消息快照正在更新，请重新生成" }
+            checkNotNull(current.mvuData) { "EJS 消息快照未保存" }
+        }
+    }
+}
+
+private fun UIMessage.withMessageVariables(data: JsonObject) =
+    copy(mvuData = data.toString(), mvuRevision = mvuRevision + 1)
+
 /** Validate the entire batch before publishing any changes. Never trust a floor or swipe ordinal alone. */
 internal fun Conversation.patchMessages(
     payload: JsonObject,
@@ -195,8 +267,7 @@ internal fun Conversation.patchMessages(
                 require(position in 0 until length)
                 val message = messages[position]
                 require(message.mvuRevision.toString() == change.getValue("revision").jsonPrimitive.content)
-                val data = change.getValue("value").jsonObject.toString()
-                messages[position] = message.copy(mvuData = data, mvuRevision = message.mvuRevision + 1)
+                messages[position] = message.withMessageVariables(change.getValue("value").jsonObject)
             }
             nodes[index] = node.copy(messages = messages)
             if (nodes[index] != original) changed += original.id
