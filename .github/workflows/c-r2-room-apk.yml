@@ -35,3 +35,245 @@ jobs:
           test "$got" = "$CERT" || { echo "::error::Wrong certificate"; exit 1; }
           keytool -J-Duser.language=en -list -v -keystore "$ks" -alias "$alias" -storepass:env KS_PASS | grep -F 'Entry type: PrivateKeyEntry'
           echo "Verified certificate SHA-256 $got"
+  build:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Verify exact C-R2 tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD:app/src/main)" = 228b630e8fa6445825ccbe9ae9efc1bf481a1632
+          test -z "$(git status --porcelain)"
+          git log -1 --format='%H %s'
+          df -h .
+          free -h
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - uses: ./.github/actions/setup-android-native
+      - name: Install SDK and build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-37.0' 'platforms;android-36.1' 'build-tools;36.0.0'
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          test -x "$tools/apksigner"
+          echo "$tools" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - name: Build Web UI
+        working-directory: web-ui
+        run: |
+          node --version
+          pnpm --version
+          pnpm install --frozen-lockfile
+          pnpm run build
+          test -s ../web/src/main/resources/static/index.html
+      - name: Assemble unsigned Debug with Web UI, CMake and Chaquopy
+        run: |
+          # Disable only AGP's automatic Debug signer. No default key or signing fallback.
+          cat > "$RUNNER_TEMP/unsigned.gradle" <<'GRADLE'
+          beforeProject { p ->
+              if (p.path == ':app') {
+                  p.pluginManager.withPlugin('com.android.application') {
+                      p.androidComponents.finalizeDsl { dsl ->
+                          dsl.buildTypes.getByName('debug').signingConfig = null
+                      }
+                  }
+              }
+          }
+          GRADLE
+          ./gradlew -I "$RUNNER_TEMP/unsigned.gradle" :app:compileDebugKotlin :app:assembleDebug \
+            --no-daemon --max-workers=2 --stacktrace --console=plain -Prikkahub.enableFirebase=false \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            '-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1536m'
+          git diff --exit-code "$SOURCE" -- app/src/main app/schemas
+          test -z "$(git ls-files --others --exclude-standard -- app/src/main app/schemas)"
+          files=(app/build/outputs/apk/debug/*.apk)
+          test "${#files[@]}" = 1
+          test -s "${files[0]}"
+          cp "${files[0]}" "$RUNNER_TEMP/original.apk"
+          if apksigner verify "$RUNNER_TEMP/original.apk" >/dev/null 2>&1; then
+            echo "::error::Unexpected Gradle signature"
+            exit 1
+          fi
+      - name: Validate input and patch only manifest versionCode
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/original.apk"
+          aapt dump badging "$src" > "$RUNNER_TEMP/input.txt"
+          grep -F "package: name='me.rerere.rikkahub.huadeng.debug' versionCode='256' versionName='3.4.0'" "$RUNNER_TEMP/input.txt"
+          mkdir delivery
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          import copy, struct, sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          # Walk ResXMLTree chunks and identify android:versionCode by framework ID.
+          def version_offset(data, expected):
+              def read(fmt, offset):
+                  return struct.unpack_from('<' + fmt, data, offset)
+              assert read('HHI', 0) == (3, 8, len(data))
+              pos, ids = 8, None
+              while pos < len(data):
+                  kind, header, length = read('HHI', pos)
+                  assert 8 <= header <= length and pos + length <= len(data)
+                  if kind == 0x180:
+                      assert ids is None and (length - header) % 4 == 0
+                      ids = read(str((length - header) // 4) + 'I', pos + header)
+                  if kind == 0x102:  # first start element, manifest
+                      assert ids and header == 16
+                      base = pos + header
+                      start, size, count = read('HHH', base + 8)
+                      assert start >= 20 and size == 20 and base + start + size * count <= pos + length
+                      hits = []
+                      for i in range(count):
+                          a = base + start + i * size
+                          ns, key, raw, sz, res, typ, val = read('IIIHBBI', a)
+                          if key < len(ids) and ids[key] == 0x0101021b:
+                              assert ns != 0xffffffff
+                              assert (raw, sz, res, typ, val) == (0xffffffff, 8, 0, 16, expected)
+                              hits.append(a + 16)
+                      offset, = hits
+                      return offset
+                  pos += length
+              raise ValueError("Missing manifest element")
+
+          if not __debug__:
+              raise RuntimeError("Checks require Python assertions")
+          source, destination = sys.argv[1:3]
+          manifest = 'AndroidManifest.xml'
+          with ZipFile(source) as original:
+              names = original.namelist()
+              assert len(names) == len(set(names))
+              before = original.read(manifest)
+              offset = version_offset(before, 256)
+              changed = bytearray(before)
+              struct.pack_into('<I', changed, offset, 260)
+              assert version_offset(changed, 260) == offset
+              assert [i for i, (a, b) in enumerate(zip(before, changed)) if a != b] == [offset]
+              if len(sys.argv) == 4:
+                  assert sys.argv[3] == 'prepare' and original.testzip() is None
+                  with ZipFile(destination, 'w') as out:
+                      for item in original.infolist():
+                          entry = copy.copy(item)
+                          entry.extra = b''
+                          out.writestr(entry, changed if item.filename == manifest else original.read(item))
+              with ZipFile(destination) as apk:
+                  assert sorted(apk.namelist()) == sorted(names) and apk.testzip() is None
+                  for name in names:
+                      assert apk.getinfo(name).compress_type == original.getinfo(name).compress_type, name
+                      assert apk.read(name) == (changed if name == manifest else original.read(name)), name
+                  print(Path(destination).name, 'CRC OK, versionCode 256 -> 260 at', offset,
+                        'all other entries identical:', len(names) - 1)
+                  if len(sys.argv) == 4:
+                      web = Path('web/src/main/resources')
+                      files = [p for p in (web/'static').rglob('*') if p.is_file()]
+                      assert (web/'static/index.html').stat().st_size and any(p.suffix == '.js' for p in files)
+                      for p in files:
+                          assert apk.read(str(p.relative_to(web))) == p.read_bytes(), p
+                      print('Generated web files matched:', len(files))
+                      for asset in ('runtime.js', 'prompt-ejs.js', 'generation-hooks.js', 'mvu/bundle.js'):
+                          name = 'assets/st-runtime/' + asset
+                          assert apk.read(name) == Path('app/src/main', name).read_bytes() != b'', name
+                          print('Matched', name)
+                      assert apk.getinfo('lib/arm64-v8a/libhdguard.so').file_size > 0
+                      assert any(n.startswith('assets/chaquopy/') for n in names)
+                      assert 'lib/arm64-v8a/libpython3.12.so' in names
+                      assert any(b'Lme/rerere/rikkahub/data/st/runtime/EjsSnapshot;' in apk.read(n)
+                                 for n in names if n.startswith('classes') and n.endswith('.dex'))
+                      print('C-R2 EjsSnapshot DEX, hdguard and Chaquopy arm64 libraries verified')
+          PY
+          python "$RUNNER_TEMP/check.py" "$src" "$RUNNER_TEMP/patched.apk" prepare | tee delivery/verification.txt
+          zipalign -P 16 -f 4 "$RUNNER_TEMP/patched.apk" "$RUNNER_TEMP/aligned.apk"
+          python "$RUNNER_TEMP/check.py" "$src" "$RUNNER_TEMP/aligned.apk" | tee -a delivery/verification.txt
+      - name: Recheck the certificate and sign v2 and v3
+        env:
+          KEY_B64: ${{ secrets.MVU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEY_B64"
+          umask 077
+          ks=$(mktemp)
+          trap 'rm -f -- "$ks"' EXIT
+          printf %s "$KEY_B64" | base64 -d > "$ks"
+          unset KEY_B64
+          alias=androiddebugkey
+          export KS_PASS="${alias%debugkey}"
+          got=$(keytool -exportcert -keystore "$ks" -alias "$alias" -storepass:env KS_PASS | sha256sum | cut -d' ' -f1)
+          test "$got" = "$CERT"
+          apksigner sign --ks "$ks" --ks-key-alias "$alias" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out "delivery/$APK" "$RUNNER_TEMP/aligned.apk"
+      - name: Verify signed APK, produce evidence and acceptance checklist
+        working-directory: delivery
+        run: |
+          set -euo pipefail
+          python "$RUNNER_TEMP/check.py" "$RUNNER_TEMP/original.apk" "$APK" | tee -a verification.txt
+          zipalign -c -P 16 4 "$APK"
+          apksigner verify --verbose --print-certs "$APK" | tee signature.txt
+          grep -Fx "Signer #1 certificate SHA-256 digest: $CERT" signature.txt
+          grep -Fx 'Number of signers: 1' signature.txt
+          grep -E '^Verified using v2 scheme .*: true$' signature.txt
+          grep -E '^Verified using v3 scheme .*: true$' signature.txt
+          aapt dump badging "$APK" > badging.txt
+          grep -F "package: name='me.rerere.rikkahub.huadeng.debug' versionCode='260' versionName='3.4.0'" badging.txt | tee -a verification.txt
+          grep -Fx "native-code: 'arm64-v8a'" badging.txt | tee -a verification.txt
+          grep -Fx "sdkVersion:'26'" badging.txt | tee -a verification.txt
+          grep -Fx 'application-debuggable' badging.txt | tee -a verification.txt
+          echo "zipalign -P 16 4 OK, v2/v3 verified, certificate SHA-256 $CERT" | tee -a verification.txt
+          echo "Source $SOURCE workflow $GITHUB_SHA" | tee -a verification.txt
+          sha256sum "$APK" | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat > 构建记录.md <<EOF
+          # HD-4F.2.2C-R2 Room 验收包
+
+          - 源码 review/hd-4f-2-2c-r2，$SOURCE
+          - 构建 $GITHUB_REF_NAME，$GITHUB_SHA
+          - [GitHub Actions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          - 时间 $(date -u +%FT%TZ)
+          - Java 21、Python 3.12、Node 22、pnpm 11、完整 Web UI、CMake 和 Chaquopy，Debug，两个 Gradle worker，Kotlin in-process。
+          - me.rerere.rikkahub.huadeng.debug 3.4.0，minSdk 26，arm64-v8a。
+          - 仅二进制 Manifest 版本码由 256 调整至 260。源码及 BuildConfig 常量仍为 256。安装版本以系统包管理器为准。
+          - v2/v3，签名证书 SHA-256 为 $CERT
+          - APK SHA-256 为 $(cut -d' ' -f1 SHA256SUMS)
+          EOF
+          cat > 真机验收清单.md <<'EOF'
+          # C-R2 Room 冷启动验收
+
+          1. 先核对 SHA256SUMS、signature.txt 和手机上的包名、证书与版本 259。任何不符立即停止。仅覆盖安装，禁止卸载、清除数据或降级。
+          2. 使用系统更新安装或 adb install -r HD-4F.2.2C-R2-room-260.apk。核对系统版本 260 和旧会话、设置、附件。勿重新导入角色或 API。
+          3. 在合成测试会话启用酒馆模式和 EJS 动态提示词。上一层选中分支设 score 为 10，当前层变量为 null。确认首次请求得到 10，等待保存完成。
+          4. 记录目标节点、消息 UUID、选中索引和版本。强停后冷启动，只读核对 Room 中该分支完整快照为 10 且版本仅增加一次。
+          5. 将上一层改为 20，重复重新生成，当前层应仍为 10。切换另一 Swipe 再切回，原分支值及版本不变。
+          6. 核对显式空对象、删除键、无历史、Continue、取消及保存时切换分支。确认预览无写入且冲突时未发送旧值。再次冷启动复查。
+          7. 记录时间和脱敏结果。仅使用只读诊断，勿上传私人会话、API 凭据或原始数据库。
+          EOF
+          cat SHA256SUMS verification.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HD-4F.2.2C-R2-room-260
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            delivery/HD-4F.2.2C-R2-room-260.apk
+            delivery/SHA256SUMS
+            delivery/signature.txt
+            delivery/verification.txt
+            delivery/badging.txt
+            delivery/构建记录.md
+            delivery/真机验收清单.md
