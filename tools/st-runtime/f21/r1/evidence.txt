@@ -1,0 +1,39 @@
+# Synthetic F21-AB-R1 traces. issued = dispatch generation, id = DOM element, reports = [generation, CSS px], accepted = cumulative UI writes (dp).
+# queue.py --before (870a08f41)
+issued 1 {"id":"A","reports":[["1",120]],"runs":0}
+accepted A1=120
+issued 2 {"id":"C","reports":[["2",630]],"runs":0}
+issued 4 {"id":"C","reports":[["4",630]],"runs":0}
+accepted A1=120 B4=630
+# queue.py (R1)
+issued 1 {"id":"A","reports":[["1",120]],"runs":0}
+accepted A1=120
+issued 2 {"id":"A","reports":[],"runs":0}
+issued 4 {"id":"B","reports":[["4",240]],"runs":0}
+accepted A1=120 B4=240
+issued 5 {"id":"A","reports":[["5",120]],"runs":0}
+issued 7 {"id":"A","reports":[["7",120]],"runs":0}
+issued 6 {"id":"A","reports":[],"runs":0}
+accepted A1=120 B4=240 A7=120
+issued 9 {"id":"D","reports":[["9",120]],"runs":0}
+issued 8 {"id":"D","reports":[],"runs":0}
+accepted A1=120 B4=240 A7=120 D9=120
+issued 10 {"id":"B","reports":[["10",240]],"runs":1}
+accepted A1=120 B4=240 A7=120 D9=120
+issued 11 {"id":"B","reports":[["11",240]],"runs":1}
+accepted A1=120 B4=240 A7=120 D9=120 S11=240
+issued 12 {"id":"C","reports":[],"runs":0}
+issued 13 {"id":"C","reports":[["13",630]],"runs":0}
+accepted A1=120 B4=240 A7=120 D9=120 S11=240 C13=630
+issued 14 {"id":"C","reports":[],"runs":0}
+accepted A1=120 B4=240 A7=120 D9=120 S11=240 C13=630
+# width.py --before (870a08f41)
+restore keyWidths=[0, 990, 990] heightsPx=[220, 1834, 1834] nextItemTopPx=[320, 1934, 1934]
+# width.py (R1)
+restore keyWidths=[990, 990, 990] heightsPx=[1834, 1834, 1834] nextItemTopPx=[1934, 1934, 1934]
+width miss heightsPx=[220, 220] cacheSize=1
+density miss heightsPx=[240, 240] cacheSize=1
+viewport miss heightsPx=[220, 220] cacheSize=1
+rotation miss heightsPx=[220, 220] cacheSize=1
+content miss heightsPx=[220, 220] cacheSize=1
+GPU cap heightsPx=[4095, 4095]
