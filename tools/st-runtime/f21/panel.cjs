@@ -176,7 +176,8 @@ async function run(browser) {
     assert.equal(await overlay.evaluate(() => events.filter(e => e.h > 0).length), 1);
 }
 
-(async () => {
+module.exports = { open };
+if (require.main === module) (async () => {
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
     try { await run(browser); } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });
