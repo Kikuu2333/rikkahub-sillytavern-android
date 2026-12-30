@@ -70,6 +70,49 @@ async function test(browser) {
         assert.equal(latest.id, before ? 'C' : 'B');
         assert.deepEqual(await drain(), ['A1=120', before ? 'B4=630' : 'B4=240']);
         if (before) return;
+        assert.deepEqual(stale.reports, []);
+        assert.ok(!delayedB.js.join('').includes(B));
+
+        // A -> B -> A. Execute B after the newer A has committed.
+        await run(await submit('A5', A));
+        const old = await submit('B6', B);
+        assert.ok((await submit('A7', A, 1)).scheduled);
+        assert.equal((await run(await call('timer'))).id, 'A');
+        assert.deepEqual(await run(old), { id: 'A', reports: [], runs: 0 });
+        // A5 was already queued on the Kotlin handler, but belongs to a previous owner.
+        assert.deepEqual(await drain(), ['A1=120', 'B4=240', 'A7=120']);
+
+        // Same height, different source. A pending refresh must not rebind that DOM.
+        const refresh = await submit('A8', A);
+        const D = A.replaceAll('A', 'D');
+        assert.deepEqual(await run(await submit('D9', D)), { id: 'D', reports: [['9',120]], runs: 0 });
+        assert.deepEqual(await run(refresh), { id: 'D', reports: [], runs: 0 });
+        assert.equal((await drain()).at(-1), 'D9=120');
+
+        // Enter and leave script content through loadUrl. In each new document
+        // runtime reads pending before the explicit native mount is delivered.
+        const scripted = B + '<script>window.runs=(window.runs||0)+1</script>';
+        assert.equal((await submit('S10', scripted)).reloads, 1);
+        const first = await boot();
+        assert.equal(await page.evaluate(() => window.runs), 1);
+        assert.deepEqual(await run(first), { id: 'B', reports: [['10',240]], runs: 1 });
+        await page.evaluate(() => { window.saved = document.querySelector('#B'); });
+        await call('park');
+        assert.equal((await drain()).at(-1), 'D9=120');
+        assert.deepEqual(await run(await submit('S11', scripted)),
+            { id: 'B', reports: [['11',240]], runs: 1 });
+        assert.ok(await page.evaluate(() => saved === document.querySelector('#B')));
+        assert.equal((await drain()).at(-1), 'S11=240');
+        const staleScript = await submit('S12', scripted);
+        assert.equal((await submit('C13', C)).reloads, 2);
+        const ready = await boot();
+        assert.deepEqual(await run(staleScript), { id: 'C', reports: [], runs: 0 });
+        assert.deepEqual(await run(ready), { id: 'C', reports: [['13',630]], runs: 0 });
+        assert.equal((await drain()).at(-1), 'C13=630');
+        const disposed = await submit('A14', A);
+        await call('dispose');
+        assert.deepEqual(await run(disposed), { id: 'C', reports: [], runs: 0 });
+        assert.equal((await drain()).at(-1), 'C13=630');
     } finally {
         jvm.stdin.end();
     }

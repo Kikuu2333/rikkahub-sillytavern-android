@@ -81,6 +81,7 @@ async function fixture(browser, rev, config) {
         window.RikkaPanel = {
             getPendingKey: () => cfg.key,
             getPendingHtml: () => cfg.html,
+            getMountHtml: () => cfg.html,
             panelResize(h) {
                 d.sizes.push(h);
                 if (cfg.resize && h > 0) window.resizePanel(h);

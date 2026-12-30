@@ -5571,7 +5571,7 @@ function installPanelMode() {
                     }
                 } catch (_e) { /* noop */ }
                 // 只重挂一次：整棵面板重新执行，让「一次性渲染」的卡脚本拿到变量
-                try { if (lastPanelHtml && window.__rikkaPanelMount) window.__rikkaPanelMount(lastPanelHtml, 'remount'); } catch (_e) { /* noop */ }
+                try { if (lastPanelHtml && lastPanelHtml === window.__rikkaPanelMountedHtml && window.__rikkaPanelMount) window.__rikkaPanelMount(lastPanelHtml, 'remount'); } catch (_e) { /* noop */ }
                 return;
             }
             if (ticks >= 30) {
@@ -5604,15 +5604,15 @@ function installPanelMode() {
             } catch (_e) { /* noop */ }
         }
 
+    let insertion = 0;
     window.__rikkaPanelMount = (html, tag, generation) => {
-        window.__rikkaPanelBindHeight(generation, false);
         const t = tag || 'mount';
         if (t === 'mount' && window.__rikkaPanelMountedHtml === html) {
+            window.__rikkaPanelBindHeight(generation, false);
             report();
             waitPanelResourcesSettled();
             return;
         }
-        window.__rikkaPanelMountedHtml = html;
         try {
             if (!window.__rikkaPanelHtmlDumps) window.__rikkaPanelHtmlDumps = [];
             const dus = window.__rikkaPanelHtmlDumps;
@@ -5623,10 +5623,15 @@ function installPanelMode() {
         } catch (_e) { /* noop */ }
         try {
             root.innerHTML = normalizeHtml(html);
+            // Commit the source and its reporting generation only after insertion.
+            const active = ++insertion;
+            window.__rikkaPanelMountedHtml = html;
+            window.__rikkaPanelBindHeight(generation, false);
             Promise.resolve()
                 .then(() => (/katex|\$\$|\\\(|\\\[/i.test(String(html || '')) ? ensurePanelKatex() : null))
-                .then(() => runScripts(root))
+                .then(() => active === insertion ? runScripts(root) : null)
                 .then(() => {
+                    if (active !== insertion) return;
                     report();
                     setTimeout(report, 120);
                     setTimeout(report, 600);
@@ -5777,8 +5782,10 @@ function installPanelMode() {
     // 这里在全部环境（含 Mvu stub）就绪后补挂，避免“首次挂载静默丢失”。
     if (typeof window.__rikkaPanelPendingHtml === 'string' && window.__rikkaPanelPendingHtml) {
         const pendingHtml = window.__rikkaPanelPendingHtml;
+        const generation = window.__rikkaPanelPendingGeneration;
         window.__rikkaPanelPendingHtml = null;
-        try { window.__rikkaPanelMount(pendingHtml); } catch (_e) { /* noop */ }
+        window.__rikkaPanelPendingGeneration = null;
+        try { window.__rikkaPanelMount(pendingHtml, 'mount', generation); } catch (_e) { /* noop */ }
     } else if (window.RikkaPanel && typeof window.RikkaPanel.getPendingHtml === 'function') {
         try {
             const pendingKey = (typeof window.RikkaPanel.getPendingKey === 'function')

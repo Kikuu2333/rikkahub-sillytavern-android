@@ -76,7 +76,7 @@ internal class PanelMountState {
             coalescedRemountScheduled = false
             runCatching { mainHandler?.removeCallbacks(coalescedRemountRunnable) }
         }
-        if (!isDisposed && pageReady && pendingHtml != null && pendingHtml != mountedHtml) {
+        if (!isDisposed && pageReady && pendingHtml != null && (pendingHtml != mountedHtml || needsDispatch())) {
             lastRemountTimestampMs = clockMsProvider()
             tryMount()
         }
@@ -89,6 +89,7 @@ internal class PanelMountState {
         private set
     var inPlaceRemountCount: Int = 0
         private set
+    // Last dispatch target for scheduling/reload decisions. Only the runtime knows the DOM.
     var mountedHtml by mutableStateOf<String?>(null)
         private set
     var lastError by mutableStateOf<String?>(null)
@@ -120,6 +121,7 @@ internal class PanelMountState {
         lastError = null
         resetResourceSettleState()
         pageLoadRetries = 0
+        request = null
         pageReady = false
         everMounted = false
         mountedHtml = null
@@ -159,7 +161,14 @@ internal class PanelMountState {
     private var heightSink: ((Int) -> Unit)? = null
     var heightGeneration = 0L
         private set
-    private var appliedHeightGeneration = 0L
+    // Publish id and source together. The bridge reads this on a different thread.
+    private data class MountRequest(val id: Long, val html: String, val generation: Long)
+    private var nextRequestId = 0L
+    @Volatile private var request: MountRequest? = null
+
+    fun mountHtml(id: String): String? = request?.takeIf { it.id.toString() == id }?.html
+
+    private fun needsDispatch() = request?.generation != heightGeneration
 
     fun bindHeight(owner: Any, sink: (Int) -> Unit) {
         if (isDisposed) return
@@ -171,6 +180,7 @@ internal class PanelMountState {
     }
 
     fun unbindHeight() {
+        request = null
         heightOwner = null
         heightSink = null
     }
@@ -179,16 +189,40 @@ internal class PanelMountState {
         if (isDisposed || generation != heightGeneration) return false
         if (generation == 0L) return true // Fullscreen has no inline height sink.
         val sink = heightSink ?: return false
-        if (!mounted || mountedHtml != pendingHtml || appliedHeightGeneration != generation) return false
+        if (!mounted || mountedHtml != pendingHtml || needsDispatch()) return false
         sink(raw)
         return true
     }
 
-    // Same DOM after cache take, width change or a coalesced A -> B -> A.
     private fun refreshHeight(wv: WebView) {
-        if (heightSink == null || mountedHtml != pendingHtml || heightGeneration == appliedHeightGeneration) return
-        appliedHeightGeneration = heightGeneration
-        wv.evaluateJavascript("window.__rikkaPanelBindHeight?.('$heightGeneration',true);", null)
+        val html = pendingHtml ?: return
+        if (mountedHtml == html && needsDispatch()) dispatchMount(wv, html, "mount")
+    }
+
+    // Even a height-only refresh must check the committed source. A queued mount
+    // may have been superseded before WebView got to execute it.
+    private fun dispatchMount(wv: WebView, html: String, tag: String) {
+        val current = MountRequest(++nextRequestId, html, heightGeneration)
+        request = current
+        val key = JSONObject.quote(pendingKey ?: "")
+        wv.evaluateJavascript(
+            """
+            (function(){
+                const __h = window.RikkaPanel?.getMountHtml('${current.id}');
+                if (__h == null) return;
+                window.__rikkaPanelMessageKey = $key;
+                if (!window.__rikkaPanelMount) {
+                    window.__rikkaPanelPendingHtml = __h;
+                    window.__rikkaPanelPendingGeneration = '$heightGeneration';
+                } else if (window.__rikkaPanelMountedHtml === __h) {
+                    window.__rikkaPanelBindHeight('$heightGeneration',true);
+                } else {
+                    window.__rikkaPanelMount(__h,'$tag','$heightGeneration');
+                }
+            })();
+            """.trimIndent(),
+            null,
+        )
     }
 
     @Volatile
@@ -263,6 +297,7 @@ internal class PanelMountState {
             return false
         }
         pageLoadRetries++
+        request = null
         pageReady = false
         everMounted = false
         mountedHtml = null
@@ -291,6 +326,7 @@ internal class PanelMountState {
             tryMount()
             return true
         }
+        request = null
         pageReady = false
         everMounted = false
         mountedHtml = null
@@ -308,6 +344,7 @@ internal class PanelMountState {
     fun submit(html: String, foregroundHex: String?, messageKey: String? = null, viewportCssPx: Int = 0) {
         if (isDisposed) return
         val isIdentical = html == pendingHtml && foregroundHex == pendingForeground && messageKey == pendingKey
+        if (html != pendingHtml) request = null
         pendingHtml = html
         pendingHtmlHash = html.hashCode()
         pendingForeground = foregroundHex
@@ -439,7 +476,6 @@ internal class PanelMountState {
             refreshHeight(wv)
             return
         }
-        appliedHeightGeneration = heightGeneration
         if (everMounted) {
             val prevHtml = mountedHtml.orEmpty()
             val hasScript = SCRIPT_TAG_RE.containsMatchIn(html) || SCRIPT_TAG_RE.containsMatchIn(prevHtml)
@@ -460,15 +496,7 @@ internal class PanelMountState {
             inPlaceRemountCount++
             mountedHtml = html
             resetResourceSettleState()
-            val keyQuotedRemount = JSONObject.quote(key ?: "")
-            wv.evaluateJavascript(
-                "try{" +
-                    "window.__rikkaPanelMessageKey=" + keyQuotedRemount + ";" +
-                    "var __h=(window.RikkaPanel&&window.RikkaPanel.getPendingHtml)?String(window.RikkaPanel.getPendingHtml()||''):'';" +
-                    "if(__h&&window.__rikkaPanelMount){window.__rikkaPanelMount(__h,'remount','$heightGeneration');}" +
-                    "}catch(e){console.error('[panel] remount err',e);}",
-                null,
-            )
+            dispatchMount(wv, html, "remount")
             onPanelMount?.invoke()
             return
         }
@@ -479,15 +507,7 @@ internal class PanelMountState {
             "debug",
             "[panel] mount key=" + key + " len=" + html.length + " retries=" + pageLoadRetries,
         )
-        val keyQuoted = JSONObject.quote(key ?: "")
-        wv.evaluateJavascript(
-            "try{" +
-                "window.__rikkaPanelMessageKey=" + keyQuoted + ";" +
-                "var __h=(window.RikkaPanel&&window.RikkaPanel.getPendingHtml)?String(window.RikkaPanel.getPendingHtml()||''):'';" +
-                "if(__h){window.__rikkaPanelMount?window.__rikkaPanelMount(__h,'mount','$heightGeneration'):(window.__rikkaPanelPendingHtml=__h);}" +
-                "}catch(e){console.error('[panel] mount err',e);}",
-            null,
-        )
+        dispatchMount(wv, html, "mount")
         onPanelMount?.invoke()
     }
 }
@@ -560,6 +580,10 @@ internal class PanelBridge(
             onHeight(raw)
         }
     }
+
+    @JavascriptInterface
+    fun getMountHtml(id: String): String? =
+        if (mountState.isDisposed || source == null || source !== mountState.webView) null else mountState.mountHtml(id)
 
     @JavascriptInterface
     fun getPendingHtml(): String = if (mountState.isDisposed) "" else mountState.currentPendingHtml()
