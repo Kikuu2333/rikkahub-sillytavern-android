@@ -1,105 +1,96 @@
-name: Release
-
-# 打 tag 就发 Release：GitHub 自带 GITHUB_TOKEN 够用，不需要任何 PAT。
-# 本地只负责 git push（SSH 密钥），构建与附件上传全部交给 Actions。
+name: Stage F21 262 test attachments
 on:
   push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: '要重新发布的 tag（如 v3.1.2-huadeng）'
-        required: true
+    branches: [test/hd-4f-3-f21-262-delivery]
+    paths: ['.github/workflows/release.yml']
 
+# Keep the existing release permission only on the attachment job.
 permissions:
   contents: write
 
+env:
+  BUILD: 4f67d9c7b596c6f49148b0b486f7784dd0f1a888
+  RUN: '52816037127'
+  ARTIFACT: '18268682334'
+  ARCHIVE_SHA: '50c13a54b360b0934687aa462e8650fe97afd5d1ff642cadc5ebda5de388e44a'
+  APK_SHA: 'bb70dd3dd8dda42ddc70fbeca632b0fd39f6a395fe8ec4d5c88988621c04ac28'
+  APK: HD-4F.3-F21-AB-R1-release-262.apk
+  TAG: test-f21-ab-r1-262
+  RELEASE: '504376033'
 jobs:
-  release:
-    if: github.repository == 'MiaoWuNYA/rikkahub-sillytavern-android'
+  verify:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android' && github.ref == 'refs/heads/test/hd-4f-3-f21-262-delivery'
     runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
-
-      - name: Setup Android native toolchain
-        uses: ./.github/actions/setup-android-native
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Upgrade pip & setuptools
-        run: pip install --upgrade pip setuptools wheel
-
-      # 与 Build APK 完全一致的签名注入：secret 缺失时退回调试密钥，
-      # 但那样签名与正式版不一致，用户无法覆盖安装，故在下面显式告警。
-      - name: Write signing config
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: diagnostics/f21
+      - name: Require successful pinned build and check the exact archived bytes
+        shell: bash
         env:
-          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
-          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -n "$KEY_BASE64" ] && [ -n "$SIGNING_CONFIG" ]; then
-            echo "$KEY_BASE64" | base64 -d > app/app.key
-            echo "$SIGNING_CONFIG" > local.properties
-            echo "SIGNED=release" >> "$GITHUB_ENV"
-          else
-            echo "::warning::未配置 KEY_BASE64 / SIGNING_CONFIG，本次 APK 使用调试密钥签名，无法覆盖安装正式版"
-            cat > local.properties << 'EOF'
-          storeFile=app.key
-          storePassword=android
-          keyAlias=androiddebugkey
-          keyPassword=android
-          EOF
-            echo "SIGNED=debug" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build release APK
-        run: |
-          chmod +x gradlew
-          rm -rf app/build/python/
-          ./gradlew assembleRelease -x :web:buildWebUi --no-build-cache --stacktrace 2>&1 | tee build.log
-          exit ${PIPESTATUS[0]}
-
-      - name: Rename APK
-        run: |
-          set -e
-          V=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
-          echo "versionName=$V"
-          mv app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/rikkahub-plus-${V}-arm64-v8a.apk"
-          ls -lh app/build/outputs/apk/release/
-
-      # 更新日志优先取仓库里对应版本的 RELEASE_NOTES_<version>.md，没有则退回 tag 本身
-      - name: Collect release notes
-        run: |
-          V=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
-          if [ -f "RELEASE_NOTES_${V}.md" ]; then
-            cp "RELEASE_NOTES_${V}.md" release-body.md
-          else
-            echo "华灯 ${V}" > release-body.md
-          fi
-          echo "--- release-body.md ---"; head -5 release-body.md
-
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BUILD"
+          test -z "$(git diff --name-only HEAD^ HEAD -- . ':(exclude).github/workflows/release.yml' ':(exclude)diagnostics/f21/*')"
+          base="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$base/runs/$RUN" | jq -e '.conclusion=="success" and .head_sha==env.BUILD and .head_branch=="test/hd-4f-3-f21-ab-r1-release"'
+          gh api "$base/artifacts/$ARTIFACT" | jq -e '.expired==false and (.workflow_run.id|tostring)==env.RUN and .digest==("sha256:"+env.ARCHIVE_SHA)'
+          gh api "$base/artifacts/$ARTIFACT/zip" > build.zip
+          echo "$ARCHIVE_SHA  build.zip" | sha256sum -c -
+          mkdir out
+          unzip -p build.zip "$APK" > "out/$APK"
+          echo "$APK_SHA  out/$APK" | sha256sum -c -
+          unzip -p build.zip SHA256SUMS | grep -Fx "$APK_SHA  $APK"
+          (cd diagnostics/f21 && sha256sum -c checksums.txt)
+          cp diagnostics/f21/{TEST.md,F21.json,collect.py,diagnostics.zip} out/
+          unzip -p build.zip signer.log | grep -Fx 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774'
+          unzip -p build.zip apk-verification.log | grep -F 'PASS 261 Release to Release static update checks'
+          unzip -p build.zip apk-verification.log | grep -F 'zipalign -c -P 16 4 PASS'
+          unzip -p build.zip apk-badging.log | grep -F "package: name='me.rerere.rikkahub.huadeng.debug' versionCode='262'"
+          unzip -p build.zip apk-badging.log | grep -Fx "native-code: 'arm64-v8a'"
+          unzip -p build.zip 构建记录.md > out/BUILD.md
+          unzip -p build.zip signer.log apk-verification.log source.log apk-badging.log > out/verification.txt
+          (cd out && sha256sum "$APK" TEST.md F21.json collect.py diagnostics.zip BUILD.md verification.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          name: 华灯 ${{ github.ref_name }}
-          body_path: release-body.md
-          draft: false
-          prerelease: false
-          files: app/build/outputs/apk/release/rikkahub-plus-*-arm64-v8a.apk
+          name: verified-262
+          path: out/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
-      - name: Upload build log
-        uses: actions/upload-artifact@v4
-        if: failure()
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          name: release-build-log
-          path: build.log
+          name: verified-262
+          path: out
+      - name: Attach only to the empty 262 draft without overwriting
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          api="repos/$GITHUB_REPOSITORY/releases/$RELEASE"
+          gh api "$api" | jq -e '.draft and .prerelease and .tag_name==env.TAG and .target_commitish==env.BUILD and (.assets|length)==0'
+          for asset in "$APK" TEST.md F21.json collect.py diagnostics.zip BUILD.md verification.txt SHA256SUMS; do
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@$asset" \
+              "https://uploads.github.com/$api/assets?name=$asset" \
+              | jq -e --arg digest "$digest" '.state=="uploaded" and .digest==("sha256:"+$digest)'
+          done
+          gh api "$api" | jq -e '.draft and (.assets|length)==8'
+          gh api "$api/assets" | jq -r '.[] | [.name,.size,.digest] | @tsv'
