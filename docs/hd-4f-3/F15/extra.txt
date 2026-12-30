@@ -1,0 +1,7 @@
+draft for impersonate role=ASSISTANT output=B
+send/sendAs=[U, S] mixed=[B, R]
+same UUID unchanged finish + request + display x3 hits=1
+draft=X{{incvar::hits}} hits=1
+preset bound-off, bound-on, unbound-on, alias-raw-bound-no-folder=[A, AA, AA, AA]
+single capture set/read PASS
+dual rule x3 no write PASS

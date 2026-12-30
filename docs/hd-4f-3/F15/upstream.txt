@@ -1,0 +1,16 @@
+BARE "xA"
+DOLLAR "[$$][$&][A][A]"
+UNKNOWN "LR"
+GREEDY "X"
+SHIELD "L<think>q</think>R"
+macro callback input only ["[{{incvar::injected}}]{{setvar::payload::{{incvar::injected}}}}"]
+ORDER "B"
+P active "AA"
+Q active "A"
+P cleared "A"
+REASON (mock char) "Nova"
+SCOPES ["p1","p2","p3","p6"]
+getRegexedString: Skipping script R because depth -1 is less than minDepth 0
+DEPTH ["B","A"]
+Running regex callback for r
+SLASH "B"

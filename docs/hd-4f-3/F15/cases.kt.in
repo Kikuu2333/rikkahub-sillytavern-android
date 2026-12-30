@@ -1,0 +1,66 @@
+        run {
+            fun script(pat:String, repl:String) = imported(rule()).copy(findRegex=pat, replaceString=repl)
+            fun apply(r:AssistantRegex,s:String="A")=context(Assistant(name="Nova",regexes=listOf(r))).messageRegexes.apply(s,2,RegexStage.PERSIST)
+            fun probe(id:String, v:Any?)=println("F15 $id $v")
+            val presetJson="""{"prompts":[{"name":"P","content":"tag"}],"extensions":{"regex_scripts":[${rule()}]}}"""
+            fun load(current:Settings,json:String)=applyPresetBundleToSettings(current,importPresetBundleFromString(json,"P").getOrThrow())
+            val off=load(Settings(),presetJson).first
+            val folder=off.regexGroups.single()
+            val on=off.copy(regexGroups=listOf(folder.copy(enabled=true)))
+            val actor=Assistant()
+            fun stored(s:Settings)=store(context(actor,s),UIMessage.assistant("A")).toText()
+            val (removed,n)=load(on,presetJson.replace(rule(),""))
+            probe("P1",listOf(stored(off),stored(on),on.modeInjections.first().presetGroup, n,removed.regexGroups.single().regexes.size,stored(removed)))
+            val missingName=presetJson.replace("scriptName","script_name")
+            probe("P2",listOf(parsePresetRegexScripts(missingName,"P").size,load(Settings(),missingName).second))
+            val malformed=presetJson.replace(rule(),rule()+""",{"scriptName":{},"findRegex":"x"}""")
+            probe("P3",listOf(parsePresetRegexScripts(malformed,"P").size,load(Settings(),malformed).second))
+            val multi=script("/A/g","B").copy(trimStrings=listOf("a\nb","c"),extraPlacements=listOf(3,5,6),minDepth=0,maxDepth=0,runOnEdit=true,substituteRegex=2,promptOnly=true,visualOnly=true)
+            val json=multi.toRegexScriptJson()
+            val reread=SillyTavernRegexImporter.parseFromPreset("""{"extensions":{"regex_scripts":[$json]}}""").single()
+            probe("P4",reread.toRegexScriptJson()==json)
+            probe("P5",jsonToAssistantRegex(multi.toTavernRegexJson("preset")).trimStrings)
+            val local=script("/A/g","B")
+            val group=RegexGroup(regexes=listOf(script("/B/g","C")))
+            probe("ORDER",store(context(Assistant(regexes=listOf(local)),Settings(regexGroups=listOf(group))),UIMessage.assistant("A")).toText())
+            val reason=RegexScript(scriptName="think",placement=listOf(6),findRegex="/A/g",replaceString="{{char}}",markdownOnly=true)
+            val thinkScripts=listOf(reason)
+            val thinkCtx=context(Assistant(name="Nova",tavernData=card(Json.encodeToString(reason))))
+            probe("REASON",listOf(RegexScriptEngine.getRegexedString("A",thinkScripts,6,RegexStage.DISPLAY,depth=0),thinkCtx.messageRegexes.apply("A",6,RegexStage.DISPLAY,0)))
+            for ((id,pat,repl,input) in listOf(
+              listOf("BARE","A","x","AA"),listOf("DOLLAR","/(A)/","[$$][$&][$1][{{match}}]","A"),
+              listOf("UNKNOWN","/(?<ok>A)/","L$<missing>R","A"),
+              listOf("SHIELD","/RIKKA/g","X","L<think>q</think>R"),
+              listOf("GREEDY","/`.*`/","X","`u`/`v`"),
+              listOf("CAP","/(.+)/","[$1]{{setvar::payload::$1}}","{{incvar::injected}}"))) {
+                probe(id,runCatching { apply(script(pat,repl),input) }.getOrElse { "THREW "+it.javaClass.simpleName }.replace("\u0000","<NUL>"))
+            }
+            val key=chat.toString()
+            fun get(k:String)=vars.macroGet(key,k)
+            probe("CAPstored",listOf(get("payload"),get("injected")))
+            val effect=script("/A/g","X{{incvar::seen}}")
+            val ctx=context(Assistant(regexes=listOf(effect)))
+            val first=UIMessage.assistant("A")
+            val row=RegexOutputTransformer.onGenerationFinish(ctx,listOf(first)).last()
+            repeat(2){display(ctx,row);request(ctx,listOf(row))}
+            val c=context(ctx.assistant,prev=row)
+            val more=RegexOutputTransformer.onGenerationFinish(c,listOf(row.copy(parts=listOf(UIMessagePart.Text(row.toText()+"A"))))).last()
+            probe("REPLAY",listOf(row.toText(),more.toText(),get("seen")))
+            val rerun=RegexOutputTransformer.onGenerationFinish(ctx,listOf(first)).last()
+            probe("NEWFINISH",listOf(rerun.toText(),get("seen")))
+            val cut=context(Assistant(regexes=listOf(script("/AB/g","K"))))
+            val pre=UIMessage.assistant("A")
+            val merged=pre.copy(parts=listOf(UIMessagePart.Text("AB")))
+            probe("BOUNDARY",listOf(cut.messageRegexes.finishTail(listOf(merged),pre).last().toText(),cut.messageRegexes.finishTail(listOf(merged),null).last().toText()))
+            val side=script("/A/g","{{incvar::partial}}").copy(affectingScope=setOf(AssistantAffectScope.ASSISTANT))
+            val crash=script("/B/g","$<missing>")
+            val failing=context(Assistant(regexes=listOf(side,crash)))
+            repeat(2){probe("PARTIAL",listOf(runCatching { failing.messageRegexes.apply("AB",2,RegexStage.PERSIST) }.exceptionOrNull()?.javaClass?.simpleName,get("partial")))}
+            val depthCtx=context(Assistant(regexes=listOf(local.copy(promptOnly=true,minDepth=0,maxDepth=0))),type=GenerationType.CONTINUE)
+            probe("DEPTH",request(depthCtx,listOf(UIMessage.user("A"),UIMessage.assistant("A"))))
+            val roleRules=listOf(1,2,3,6).map { n -> script("/A/g","p$n").copy(affectingScope=emptySet(),extraPlacements=listOf(n)) }
+            val scoped=context(Assistant(regexes=roleRules)).messageRegexes
+            probe("SCOPES",listOf(1,2,3,6).map { scoped.apply("A",it,RegexStage.PERSIST) })
+            val toggle=Toggle(Settings(assistants=listOf(Assistant(regexes=listOf(local.copy(name="r"), local.copy(name="A"))))))
+            probe("SLASH", listOf(toggle.run("/regex name=r A"),toggle.currentAssistant().regexes.map{it.enabled},toggle.run("/regex-state absent"),toggle.run("/regex-preset P")))
+        }
