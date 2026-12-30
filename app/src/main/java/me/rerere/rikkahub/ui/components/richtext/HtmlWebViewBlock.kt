@@ -22,6 +22,7 @@ import android.widget.FrameLayout
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -84,7 +85,7 @@ private val CARD_MIN_HEIGHT = 80.dp
 
 /**
  * 卡片的渲染宿主：一张常驻 panel.html 的 WebView + 面板状态机。
- * 卡片 HTML 只经 RikkaPanel.getPendingHtml() 交给运行时，从不拼进 evaluateJavascript。
+ * 卡片 HTML 只经 RikkaPanel 传递。启动时用 getPendingHtml()，挂载命令用 getMountHtml(id)。
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -105,7 +106,12 @@ fun HtmlWebViewBlock(
     }
     var reload by remember(session, messageKey) { mutableIntStateOf(0) }
     key(session, messageKey, reload) {
-        BoundPanel(session, html, modifier, onCollapse, panelTitleOverride, messageKey) { reload++ }
+        // Resolve the actual fillMaxWidth slot before the first height-cache lookup.
+        // Waiting for onSizeChanged alone would briefly shrink a restored LazyColumn item.
+        BoxWithConstraints(modifier.fillMaxWidth()) {
+            val availableWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth else 0
+            BoundPanel(session, html, availableWidthPx, onCollapse, panelTitleOverride, messageKey) { reload++ }
+        }
     }
 }
 
@@ -113,7 +119,7 @@ fun HtmlWebViewBlock(
 private fun BoundPanel(
     session: PanelSession,
     html: String,
-    modifier: Modifier,
+    availableWidthPx: Int,
     onCollapse: (() -> Unit)?,
     panelTitleOverride: String?,
     messageKey: String,
@@ -142,7 +148,8 @@ private fun BoundPanel(
     val mountState = remember(panelKey) {
         DetachedPanelWebViewCache.getMountState(lease.key) ?: PanelMountState()
     }
-    var widthPx by remember(lease) { mutableIntStateOf(0) }
+    // Keep the measured-width fallback for unbounded parents.
+    var widthPx by remember(lease, availableWidthPx) { mutableIntStateOf(availableWidthPx) }
     val contentHash = remember(htmlHash, widthPx, density, screenHeightDp) {
         PanelHeightKey(htmlHash, widthPx, density, screenHeightDp)
     }
@@ -224,7 +231,7 @@ private fun BoundPanel(
 
     var showFullscreen by remember { mutableStateOf(false) }
 
-    Column(modifier = modifier.fillMaxWidth()) {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()

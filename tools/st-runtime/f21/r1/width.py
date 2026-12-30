@@ -30,6 +30,11 @@ probe = probe.replace('// LAZY', part(env['lazy'], 'val childConstraints =', 'ov
 measure, = env['read']('foundation/foundation', '5b58cea5db2583142e4b4b39dce10cbd75722bd06ab35161f06f987be90a53f1',
                        'LazyListMeasure')
 probe = probe.replace('// POSITION', 'var ' + part(measure, 'currentMainAxis = itemsScrollOffset\n        items.fastForEach', 'extraItemsAfter.fastForEach'))
+if not before:
+    assert 'BoxWithConstraints(modifier.fillMaxWidth()) {' in ui
+    assert 'BoundPanel(session, html, availableWidthPx,' in ui
+    assert 'Column(modifier = Modifier.fillMaxWidth()) {' in ui
+    probe = probe.replace('// CONSTRAINTS', part(ui, 'val availableWidthPx =', '\n'))
 probe = probe.replace('// STATE', part(ui, 'var widthPx by', 'val heightOwner ='))
 probe = probe.replace('// HEIGHT', part(ui, 'if (heightDp > 0) Modifier', '\n                )'))
 probe = probe.replace('// SIZE', part(ui, 'heightOwner.box = it', '\n                }'))

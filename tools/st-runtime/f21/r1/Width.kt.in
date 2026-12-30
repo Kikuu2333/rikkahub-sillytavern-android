@@ -32,6 +32,7 @@ private class Composition(val html:String, val density:Float, val screenHeightDp
         // LAZY
         check(!childConstraints.hasBoundedHeight)
         return fill(Measurable(false) { constraints ->
+            // CONSTRAINTS
             // STATE
             layoutKey=contentHash
             val selected =
@@ -86,4 +87,29 @@ fun main() {
     check(next==if(BEFORE) listOf(320,1934,1934) else listOf(1934,1934,1934))
     check(heights==if(BEFORE) listOf(220,1834,1834) else listOf(1834,1834,1834))
     check(widths==if(BEFORE) listOf(0,990,990) else listOf(990,990,990))
+    if(BEFORE) return
+
+    // Change parent constraints in place and return. A remembered raw width
+    // from the prior frame cannot authorize the old height.
+    check(restored.measure(820)==220 && restored.layoutKey!!.widthPx==820)
+    check(restored.measure(990)==1834)
+    for((name,host,px) in listOf(
+        Triple("width",Composition("A",2.75f,873),820),
+        Triple("density",Composition("A",3f,873),990),
+        Triple("viewport",Composition("A",2.75f,400),990),
+        Triple("rotation",Composition("A",2.75f,360),2401),
+        Triple("content",Composition("B",2.75f,873),990)
+    )) {
+        val seq=List(2){host.measure(px)}
+        check(seq.all { it==(80*host.density).roundToInt() })
+        check(cache.get("session#item",host.layoutKey!!)==0 && cache.size()==1)
+        println("$name miss heightsPx=$seq cacheSize=${cache.size()}")
+    }
+    val capped=computePanelHeightConstraint(9000,3f)
+    check(capped.second && capped.first==1365)
+    cache.put("session#item",key.copy(density=3f),capped.first)
+    val tall=Composition("A",3f,873)
+    val capSeq=List(2){tall.measure(990)}
+    check(capSeq==listOf(4095,4095))
+    println("GPU cap heightsPx=$capSeq")
 }
