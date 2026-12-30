@@ -51,6 +51,10 @@ async function fixture(browser, rev, config) {
         window.RikkaBridge = {
             getActiveConversationId: () => d.chat,
             getRuntimeGeneration: () => cfg.host ? String(d.gen) : '',
+            // A mounted panel has a live document key, distinct from the host generation.
+            panelVariableKey: () => cfg.host ? "" : cfg.key,
+            variableRequest: (key, type, edit) => key === cfg.key && !edit
+                ? JSON.stringify({ version: String(d.gen), values: {} }) : "",
             getCharacterJson: () => '{"name":"Assistant"}',
             getChatJson: () => JSON.stringify([row()]),
             getMessageVariablesJson: () => JSON.stringify([row().variables]),
