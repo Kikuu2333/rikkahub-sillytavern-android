@@ -13,6 +13,8 @@ private val cache = DetachedPanelWebViewCache
 private fun chat(id: String, mode: String = "COMPAT") = PanelRoute(id, "assistant", mode)
 private var binding = me.rerere.rikkahub.data.st.runtime.RuntimeBinding()
 private var isMvuActive = false
+// The production binding clears the host button list when switching conversations.
+private val scriptButtonsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<Any>>(emptyList())
 private fun bindEventInbox(owner: me.rerere.rikkahub.data.st.runtime.RuntimeBinding) {
     TavernRuntimeManager.panelLogGeneration = owner.generation
 }

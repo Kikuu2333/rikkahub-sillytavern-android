@@ -1,0 +1,111 @@
+    val a = Host("node#swipe", "<div>A</div>")
+    val bridge = a.container.bridge
+    fun Host.send(h: Int) = container.bridge.panelResizeFor(heightOwner.generation.toString(), h)
+    a.send(120)
+    Handler.drain()
+    check(a.heightDp == 120)
+    a.send(931)
+    a.trace("queued raw=931")
+    a.release(true)
+    check(a.container.view.js.any { "__rikkaPanelMount(__h,'mount','1')" in it })
+    val b = Host(a.panelKey, "<div>B</div>")
+    check(a.container === b.container)
+    Handler.drain()
+    a.trace("late A rejected")
+    check(a.heightDp == 120 && b.heightDp == 0)
+    a.send(777) // Old JS arrives AFTER take.
+    bridge.panelResize(999) // Untagged report from startup.
+    Handler.drain()
+    check(b.heightDp == 0 && a.heightDp == 120)
+    check(b.container.view.js.any { "__rikkaPanelMount(__h,'remount','2')" in it })
+    b.send(2400)
+    Handler.drain()
+    b.trace("resumed raw=2400")
+    check(b.heightDp == 1365 && b.heightOwner.reportedDp == 2400 && b.heightOwner.capped)
+    check(PanelHeightCache.get(a.lease.key, a.contentHash) == 120)
+    b.release(true)
+    b.send(888)
+    Handler.drain()
+    val again = Host(a.panelKey, a.html)
+    check(again.heightDp == 120)
+    again.send(90)
+    Handler.drain()
+    check(again.heightDp == 90 && b.heightDp == 1365)
+    again.release(true)
+    val wide = Host(a.panelKey, a.html, widthPx = 1440)
+    check(wide.heightDp == 0 && wide.container === a.container)
+    again.send(800)
+    wide.send(2400)
+    Handler.drain()
+    check(wide.heightDp == 1365)
+    wide.release(true)
+    val dense = Host(a.panelKey, a.html, 4f, 1440)
+    check(dense.heightDp == 0)
+    dense.send(2400)
+    Handler.drain()
+    check(dense.heightDp == 1024)
+    val view = dense.container.view
+    val count = view.js.size
+    repeat(12) { dense.update() }
+    check(view.js.size == count)
+    dense.release(true)
+    val same = Host(a.panelKey, a.html, 4f, 1440)
+    check(same.heightDp == 1024 && same.container === dense.container)
+    check(view.js.count { it.contains("__rikkaPanelBindHeight") } >= 3)
+    same.send(64)
+    Handler.drain()
+    check(same.heightDp == 64 && !same.heightOwner.capped)
+    same.release(false)
+    same.send(900)
+    Handler.drain()
+    check(same.heightDp == 64 && same.mountState.isDisposed)
+
+    val independent = Host("node#swipe#1", a.html)
+    independent.send(700)
+    var prev: Host? = null
+    repeat(10) { i ->
+        val next = Host("node#swipe${i % 2}", "<div>$i</div>")
+        prev?.send(5000)
+        next.send(100 + i)
+        Handler.drain()
+        check(next.heightDp == 100 + i && independent.heightDp == 700)
+        if (i > 0) check(prev!!.heightDp == 99 + i)
+        next.send(1200)
+        next.release(true)
+        prev = next
+    }
+    cache.clearAll()
+    Handler.drain()
+    check(prev!!.mountState.isDisposed && prev!!.heightDp == 109)
+
+    // Same lease, new content before delivery. Coalescing must not grant the pending DOM a height.
+    val streaming = Host("live", "<div>first</div>")
+    val pending = streaming.mountState
+    val results = mutableListOf<Int>()
+    fun change(name: String) {
+        pending.bindHeight(Any()) { results.add(it) }
+        pending.submit("<div>$name</div>", "#ffffff", streaming.panelKey, 800)
+    }
+    change("second")
+    val liveBridge = streaming.container.bridge
+    liveBridge.panelResizeFor(pending.heightGeneration.toString(), 300)
+    change("third")
+    check(pending.hasPendingCoalescedRemount)
+    liveBridge.panelResizeFor(pending.heightGeneration.toString(), 500)
+    Handler.drain()
+    check(results.isEmpty())
+    pending.flushPendingRemount()
+    liveBridge.panelResizeFor(pending.heightGeneration.toString(), 700)
+    Handler.drain()
+    check(results == listOf(700))
+    streaming.release(false)
+
+    // A pending main-thread delivery cannot follow a replaced WebView, even with a valid token.
+    val state = independent.mountState
+    state.attach(WebView())
+    state.bindHeight(Any()) { error("old bridge wrote $it") }
+    state.onPageReady()
+    independent.container.bridge.panelResizeFor(state.heightGeneration.toString(), 666)
+    Handler.drain()
+    independent.release(false)
+    println("restore, width, density, collapse, multi-panel, Swipe, disposal and replaced source OK")

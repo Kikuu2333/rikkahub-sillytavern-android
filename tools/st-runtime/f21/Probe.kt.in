@@ -8,12 +8,15 @@ import android.widget.FrameLayout
 import org.json.JSONObject
 
 private const val TAG = "fixture"
-private const val before = BASELINE
 private val cache = DetachedPanelWebViewCache
 private val session = PanelSession(21)
 private var tick = 0
 
-private class PanelGeometry(var requestedDp: Int = 0)
+private class PanelGeometry(var requestedDp: Int = 0) {
+    var reportedDp = 0
+    var capped = false
+    var generation = 0L
+}
 private class Container(val view: WebView = WebView()) : FrameLayout(view) {
     lateinit var bridge: PanelBridge
     fun event(name: String) {}
@@ -21,13 +24,15 @@ private class Container(val view: WebView = WebView()) : FrameLayout(view) {
     fun observeHeight(raw: Int) {}
 }
 
-private class Host(val panelKey: String, val html: String, val density: Float = 3f) {
+private class Host(val panelKey: String, val html: String, val density: Float = 3f, val widthPx: Int = 1080) {
     val lease = PanelLease(session, panelKey).also { it.enqueue("synthetic") }
     val mountState = cache.getMountState(lease.key) ?: PanelMountState()
     val panelTitle = "fixture"
     val foregroundHex = "#ffffff"
     val screenHeightDp = 800
-    val contentHash = html.hashCode()
+    val htmlHash = html.hashCode()
+    val contentHash = LAYOUT
+    var reservedDp = 0
     var heightDp = PanelHeightCache.get(lease.key, contentHash)
     val heightOwner = PanelGeometry(heightDp)
     var stage: PanelLoadStage = PanelLoadStage.WaitingHost(panelTitle)
@@ -38,6 +43,7 @@ private class Host(val panelKey: String, val html: String, val density: Float = 
         val container = Container()
         val onHeight = applyHeight
         fun addJavascriptInterface(bridge: PanelBridge, key: String) { container.bridge = bridge }
+        mountState.attach(container.view)
         with(container.view) {
             // CREATE
         }
@@ -47,14 +53,19 @@ private class Host(val panelKey: String, val html: String, val density: Float = 
     init {
         mountState.attach(container.view)
         session.track(mountState)
-        // UPDATE
-        mountState.onPageReady()
+        val first = !mountState.mounted
+        update()
+        if (first) mountState.onPageReady() else mountState.flushPendingRemount()
         trace("mounted")
+    }
+
+    fun update() {
+        // UPDATE
     }
 
     fun trace(event: String) {
         println("t=${++tick} g=${session.generation} key=$panelKey owner=${System.identityHashCode(lease)} " +
-            "web=${System.identityHashCode(container.view)} $event target=$heightDp cache=${PanelHeightCache.get(lease.key, contentHash)}")
+            "web=${System.identityHashCode(container.view)} gen=${heightOwner.generation} $event target=$heightDp cache=${PanelHeightCache.get(lease.key, contentHash)}")
     }
 
     fun release(park: Boolean) {
@@ -74,30 +85,5 @@ fun main(args: Array<String>) {
         return
     }
     TavernPanelLoadScheduler.hostReadyProvider = { true }
-    val a = Host("node#swipe", "<div>A</div>")
-    val bridge = a.container.bridge
-    bridge.panelResize(120)
-    Handler.drain()
-    check(a.heightDp == 120)
-    bridge.panelResize(931)
-    a.trace("queued raw=931")
-    a.release(true)
-    val b = Host(a.panelKey, "<div>B</div>")
-    check(a.container === b.container)
-    Handler.drain()
-    a.trace("late A delivered")
-    check(b.heightDp == 0)
-    bridge.panelResize(2400)
-    Handler.drain()
-    a.trace("after B raw=2400")
-    b.trace("resumed raw=2400")
-    check(a.heightDp == 1365 && b.heightDp == 0)
-    b.release(true)
-    val again = Host(a.panelKey, a.html, 4f)
-    again.trace("resumed density=4 cap=${gpuSafeMaxPanelHeightDp(4f)}")
-    check(again.heightDp > gpuSafeMaxPanelHeightDp(4f))
-    again.release(false)
-    bridge.panelResize(333)
-    Handler.drain()
-    check(a.heightDp == 1365)
+    // SCENARIOS
 }

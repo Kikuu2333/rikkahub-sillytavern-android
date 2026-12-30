@@ -37,9 +37,11 @@ assert "DetachedPanelWebViewCache.takeContainer(resourceKey)" in ui
 assert "Modifier.matchParentSize()" in ui
 probe = (here / "Probe.kt.in").read_text().replace("// APPLY", part("val applyHeight:", "val reloadPanel:"))
 probe = probe.replace("// CREATE", part("var firstHeight = true", 'addJavascriptInterface(tavernBridge'))
-probe = probe.replace("// RELEASE", part("container.stopSampling()", "},\n                        // LazyColumn"))
-probe = probe.replace("// UPDATE", part("mountState.submit(", "container.observeOwner("))
-probe = probe.replace("BASELINE", str(before).lower())
+probe = probe.replace("// RELEASE", part("container.stopSampling()" if before else "mountState.unbindHeight()", "},\n                        // LazyColumn"))
+probe = probe.replace("// UPDATE", part("mountState.submit(" if before else "mountState.bindHeight(", "container.observeOwner("))
+layout = "htmlHash" if before else part("PanelHeightKey(", "\n")
+probe = probe.replace("LAYOUT", layout)
+probe = probe.replace("// SCENARIOS", (here / ("Before.kt.in" if before else "After.kt.in")).read_text())
 tests = Path("app/src/test/java/me/rerere/rikkahub/ui")
 suites = ["CardHeightMath", "CardScrollRange", "PanelHeightCache", "PanelMountState", "HtmlCardCss",
           "HtmlCardDetection", "CardNoLangFence", "components.richtext.MixedContentSplitter"]
@@ -52,7 +54,7 @@ with tempfile.TemporaryDirectory() as work:
         (tmp / (name + ".kt")).write_text(read(name))
     (tmp / "Probe.kt").write_text(probe)
     jar = str(tmp / "probe.jar")
-    sp.run(["java", "-cp", cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib",
+    sp.run(["java", "-XX:TieredStopAtLevel=1", "-cp", cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib",
             "-no-reflect", "-nowarn", "-cp", cp, "-d", jar, tmp,
             *(tests / (s.replace(".", "/") + "Test.kt") for s in suites)], check=True)
     java = ["java", "-cp", jar + os.pathsep + cp]

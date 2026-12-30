@@ -101,6 +101,17 @@ async function run(browser) {
         scrollTo(0, document.documentElement.scrollHeight);
         return document.querySelector('#end').getBoundingClientRect().bottom <= innerHeight;
     }), true);
+    // Fullscreen uses an independent document and the window height, not the inline allocation.
+    const fullscreen = await open(browser, 'single#fullscreen', long);
+    await fullscreen.setViewportSize({ width: 360, height: 800 });
+    const full = await fullscreen.evaluate(() => metrics());
+    assert.equal(full.client, 800);
+    assert.equal(full.scroll, 3360);
+    assert.equal(full.y, 0);
+    await swipe(fullscreen, false);
+    await fullscreen.close();
+    assert.equal(await page.evaluate(() => document.documentElement.clientHeight), m.client);
+    console.log('independent fullscreen viewport', full.client);
     await swipe(page, true);
     await page.close();
     const clipped = await open(browser, 'clipped', '<div style="height:100px;overflow:hidden">' + long + '</div>');
@@ -111,6 +122,21 @@ async function run(browser) {
         await short.locator('#box').evaluate((el, n) => { el.style.height = n + 'px'; }, h);
         await check(short, 'dynamic', h);
     }
+    if (rev === 'worktree') {
+        const tagged = await short.evaluate(() => {
+            const accepted = [];
+            RikkaPanel.panelResizeFor = (token, h) => accepted.push([token, h]);
+            const html = window.__rikkaPanelMountedHtml;
+            const el = document.querySelector('#box');
+            window.__rikkaPanelMount(html, 'mount', '1');
+            window.__rikkaPanelBindHeight('2', true);
+            window.__rikkaPanelBindHeight('2', true);
+            window.__rikkaPanelReport();
+            return { accepted, same: document.querySelector('#box') === el };
+        });
+        assert.deepEqual(tagged, { accepted: [['1', 72], ['2', 72]], same: true });
+        console.log('same DOM, one unchanged-height replay per generation', tagged);
+    }
     const wrap = await open(browser, 'wrap', '<div style="font:16px/20px monospace">' + 'abc '.repeat(80) + '</div>');
     const old = await wrap.evaluate(() => metrics().root);
     await wrap.setViewportSize({ width: 210, height: 80 });
@@ -119,23 +145,33 @@ async function run(browser) {
     assert.equal(await short.evaluate(() => events.at(-1).h), 72);
     await wrap.close();
     const late = await open(browser, 'late', '<style>@font-face{font-family:fixture;src:url(./vendor/katex/fonts/KaTeX_Main-Regular.woff2)}</style>' +
-        '<div style="font:18px/24px fixture">font</div><img style="display:block" src="./late.svg">');
+        '<div style="height:24px;font:18px/24px fixture">font</div>');
     await late.waitForFunction(() => Array.from(document.fonts).some(f => f.status === 'loaded'));
+    await late.waitForFunction(() => events.at(-1).h === 24);
+    await late.evaluate(() => {
+        const img = new Image();
+        img.style.display = 'block';
+        img.src = './late.svg';
+        document.querySelector('#rikka-panel-root').appendChild(img);
+    });
     const loaded = await check(late, 'late', 357);
     assert.ok(loaded.events.some(e => e.h === 24));
     await late.close();
     const overlay = await open(browser, 'overlay', '<div style="min-height:100vh">vh</div>' +
         '<div style="position:fixed;top:0;height:150px">fixed</div><div style="position:absolute;top:40px">abs</div>');
     await check(overlay, 'vh', 800);
-    const interactive = await open(browser, 'dialog', box(88) +
+    const interactive = await open(browser, 'dialog', box(330) +
         '<button onclick="document.querySelector(\'dialog\').showModal()">open</button>' +
         '<dialog style="height:200px"><input><button onclick="this.parentNode.close()">close</button></dialog>');
+    const initial = await interactive.evaluate(() => events.at(-1).h);
+    await interactive.setViewportSize({ width: 360, height: constraint(initial).dp });
     await interactive.getByText('open').tap();
     await interactive.locator('input').fill('ok');
     assert.equal(await interactive.locator('input').inputValue(), 'ok');
     await interactive.waitForFunction(() => events.at(-1).h >= 560);
+    await interactive.setViewportSize({ width: 360, height: 560 });
     await interactive.getByText('close').tap();
-    await interactive.waitForFunction(() => events.at(-1).h < 560);
+    await interactive.waitForFunction(h => events.at(-1).h === h, initial);
     console.log('dialog', await interactive.evaluate(() => metrics()));
     assert.equal(await overlay.evaluate(() => events.filter(e => e.h > 0).length), 1);
 }
