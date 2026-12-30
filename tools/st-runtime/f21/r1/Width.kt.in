@@ -1,0 +1,89 @@
+
+private class Cell(var value:Int) {
+    operator fun getValue(a:Any?, p:kotlin.reflect.KProperty<*>) = value
+    operator fun setValue(a:Any?, p:kotlin.reflect.KProperty<*>, v:Int) { value=v }
+}
+private fun mutableIntStateOf(n:Int) = Cell(n)
+private val Int.dp get() = this
+private const val CARD_MIN_HEIGHT = 80
+private object Modifier {
+    fun height(dp:Int) = dp
+    fun heightIn(min:Int) = -min
+}
+
+private class Composition(val html:String, val density:Float, val screenHeightDp:Int) {
+    private val lease = object { val key="session#item" }
+    private val memory = mutableMapOf<Int,Pair<List<Any>,Any>>()
+    private var slot=0
+    @Suppress("UNCHECKED_CAST")
+    private fun <T:Any> remember(vararg keys:Any, init:()->T):T {
+        val i=slot++
+        if(memory[i]?.first!=keys.toList()) memory[i]=keys.toList() to init()
+        return memory.getValue(i).second as T
+    }
+    private val mountState=object { val mounted=true }
+    private val heightOwner=object { var box:Placeable?=null }
+    private val htmlHash=html.hashCode()
+    var layoutKey:PanelHeightKey?=null
+    fun measure(parentWidth:Int):Int {
+        slot=0
+        val constraints=Constraints.fixed(parentWidth,2401)
+        val isVertical=true
+        // LAZY
+        check(!childConstraints.hasBoundedHeight)
+        return fill(Measurable(false) { constraints ->
+            // STATE
+            layoutKey=contentHash
+            val selected =
+                // HEIGHT
+            val px=(kotlin.math.abs(selected)*density).roundToInt()
+            val outer=constraints.copy(minHeight=px,maxHeight=if(selected>0) px else constraints.maxHeight)
+            var spec=-1
+            val items=mutableListOf(Measurable(true) {
+                spec=obtainMeasureSpec(it.minHeight,it.maxHeight,LayoutParams.MATCH_PARENT)
+                Placeable(it.maxWidth,spec)
+            })
+            // The small pending indicator fits inside the minimum.
+            if(heightDp==0) items.add(Measurable(false){Placeable(55,55)})
+            val it=box(items,outer)
+            check(spec==it.height)
+            // SIZE
+            it
+        },childConstraints).height
+    }
+}
+
+// LazyColumn, no spare space. The previous row anchors the list at offset -50px.
+private class Row(val mainAxisSizeWithSpacings:Int) {
+    var top=0
+    fun position(offset:Int, width:Int, height:Int) { top=offset }
+}
+private fun List<Row>.fastForEach(action:(Row)->Unit) = forEach(action)
+private fun followingTop(panel:Int):Int {
+    val items=listOf(Row(150),Row(panel),Row(2401))
+    val itemsScrollOffset=-50
+    val layoutWidth=990
+    val layoutHeight=2401
+    val positionedItems=mutableListOf<Row>()
+    // POSITION
+    check(items.first().top==-50)
+    return items.last().top
+}
+
+fun main() {
+    val cache=PanelHeightCache
+    val warm=Composition("A",2.75f,873)
+    repeat(2) { warm.measure(990) }
+    val key=warm.layoutKey!!
+    check(key==PanelHeightKey("A".hashCode(),990,2.75f,873))
+    cache.put("session#item",key,computePanelHeightConstraint(667,2.75f).first)
+    // Fresh remember slots, same session and cache. No bridge callback during restore.
+    val restored=Composition("A",2.75f,873)
+    val widths=mutableListOf<Int>()
+    val heights=List(3) { restored.measure(990).also { widths.add(restored.layoutKey!!.widthPx) } }
+    val next=heights.map(::followingTop)
+    println("restore keyWidths=$widths heightsPx=$heights nextItemTopPx=$next")
+    check(next==if(BEFORE) listOf(320,1934,1934) else listOf(1934,1934,1934))
+    check(heights==if(BEFORE) listOf(220,1834,1834) else listOf(1834,1834,1834))
+    check(widths==if(BEFORE) listOf(0,990,990) else listOf(990,990,990))
+}
