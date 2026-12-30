@@ -171,31 +171,41 @@ internal object DetachedPanelWebViewCache {
     }
 }
 
-/** 面板高度缓存：key = messageKey#contentHash，最多 64 条。 */
+/** Only cache the allocation for a measured layout. Never retain the HTML or the view. */
+internal data class PanelHeightKey(
+    val htmlHash: Int,
+    val widthPx: Int,
+    val density: Float,
+    val viewportDp: Int,
+)
+
+/** At most 64 allocations across all sessions, messages and layout configurations. */
 internal object PanelHeightCache {
     const val MAX_ENTRIES = 64
 
     private val lock = Any()
-    private val entries = object : LinkedHashMap<String, Int>(MAX_ENTRIES, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean =
+    private data class Entry(val key: String, val layout: PanelHeightKey)
+    private val entries = object : LinkedHashMap<Entry, Int>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Entry, Int>?): Boolean =
             size > MAX_ENTRIES
     }
 
-    private fun compositeKey(key: String, contentHash: Int): String = "$key#$contentHash"
-
-    fun get(key: String, contentHash: Int = 0): Int = synchronized(lock) {
-        entries[compositeKey(key, contentHash)] ?: 0
+    fun get(key: String, layout: PanelHeightKey): Int = synchronized(lock) {
+        entries[Entry(key, layout)] ?: 0
     }
 
-    fun put(key: String, contentHash: Int, height: Int) {
+    fun put(key: String, layout: PanelHeightKey, height: Int) {
         if (height <= 0) return
-        synchronized(lock) { entries[compositeKey(key, contentHash)] = height }
+        synchronized(lock) { entries[Entry(key, layout)] = height }
     }
+
+    fun get(key: String, contentHash: Int = 0): Int = get(key, PanelHeightKey(contentHash, 0, 0f, 0))
+
+    fun put(key: String, contentHash: Int, height: Int) =
+        put(key, PanelHeightKey(contentHash, 0, 0f, 0), height)
 
     fun invalidateForMessage(key: String) {
-        synchronized(lock) {
-            entries.keys.removeAll { it == key || it.startsWith("$key#") }
-        }
+        synchronized(lock) { entries.keys.removeAll { it.key == key } }
     }
 
     fun size(): Int = synchronized(lock) { entries.size }

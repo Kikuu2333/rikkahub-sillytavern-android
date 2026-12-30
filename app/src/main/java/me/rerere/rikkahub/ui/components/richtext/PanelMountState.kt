@@ -116,6 +116,7 @@ internal class PanelMountState {
             runCatching { mainHandler?.removeCallbacks(coalescedRemountRunnable) }
         }
         val wv = webView ?: return
+        if (heightSink != null) heightGeneration++
         lastError = null
         resetResourceSettleState()
         pageLoadRetries = 0
@@ -152,6 +153,44 @@ internal class PanelMountState {
 
     private var desiredInternalScroll: Boolean = false
 
+    // Main-thread only. A cached bridge outlives the composition that created it.
+    // Carry the generation from the DOM, not from when its bridge call reaches the UI queue.
+    private var heightOwner: Any? = null
+    private var heightSink: ((Int) -> Unit)? = null
+    var heightGeneration = 0L
+        private set
+    private var appliedHeightGeneration = 0L
+
+    fun bindHeight(owner: Any, sink: (Int) -> Unit) {
+        if (isDisposed) return
+        if (heightOwner !== owner) {
+            heightOwner = owner
+            heightGeneration++
+        }
+        heightSink = sink
+    }
+
+    fun unbindHeight() {
+        heightOwner = null
+        heightSink = null
+    }
+
+    fun deliverHeight(generation: Long, raw: Int): Boolean {
+        if (isDisposed || generation != heightGeneration) return false
+        if (generation == 0L) return true // Fullscreen has no inline height sink.
+        val sink = heightSink ?: return false
+        if (!mounted || mountedHtml != pendingHtml || appliedHeightGeneration != generation) return false
+        sink(raw)
+        return true
+    }
+
+    // Same DOM after cache take, width change or a coalesced A -> B -> A.
+    private fun refreshHeight(wv: WebView) {
+        if (heightSink == null || mountedHtml != pendingHtml || heightGeneration == appliedHeightGeneration) return
+        appliedHeightGeneration = heightGeneration
+        wv.evaluateJavascript("window.__rikkaPanelBindHeight?.('$heightGeneration',true);", null)
+    }
+
     @Volatile
     private var pendingHtml: String? = null
 
@@ -175,6 +214,7 @@ internal class PanelMountState {
     fun attach(wv: WebView) {
         isDisposed = false
         if (webView !== wv) {
+            unbindHeight()
             webView = wv
             pageReady = false
             everMounted = false
@@ -244,6 +284,7 @@ internal class PanelMountState {
         if (pageLoadRetries >= MAX_PAGE_LOAD_RETRIES) return false
         pageLoadRetries++
         resetResourceSettleState()
+        if (heightSink != null) heightGeneration++
         if (pageReady && pendingHtml != null) {
             everMounted = false
             mountedHtml = null
@@ -273,7 +314,10 @@ internal class PanelMountState {
         pendingKey = messageKey
         if (viewportCssPx > 0) pendingViewportCssPx = viewportCssPx
         if (isIdentical && mounted) {
-            if (pageReady) webView?.let { applyViewport(it) }
+            if (pageReady) webView?.let {
+                applyViewport(it)
+                refreshHeight(it)
+            }
             return
         }
         resetResourceSettleState()
@@ -299,6 +343,7 @@ internal class PanelMountState {
     }
 
     fun onRendererGone() {
+        unbindHeight()
         onPanelMount = null
         cancelReadyProbe()
         if (coalescedRemountScheduled) {
@@ -317,11 +362,13 @@ internal class PanelMountState {
 
     // Stop bridge delivery immediately. AndroidView release owns final destruction.
     fun retire() {
+        unbindHeight()
         isDisposed = true
         webView?.let { TavernRuntimeManager.unregisterAuxWebView(it) }
     }
 
     fun release() {
+        unbindHeight()
         onPanelMount = null
         isDisposed = true
         cancelReadyProbe()
@@ -388,7 +435,11 @@ internal class PanelMountState {
         }
         applyViewport(wv)
 
-        if (html == mountedHtml) return
+        if (html == mountedHtml) {
+            refreshHeight(wv)
+            return
+        }
+        appliedHeightGeneration = heightGeneration
         if (everMounted) {
             val prevHtml = mountedHtml.orEmpty()
             val hasScript = SCRIPT_TAG_RE.containsMatchIn(html) || SCRIPT_TAG_RE.containsMatchIn(prevHtml)
@@ -414,7 +465,7 @@ internal class PanelMountState {
                 "try{" +
                     "window.__rikkaPanelMessageKey=" + keyQuotedRemount + ";" +
                     "var __h=(window.RikkaPanel&&window.RikkaPanel.getPendingHtml)?String(window.RikkaPanel.getPendingHtml()||''):'';" +
-                    "if(__h&&window.__rikkaPanelMount){window.__rikkaPanelMount(__h,'remount');}" +
+                    "if(__h&&window.__rikkaPanelMount){window.__rikkaPanelMount(__h,'remount','$heightGeneration');}" +
                     "}catch(e){console.error('[panel] remount err',e);}",
                 null,
             )
@@ -433,7 +484,7 @@ internal class PanelMountState {
             "try{" +
                 "window.__rikkaPanelMessageKey=" + keyQuoted + ";" +
                 "var __h=(window.RikkaPanel&&window.RikkaPanel.getPendingHtml)?String(window.RikkaPanel.getPendingHtml()||''):'';" +
-                "if(__h){window.__rikkaPanelMount?window.__rikkaPanelMount(__h):(window.__rikkaPanelPendingHtml=__h);}" +
+                "if(__h){window.__rikkaPanelMount?window.__rikkaPanelMount(__h,'mount','$heightGeneration'):(window.__rikkaPanelPendingHtml=__h);}" +
                 "}catch(e){console.error('[panel] mount err',e);}",
             null,
         )
@@ -448,6 +499,7 @@ internal class PanelBridge(
     private val mountState: PanelMountState,
     private val onHeight: (Int) -> Unit,
 ) {
+    private val source = mountState.webView
     private var firstMountLogged = false
 
     @JavascriptInterface
@@ -482,10 +534,20 @@ internal class PanelBridge(
     }
 
     @JavascriptInterface
-    fun panelResize(height: Int) {
+    fun panelResize(height: Int) = postHeight(0L, height)
+
+    @JavascriptInterface
+    fun panelResizeFor(token: String, height: Int) {
+        postHeight(token.toLongOrNull() ?: return, height)
+    }
+
+    private fun postHeight(generation: Long, height: Int) {
         if (mountState.isDisposed) return
         handler.post {
             if (mountState.isDisposed) return@post
+            if (source == null || mountState.webView !== source) return@post
+            val raw = height.coerceIn(0, 2_000_000)
+            if (!mountState.deliverHeight(generation, raw)) return@post
             if (height > 0 && !firstMountLogged) {
                 firstMountLogged = true
                 TavernRuntimeManager.recordWebViewBootStage(
@@ -495,7 +557,7 @@ internal class PanelBridge(
                     detail = "height=" + height + "dp",
                 )
             }
-            onHeight(height.coerceIn(0, 2_000_000))
+            onHeight(raw)
         }
     }
 

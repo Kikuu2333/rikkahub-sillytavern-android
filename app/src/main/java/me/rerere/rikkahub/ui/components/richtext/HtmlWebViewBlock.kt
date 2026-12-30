@@ -129,9 +129,9 @@ private fun BoundPanel(
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
 
     val panelTitle = panelTitleOverride ?: l10n("面板", "Panel")
-    val contentHash = remember(html) { html.hashCode() }
-    val panelKey = remember(messageKey, contentHash) {
-        if (messageKey.isNotBlank()) messageKey else "panel#" + contentHash
+    val htmlHash = remember(html) { html.hashCode() }
+    val panelKey = remember(messageKey, htmlHash) {
+        if (messageKey.isNotBlank()) messageKey else "panel#" + htmlHash
     }
     val foregroundHex = remember(colorScheme.onSurface) {
         String.format(Locale.US, "#%06X", 0xFFFFFF and colorScheme.onSurface.toArgb())
@@ -142,10 +142,17 @@ private fun BoundPanel(
     val mountState = remember(panelKey) {
         DetachedPanelWebViewCache.getMountState(lease.key) ?: PanelMountState()
     }
-    var heightDp by remember(panelKey) {
+    var widthPx by remember(lease) { mutableIntStateOf(0) }
+    val contentHash = remember(htmlHash, widthPx, density, screenHeightDp) {
+        PanelHeightKey(htmlHash, widthPx, density, screenHeightDp)
+    }
+    // Keep the occupied space while streaming updates wait for the 48 ms remount.
+    // Never publish this placeholder as a measurement for the next HTML.
+    var reservedDp by remember(lease, widthPx, density, screenHeightDp) { mutableIntStateOf(0) }
+    var heightDp by remember(lease, html, contentHash) {
         mutableIntStateOf(PanelHeightCache.get(lease.key, contentHash))
     }
-    val heightOwner = remember(panelKey) { PanelGeometry(heightDp) }
+    val heightOwner = remember(lease, html, contentHash) { PanelGeometry(heightDp) }
     var stage by remember(panelKey) {
         mutableStateOf<PanelLoadStage>(PanelLoadStage.WaitingHost(panelTitle))
     }
@@ -189,11 +196,15 @@ private fun BoundPanel(
     }
 
     val applyHeight: (Int) -> Unit = { raw ->
-        if (raw > 0 && session.open && !lease.superseded && !mountState.isDisposed) {
+        if (raw > 0 && lease.current && !lease.superseded && !mountState.isDisposed &&
+            widthPx > 0 && widthPx == contentHash.widthPx
+        ) {
             val (bounded, capped) = computePanelHeightConstraint(raw, density)
-            if (capped) Log.w(TAG, "[panel] height $raw dp exceeds GPU safe max, clamped to $bounded dp")
+            heightOwner.reportedDp = raw
+            heightOwner.capped = capped
             PanelHeightCache.put(lease.key, contentHash, bounded)
             heightDp = bounded
+            reservedDp = bounded
             heightOwner.requestedDp = bounded
             stage = PanelLoadStage.ResourcesLoading(panelTitle)
             lease.done()
@@ -219,9 +230,13 @@ private fun BoundPanel(
                 .fillMaxWidth()
                 .then(
                     if (heightDp > 0) Modifier.height(heightDp.dp)
+                    else if (reservedDp > 0 && mountState.mounted) Modifier.height(reservedDp.dp)
                     else Modifier.heightIn(min = CARD_MIN_HEIGHT)
                 )
-                .onSizeChanged { heightOwner.box = it }
+                .onSizeChanged {
+                    heightOwner.box = it
+                    widthPx = it.width
+                }
         ) {
             if (localCrashCount > MAX_RENDERER_CRASH_REBUILDS) {
                 RendererCrashCard(onReload = reloadPanel, modifier = Modifier.fillMaxSize())
@@ -248,15 +263,17 @@ private fun BoundPanel(
                                 lease = lease,
                                 mountState = mountState,
                                 owner = heightOwner,
-                                onHeight = applyHeight,
                                 onCrash = { localCrashCount += 1 },
                             )
                         },
                         update = { container ->
+                            mountState.bindHeight(heightOwner, applyHeight)
+                            heightOwner.generation = mountState.heightGeneration
                             mountState.submit(html, foregroundHex, panelKey, screenHeightDp)
                             container.observeOwner(heightOwner, density, screenHeightDp)
                         },
                         onRelease = { container ->
+                            mountState.unbindHeight()
                             container.stopSampling()
                             lease.done()
                             session.untrack(mountState)
@@ -273,11 +290,13 @@ private fun BoundPanel(
                     )
                 }
                 if (heightDp == 0) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.align(Alignment.Center).size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (reservedDp == 0 || !mountState.mounted) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.align(Alignment.Center).size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
@@ -337,7 +356,6 @@ private fun BoundPanel(
                             lease = lease,
                             mountState = fullscreenState,
                             owner = null,
-                            onHeight = {},
                             onCrash = {},
                         )
                     },
@@ -372,6 +390,9 @@ private fun BoundPanel(
 private class PanelGeometry(initialDp: Int = 0) {
     var box = IntSize.Zero
     var slot = IntSize.Zero
+    var generation = 0L
+    var reportedDp = 0
+    var capped = false
     var changes = 0
     var requestedDp = initialDp
         set(value) {
@@ -383,7 +404,7 @@ private class PanelGeometry(initialDp: Int = 0) {
 /** Single-view diagnostic budget, shared across document reloads and cache restores. */
 private class PanelContainer(
     context: Context,
-    private val callbackOwner: PanelGeometry?,
+    private val initialOwner: PanelGeometry?,
     private val state: PanelMountState,
 ) : FrameLayout(context) {
     private companion object {
@@ -512,15 +533,16 @@ private class PanelContainer(
             return
         }
         val id = "${System.identityHashCode(view)}/$token/${++samples}"
-        val mode = if (callbackOwner == null) "fullscreen" else "inline"
-        val limit = callbackOwner?.requestedDp?.toString() ?: "fill"
+        val mode = if (initialOwner == null) "fullscreen" else "inline"
+        val limit = if (initialOwner == null) "fill" else gpuSafeMaxPanelHeightDp(density).toString()
         val rect = Rect()
         val visible = if (view.isAttachedToWindow && view.getGlobalVisibleRect(rect)) rect.flattenToString() else "none"
         fun View.metrics() = "${measuredWidth}x$measuredHeight/${width}x$height," +
             "${isAttachedToWindow.toIntFlag()}${isLaidOut.toIntFlag()}${isLayoutRequested.toIntFlag()}${isShown.toIntFlag()}/$visibility"
         // Write native geometry even if the renderer never answers.
         TavernRuntimeManager.appendLog("debug", "[P2B] [P2D] id=$id mode=$mode reason=$reason density=$density" +
-            " windowDp=$windowDp raw=$lastRaw limitDp=$limit restored=$restored ownerMatch=${callbackOwner == null || current === callbackOwner}" +
+            " windowDp=$windowDp raw=$lastRaw limitDp=$limit restored=$restored ownerMatch=${initialOwner == null || current === initialOwner}" +
+            " owner=${System.identityHashCode(owner)} gen=${owner.generation} reportedDp=${owner.reportedDp} capped=${owner.capped}" +
             " h=$heights reqDp=${owner.requestedDp}#${owner.changes} boxPx=${owner.box} slotPx=${owner.slot}" +
             " framePx=${metrics()} webPx=${view.metrics()} rectPx=$visible alpha=${view.alpha} hw=${view.isHardwareAccelerated} layer=${view.layerType}")
         runCatching {
@@ -529,12 +551,13 @@ private class PanelContainer(
                     var root=document.getElementById('rikka-panel-root');
                     return [window.__rikkaViewportHeightPx||0,
                         parseFloat(document.documentElement.style.getPropertyValue('--rikka-panel-vh'))||0,
-                        devicePixelRatio,innerHeight,root?root.offsetHeight:0,innerWidth];
+                        devicePixelRatio,innerHeight,root?root.offsetHeight:0,innerWidth,
+                        root?root.scrollHeight:0,document.documentElement.scrollHeight,document.documentElement.clientHeight];
                 })()""",
             ) { result ->
                 if (valid(token, view)) {
                     val geometry = result?.takeIf { it.length <= 96 && it.matches(Regex("""\[[0-9., ]+\]""")) }
-                    TavernRuntimeManager.appendLog("debug", "[P2D] id=$id [injectedCss,vhCss,dpr,inner,root,width]=$geometry")
+                    TavernRuntimeManager.appendLog("debug", "[P2D] id=$id [injectedCss,vhCss,dpr,inner,root,width,rootScroll,docScroll,client]=$geometry")
                 }
             }
         }
@@ -552,7 +575,6 @@ private fun createPanelContainer(
     lease: PanelLease,
     mountState: PanelMountState,
     owner: PanelGeometry?,
-    onHeight: (Int) -> Unit,
     onCrash: () -> Unit,
 ): PanelContainer {
     val appContext = ctx.applicationContext
@@ -697,6 +719,7 @@ private fun createPanelContainer(
                 return true
             }
         }
+        mountState.attach(this)
         var firstHeight = true
         addJavascriptInterface(
             PanelBridge(Handler(Looper.getMainLooper()), mountState) { raw ->
@@ -704,13 +727,11 @@ private fun createPanelContainer(
                     firstHeight = false
                     container.event("height=$raw")
                 }
-                onHeight(raw)
                 container.observeHeight(raw)
             },
             "RikkaPanel",
         )
         addJavascriptInterface(tavernBridge, "RikkaBridge")
-        mountState.attach(this)
         mountState.onPanelMount = {
             container.event("mount")
             container.begin("mount")

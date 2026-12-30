@@ -5190,6 +5190,8 @@ function installPanelMode() {
     ensurePanelChatDomStubs();
     // 高度上报（以 #rikka-panel-root 真实内容几何为准，避免 documentElement.scrollHeight 被旧视口高度锁死导致折叠后无法收缩）
     let lastReportedHeight = -1;
+    let heightGeneration = '0';
+    let lastReportedGeneration = '0';
     const measure = () => {
         if (!root) return 0;
         let maxChildBottom = 0;
@@ -5256,13 +5258,26 @@ function installPanelMode() {
         // [v229 P0-1] 只上报高度。宽度不允许参与任何布局（高度上报保留）。
         try {
             const h = measure() | 0;
-            if (h === lastReportedHeight) return;
+            const changed = h !== lastReportedHeight;
+            if (!changed && lastReportedGeneration === heightGeneration) return;
             lastReportedHeight = h;
-            if (window.RikkaPanel && typeof RikkaPanel.panelResize === 'function') RikkaPanel.panelResize(h);
-            if (window.RikkaPanel && typeof RikkaPanel.log === 'function') RikkaPanel.log('debug', '[panel] height=' + h);
+            lastReportedGeneration = heightGeneration;
+            if (heightGeneration !== '0' && window.RikkaPanel && typeof RikkaPanel.panelResizeFor === 'function') {
+                RikkaPanel.panelResizeFor(heightGeneration, h);
+            } else if (window.RikkaPanel && typeof RikkaPanel.panelResize === 'function') {
+                RikkaPanel.panelResize(h);
+            }
+            if (changed && window.RikkaPanel && typeof RikkaPanel.log === 'function') RikkaPanel.log('debug', '[panel] height=' + h);
         } catch (_e) { /* noop */ }
     };
     window.__rikkaPanelReport = report;
+    // An unchanged height must reach a new owner even if the DOM was parked.
+    // During mount the normal post-insertion report does this without an extra measure.
+    window.__rikkaPanelBindHeight = (generation, reportNow) => {
+        if (!generation || generation === heightGeneration) return;
+        heightGeneration = generation;
+        if (reportNow) report();
+    };
     // [问题 7/性能] KaTeX 按需加载：静态 HUD/表单面板不再为 270KB 数学库付出解析成本。
     let panelKatexPromise = null;
     const ensurePanelKatex = () => {
@@ -5589,7 +5604,8 @@ function installPanelMode() {
             } catch (_e) { /* noop */ }
         }
 
-    window.__rikkaPanelMount = (html, tag) => {
+    window.__rikkaPanelMount = (html, tag, generation) => {
+        window.__rikkaPanelBindHeight(generation, false);
         const t = tag || 'mount';
         if (t === 'mount' && window.__rikkaPanelMountedHtml === html) {
             report();
