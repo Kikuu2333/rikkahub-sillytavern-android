@@ -34,8 +34,8 @@ internal class PanelTouch(private val container: ViewGroup, private val web: Web
         web.addOnAttachStateChangeListener(this)
         web.addJavascriptInterface(object {
             @JavascriptInterface
-            fun range(id: Int, up: Boolean, down: Boolean, latched: Boolean) {
-                main.post { dispatchUnused(gesture.update(id, up, down, latched)) }
+            fun range(id: Int, up: Boolean, down: Boolean, latched: Boolean, blocksRoot: Boolean) {
+                main.post { dispatchUnused(gesture.update(id, up, down, latched, blocksRoot)) }
             }
         }, "RikkaPanelScroll")
     }
