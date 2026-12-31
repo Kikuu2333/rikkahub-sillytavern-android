@@ -1,0 +1,109 @@
+name: Stage verified F21 263 test attachments
+on:
+  push:
+    branches: [test/hd-4f-3-f21-c-r2-1-release]
+    paths: ['.github/workflows/f21-263-delivery.yml']
+permissions: {}
+env:
+  BUILD: 02a9de60d6348f0b035b1ed11e189013aa4ba36e
+  RUN: '52945424941'
+  APK_SHA: 'afbbca4a346664c9b68e8dfdb5116848cd22c9167d14ece8240cbc79f7f6165e'
+  APK: HD-4F.3-F21-C-R2-1-release-263.apk
+  TAG: test-f21-c-r2-1-263
+  RELEASE: '505216350'
+  PROBE: 023a611cb5b2f0d9ea2b707fed69d95349946919
+  PROBE_RUN: '52946408142'
+jobs:
+  verify:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android' && github.ref == 'refs/heads/test/hd-4f-3-f21-c-r2-1-release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin both builds, original artifacts and production assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$BUILD" HEAD
+          git diff --exit-code "$BUILD" -- . ':(exclude).github/workflows/f21-263-*.yml' ':(exclude)diagnostics/f21-263/*'
+          git diff --exit-code "$PROBE" -- app/src diagnostics/f21-263/device
+          base="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$base/runs/$RUN" | jq -e '.conclusion=="success" and .head_sha==env.BUILD and .head_branch==env.GITHUB_REF_NAME'
+          gh api "$base/runs/$PROBE_RUN" | jq -e '.status=="completed" and .head_sha==env.PROBE and .head_branch==env.GITHUB_REF_NAME'
+          archive() {
+            gh api "$base/artifacts/$1" | jq -e --arg run "$2" --arg hash "$3" '.expired==false and (.workflow_run.id|tostring)==$run and .digest==("sha256:"+$hash)'
+            gh api "$base/artifacts/$1/zip" > "$4.zip"
+            echo "$3  $4.zip" | sha256sum -c -
+            unzip -q "$4.zip" -d "$4"
+            (cd "$4" && sha256sum -c SHA256SUMS)
+          }
+          archive 18321049575 "$RUN" b11fb0186f3d2764181febc050d2c5e2b250ac685602862f89f34b179b40d232 build263
+          archive 18323035021 "$PROBE_RUN" f92e5715f3ee7b9e7822ba91b2b547a7536f7bbde1ee21b42de03fed5f9eed37 probe263
+          mkdir out
+          cp "build263/$APK" out/
+          echo "$APK_SHA  out/$APK" | sha256sum -c -
+          grep -F 'PASS 262 Release to Release static update checks' build263/apk-verification.log
+          grep -F 'PASS identical JNI library list and both APKs 16 KiB zipalign' build263/apk-verification.log
+          grep -F 'R8 mapping bytes' build263/apk-verification.log
+          cat build263/manifest.diff
+          script=app/src/main/assets/st-runtime/panel-scroll.js
+          for apk in "out/$APK" probe263/target.apk; do
+            unzip -p "$apk" assets/st-runtime/panel-scroll.js | cmp - "$script"
+          done
+          sha256sum "$script" | cut -d' ' -f1 > probe263/script.sha256
+          d=diagnostics/f21-263
+          cp "$d"/{collect.py,F21.json,TEST.md} out/
+          cp "$d/run-tests.py" probe263/
+          (cd probe263 && sha256sum run-tests.py script.sha256 >> SHA256SUMS && zip -q ../out/Instrumentation.zip *)
+          cp build263/构建记录.md out/BUILD.md
+          cat "$d/verification.md" >> out/BUILD.md
+          for file in source.log previous-signer.log signer.log apk-verification.log manifest.diff app-release.apk.libs apk-badging.log; do
+            echo "===== $file ====="
+            cat "build263/$file"
+          done > out/verification.txt
+          (cd out && zip -q diagnostics.zip TEST.md F21.json collect.py && sha256sum * > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-263
+          path: out/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+  stage:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-263
+          path: out
+      - name: Attach only to the empty pinned prerelease draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          api="repos/$GITHUB_REPOSITORY/releases/$RELEASE"
+          gh api "$api" | jq -e '.draft and .prerelease and .tag_name==env.TAG and .target_commitish==env.BUILD and (.assets|length)==0'
+          for asset in "$APK" TEST.md F21.json collect.py diagnostics.zip Instrumentation.zip BUILD.md verification.txt SHA256SUMS; do
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@$asset" \
+              "https://uploads.github.com/$api/assets?name=$asset" \
+              | jq -e --arg digest "$digest" '.state=="uploaded" and .digest==("sha256:"+$digest)'
+          done
+          gh api "$api" | jq -e '.draft and (.assets|length)==9'
+          gh api "$api/assets" | jq -r '.[] | [.name,.size,.digest] | @tsv'
