@@ -651,10 +651,13 @@ private fun createPanelContainer(
         )
         val tavernBridge = TavernRuntimeManager.TavernJsBridge(
             this, panel = true, variableChat = variableChat, panelMessageKey = key,
+            panelRenderId = { mountState.renderRequest(this, key) },
         )
         webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 touch?.reset()
+                if (mountState.webView === view) mountState.invalidateRender()
+                tavernBridge.panelNavigation(url)
                 tavernBridge.invalidatePanelVariables()
                 super.onPageStarted(view, url, favicon)
             }

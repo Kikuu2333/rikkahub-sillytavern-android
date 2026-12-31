@@ -5199,7 +5199,6 @@ function installPanelMode() {
      * ⚠️ [v243 BUGFIX A4] 这个函数原来被误插在 `probe` 的**函数体内部**，
      * 于是 installPanelMode 作用域里的三处调用全部 ReferenceError（都被 catch 吞掉）：
      *   · readMvuVars()  → 永远返回 null → varsWait 永远超时 → 面板脚本永远拿不到变量、写不回变量；
-     *   · emitRenderedEvent() → 永远不派发 panel_rendered → 扩展视图（记忆表格等）不刷新；
      *   · wrapPanelVarApi().note() → `[panel] varreq …` 诊断日志一条都不打。
      * 真机取证：tavern-runtime.log / MiniMax 版日志里
      * `[panel] varreq` / `[panel] rendered id=` **一条都没有**（而 `vars wait: timeout` 出现 3 次），
@@ -5612,24 +5611,9 @@ function installPanelMode() {
             }
         }, 200);
     };
-        // [v218.1] 面板渲染完成后补发 ST 的 RENDERED 事件（见 __rikkaPanelMount 里的调用点）
-        function emitRenderedEvent(tag) {
-            try {
-                const mid = panelSelfId();
-                if (mid < 0) return;
-                const chat = (window.SillyTavern && window.SillyTavern.getContext && window.SillyTavern.getContext().chat) || [];
-                const msg = chat[mid];
-                const isUser = !!(msg && msg.is_user);
-                // 面板与主运行时是两个 realm（eventSource 各一份）→ 必须经 Kotlin 桥转到主运行时发射
-                if (window.RikkaBridge && typeof RikkaBridge.emitEvent === 'function') {
-                    RikkaBridge.emitEvent('panel_rendered', JSON.stringify({ messageId: mid, isUser: isUser }));
-                }
-                try { RikkaPanel.log('debug', '[panel] rendered id=' + mid + ' isUser=' + isUser + ' (' + tag + ')'); } catch (_e2) { /* noop */ }
-            } catch (_e) { /* noop */ }
-        }
-
     let insertion = 0;
-    window.__rikkaPanelMount = (html, tag, generation) => {
+    window.__rikkaPanelMount = (html, tag, generation, request = window.__rikkaPanelPendingRender) => {
+        window.__rikkaPanelPendingRender = null;
         const t = tag || 'mount';
         if (t === 'mount' && window.__rikkaPanelMountedHtml === html) {
             window.__rikkaPanelBindHeight(generation, false);
@@ -5647,6 +5631,9 @@ function installPanelMode() {
         } catch (_e) { /* noop */ }
         try {
             root.innerHTML = normalizeHtml(html);
+            // One native request per content insertion. Height rebinding and the internal
+            // variable hydration pass do not represent another message render.
+            const ticket = request && callBridge('beginPanelRender', request);
             // Commit the source and its reporting generation only after insertion.
             const active = ++insertion;
             window.__rikkaPanelMountedHtml = html;
@@ -5662,11 +5649,7 @@ function installPanelMode() {
                     setTimeout(() => { waitPanelResourcesSettled(); }, 120);
                     probe(t);
                     setTimeout(() => probe(t + '+1500'), 1500);
-                    // [v218.1] recon-ext-compat §2.3：RENDERED 类事件由面板渲染完成后自发。
-                    // 扩展侧（记忆增强表格 index.js:1072、ST-PT handler.ts:986/964、JSR macro_like.ts:127-128）
-                    // 全靠 USER/CHARACTER_MESSAGE_RENDERED 刷新视图；此前宿主一条都不发 → 表格视图不刷新。
-                    // 载荷对齐 ST：单个 message_id。
-                    emitRenderedEvent(t);
+                    if (ticket && active === insertion) callBridge('panelRendered', ticket);
                     varsWait(html);
                 })
                 .catch((e) => {
@@ -5807,9 +5790,11 @@ function installPanelMode() {
     if (typeof window.__rikkaPanelPendingHtml === 'string' && window.__rikkaPanelPendingHtml) {
         const pendingHtml = window.__rikkaPanelPendingHtml;
         const generation = window.__rikkaPanelPendingGeneration;
+        const request = window.__rikkaPanelPendingRender;
+        window.__rikkaPanelPendingRender = null;
         window.__rikkaPanelPendingHtml = null;
         window.__rikkaPanelPendingGeneration = null;
-        try { window.__rikkaPanelMount(pendingHtml, 'mount', generation); } catch (_e) { /* noop */ }
+        try { window.__rikkaPanelMount(pendingHtml, 'mount', generation, request); } catch (_e) { /* noop */ }
     } else if (window.RikkaPanel && typeof window.RikkaPanel.getPendingHtml === 'function') {
         try {
             const pendingKey = (typeof window.RikkaPanel.getPendingKey === 'function')
@@ -5817,9 +5802,10 @@ function installPanelMode() {
             if (pendingKey && !window.__rikkaPanelMessageKey) {
                 window.__rikkaPanelMessageKey = pendingKey;
             }
+            const request = window.RikkaPanel.getPendingRenderId?.();
             const pendingHtml = String(window.RikkaPanel.getPendingHtml() || '');
             if (pendingHtml) {
-                window.__rikkaPanelMount(pendingHtml);
+                window.__rikkaPanelMount(pendingHtml, 'mount', undefined, request);
             }
         } catch (_e) { /* noop */ }
     }

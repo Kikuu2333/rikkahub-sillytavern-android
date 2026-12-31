@@ -1420,15 +1420,6 @@ object TavernRuntimeManager {
                 val target = obj.optString("target", "iphonie").ifBlank { "iphonie" }
                 requestOpenFloatingWindow(target)
             }
-            // [v218.1] 面板渲染完成 → 主运行时补发 ST 的 RENDERED 事件。
-            "panel_rendered" -> runCatching {
-                val obj = JSONObject(payloadJson)
-                val id = obj.optInt("messageId", -1)
-                if (id >= 0) {
-                    val evt = if (obj.optBoolean("isUser")) "user_message_rendered" else "character_message_rendered"
-                    fireEvent(evt, "{\"args\":[$id]}")
-                }
-            }
         }
     }
 
@@ -2617,7 +2608,14 @@ object TavernRuntimeManager {
             }
 
             "emit_event" -> {
-                if (eventName.isBlank()) {
+                if (source !== webView && eventName in setOf(
+                        "panel_rendered", "user_message_rendered", "character_message_rendered",
+                        "mvu_ready", "mvu_error", "macros_updated", "js_slash_commands_updated",
+                        "js_function_tools_updated",
+                    )
+                ) {
+                    ack(false, "宿主保留事件")
+                } else if (eventName.isBlank()) {
                     ack(false, "事件名为空")
                 } else if (webView == null || !pageReady) {
                     // [P0 修复] 运行时未就绪时 fireEvent 会静默丢弃，不能假装成功。
@@ -3126,6 +3124,7 @@ object TavernRuntimeManager {
         private val panel: Boolean = false,
         variableChat: String? = null,
         private val panelMessageKey: String? = null,
+        private val panelRenderId: () -> String? = { null },
     ) {
         // Parking revokes queued calls and input access. Reattachment always starts a new lease.
         @Volatile private var attachment: Any? = null
@@ -3665,6 +3664,45 @@ object TavernRuntimeManager {
         fun log(level: String, message: String) {
             appendLog(level, message)
         }
+
+        @Volatile private var panelDocument: Any? = null
+        private var render: PanelRender? = null
+
+        internal fun panelNavigation(url: String?) {
+            panelDocument = if (panel && url == BASE_URL + "panel.html") Any() else null
+        }
+
+        // Called once per actual native content insertion, before executing card scripts.
+        @JavascriptInterface
+        @Synchronized
+        fun beginPanelRender(request: String): String {
+            val source = panelOwner ?: return ""
+            val key = panelMessageKey ?: return ""
+            val document = panelDocument ?: return ""
+            val lease = attachment ?: return ""
+            val port = messagePort ?: return ""
+            val inbox = TavernEvents.host ?: return ""
+            val main = webView ?: return ""
+            if (request.isEmpty() || request == render?.request || inbox.chat != source.chatId) return ""
+            val epoch = inbox.captureEpoch()
+            fun valid() = document === panelDocument && lease === attachment &&
+                request == panelRenderId() && accepts(source, port) && main === webView &&
+                inbox === TavernEvents.host && epoch()
+            if (!valid()) return ""
+            // Insertions can move a live message. Pin the content and selected branch,
+            // then return the current native floor at delivery instead of a cached index.
+            val identity = (port.renderedRow(key) ?: return "") - "floor"
+            if (!valid()) return ""
+            val next = PanelRender(request, inbox) {
+                if (!valid()) null else port.renderedRow(key)?.takeIf { it - "floor" == identity && valid() }
+            }
+            render = next
+            return next.ticket
+        }
+
+        @JavascriptInterface
+        @Synchronized
+        fun panelRendered(ticket: String): Boolean = render?.complete(ticket) == true
 
         /** JS 侧事件上抛（script_ready / variable_updated / mvu_ready…）。 */
         @JavascriptInterface

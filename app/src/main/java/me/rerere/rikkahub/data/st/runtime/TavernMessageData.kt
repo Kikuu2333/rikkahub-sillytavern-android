@@ -75,6 +75,23 @@ internal fun Conversation.messageRows(settings: Settings?, request: String, offs
         }
         return """{"chat":"$id","assistant":"$assistantId","history":${JsonObject(history)}}"""
     }
+    query["renderedPanel"]?.let { key ->
+        val index = messageNodes.ownerIndex(key.jsonPrimitive.content)
+        require(index in offset until messageNodes.size)
+        val node = messageNodes[index]
+        val selected = node.messages[node.selectIndex]
+        require(selected.role == MessageRole.USER || selected.role == MessageRole.ASSISTANT)
+        // The main document also checks this live floor against its own projection.
+        return kotlinx.serialization.json.buildJsonObject {
+            put("chat", JsonPrimitive(id.toString()))
+            put("floor", JsonPrimitive(index))
+            put("node", JsonPrimitive(node.id.toString()))
+            put("branch", JsonPrimitive(selected.id.toString()))
+            put("text", JsonPrimitive(selected.toText()))
+            put("swipe", JsonPrimitive(node.selectIndex))
+            put("name", JsonPrimitive(if (selected.role == MessageRole.USER) "user_message_rendered" else "character_message_rendered"))
+        }.toString()
+    }
     if ("count" in query) {
         val last = messageNodes.lastOrNull()?.takeIf { size > 0 }
         return """{"chat":"$id","offset":$offset,"count":$size,"last":"${last?.id ?: ""}","rows":[]}"""
@@ -384,6 +401,16 @@ class TavernMessagePort internal constructor(
         check(valid())
         result
     }.getOrDefault("")
+
+    internal fun renderedRow(key: String): JsonObject? = runCatching {
+        val parts = key.split('#')
+        require(parts.size >= 2 && parts[0].isNotBlank() && parts[1].isNotBlank())
+        val query = JsonObject(mapOf("renderedPanel" to JsonPrimitive(parts.take(2).joinToString("#"))))
+        val row = Json.parseToJsonElement(read(query.toString())).jsonObject
+        require(row["chat"] == JsonPrimitive(chat) && row["node"] == JsonPrimitive(parts[0]) &&
+            row["branch"] == JsonPrimitive(parts[1]))
+        row
+    }.getOrNull()
 
     internal fun rows(request: String, token: String): String = runCatching {
         """{"token":"$token","snapshot":${read(request)}}"""

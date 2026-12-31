@@ -11,6 +11,11 @@ export function resolveTavernEvent(event, snapshot) {
     const index = snapshot.rows.findIndex(row => row.id === event.node);
     const row = snapshot.rows[index];
     if (!row || row.swipe_ids[row.swipe_id] !== event.branch || row.mes !== event.text) return;
+    if (name === 'user_message_rendered' || name === 'character_message_rendered') {
+        if (event.floor !== index || row.message_id !== index || row.swipe_id !== event.swipe ||
+            row.is_user !== (name === 'user_message_rendered')) return;
+        return { args: [index] };
+    }
     if (event.revision != null && row.revisions[row.swipe_id] !== event.revision) return;
     if (name === 'message_swipe_deleted') {
         return { args: [{ messageId: index, swipeId: event.removed, newSwipeId: row.swipe_id }] };

@@ -20,7 +20,7 @@ internal enum class PanelUpdateAction { NO_OP, RELOAD_DOCUMENT, REMOUNT_IN_PLACE
  * 语义与参考实现（MessageHtmlBlock.PanelMountState）逐条对齐。
  */
 internal class PanelMountState {
-    var webView: WebView? = null
+    @Volatile var webView: WebView? = null
         private set
 
     internal var onPanelMount: (() -> Unit)? = null
@@ -121,6 +121,7 @@ internal class PanelMountState {
         lastError = null
         resetResourceSettleState()
         pageLoadRetries = 0
+        invalidateRender()
         request = null
         pageReady = false
         everMounted = false
@@ -163,6 +164,19 @@ internal class PanelMountState {
         private set
     // Publish id and source together. The bridge reads this on a different thread.
     private data class MountRequest(val id: Long, val html: String, val generation: Long)
+    // A content/document lease, independent of F21 height-only dispatches.
+    @Volatile private var renderId = java.util.UUID.randomUUID().toString()
+
+    fun invalidateRender() {
+        renderId = java.util.UUID.randomUUID().toString()
+    }
+
+    fun renderRequest(view: WebView?, key: String?): String? {
+        val id = renderId
+        return id.takeIf { view != null && view === webView && !isDisposed &&
+            !key.isNullOrBlank() && key == pendingKey && pendingHtml != null && id == renderId }
+    }
+
     private var nextRequestId = 0L
     @Volatile private var request: MountRequest? = null
 
@@ -180,6 +194,7 @@ internal class PanelMountState {
     }
 
     fun unbindHeight() {
+        invalidateRender()
         request = null
         heightOwner = null
         heightSink = null
@@ -214,9 +229,11 @@ internal class PanelMountState {
                 if (!window.__rikkaPanelMount) {
                     window.__rikkaPanelPendingHtml = __h;
                     window.__rikkaPanelPendingGeneration = '$heightGeneration';
+                    window.__rikkaPanelPendingRender = '$renderId';
                 } else if (window.__rikkaPanelMountedHtml === __h) {
                     window.__rikkaPanelBindHeight('$heightGeneration',true);
                 } else {
+                    window.__rikkaPanelPendingRender = '$renderId';
                     window.__rikkaPanelMount(__h,'$tag','$heightGeneration');
                 }
             })();
@@ -297,6 +314,7 @@ internal class PanelMountState {
             return false
         }
         pageLoadRetries++
+        invalidateRender()
         request = null
         pageReady = false
         everMounted = false
@@ -326,6 +344,7 @@ internal class PanelMountState {
             tryMount()
             return true
         }
+        invalidateRender()
         request = null
         pageReady = false
         everMounted = false
@@ -344,6 +363,7 @@ internal class PanelMountState {
     fun submit(html: String, foregroundHex: String?, messageKey: String? = null, viewportCssPx: Int = 0) {
         if (isDisposed) return
         val isIdentical = html == pendingHtml && foregroundHex == pendingForeground && messageKey == pendingKey
+        if (html != pendingHtml || messageKey != pendingKey) invalidateRender()
         if (html != pendingHtml) request = null
         pendingHtml = html
         pendingHtmlHash = html.hashCode()
@@ -584,6 +604,9 @@ internal class PanelBridge(
     @JavascriptInterface
     fun getMountHtml(id: String): String? =
         if (mountState.isDisposed || source == null || source !== mountState.webView) null else mountState.mountHtml(id)
+
+    @JavascriptInterface
+    fun getPendingRenderId(): String? = mountState.renderRequest(source, mountState.currentPendingKey())
 
     @JavascriptInterface
     fun getPendingHtml(): String = if (mountState.isDisposed) "" else mountState.currentPendingHtml()

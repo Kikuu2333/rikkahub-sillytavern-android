@@ -11,6 +11,26 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import kotlin.uuid.Uuid
 
+/** Per native panel request. Only the owning bridge retains the queued delivery strongly. */
+internal class PanelRender(
+    val request: String,
+    private val inbox: TavernInbox,
+    private val resolve: () -> JsonObject?,
+) {
+    val ticket = Uuid.random().toString()
+    private var finished = false
+
+    @Synchronized
+    fun complete(value: String): Boolean {
+        if (finished || ticket != value) return false
+        finished = true
+        if (resolve() == null) return false
+        return inbox.enqueueRender(this)
+    }
+
+    fun event(): String? = resolve()?.toString()
+}
+
 /** One consumer per document. Only a wakeup crosses evaluateJavascript; a new run cannot pull old work. */
 internal class TavernInbox(
     val chat: String,
@@ -57,6 +77,8 @@ internal class TavernInbox(
     private var epoch = Any()
     private var token: String? = null
     private var closed = false
+    // Keep panel refreshes separate so bursts cannot evict message mutation receipts.
+    private val renders = ArrayDeque<java.lang.ref.WeakReference<PanelRender>>()
     private val pending = ArrayDeque<Pair<Long, JsonObject>>()
 
     @Synchronized
@@ -86,6 +108,7 @@ internal class TavernInbox(
         hooks = null
         epoch = Any()
         pending.clear()
+        renders.clear()
         token = null
     }
 
@@ -122,11 +145,30 @@ internal class TavernInbox(
         while (pending.firstOrNull()?.first?.let { it < cutoff } == true) pending.removeFirst()
     }
 
-    @Synchronized
+    fun enqueueRender(render: PanelRender): Boolean {
+        val signal = synchronized(this) {
+            if (closed) return false
+            if (renders.size == 64) renders.removeFirst()
+            renders.addLast(java.lang.ref.WeakReference(render))
+            token != null
+        }
+        if (signal) wake()
+        return true
+    }
+
     fun take(key: String): String {
-        if (closed || key != token) return "null"
-        expire()
-        return pending.removeFirstOrNull()?.second?.toString() ?: "null"
+        while (true) {
+            val candidate = synchronized(this) {
+                if (closed || key != token) return "null"
+                expire()
+                pending.removeFirstOrNull()?.let { return it.second.toString() }
+                renders.removeFirstOrNull() ?: return "null"
+            }
+            // Resolve outside the inbox lock. Parking, navigation or a swipe can
+            // revoke an already accepted notification before the main document pulls.
+            val event = candidate.get()?.event() ?: continue
+            return if (ownsDocument(key)) event else "null"
+        }
     }
 }
 
