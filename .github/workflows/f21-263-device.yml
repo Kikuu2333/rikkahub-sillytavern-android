@@ -1,0 +1,99 @@
+name: Isolated F21 263 Android instrumentation
+on:
+  push:
+    branches: [test/hd-4f-3-f21-c-r2-1-release]
+    paths: ['.github/workflows/f21-263-device.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      BASE: e306138b659adfdd5598a195a870f2e01fe468b0
+      TARGET: me.rerere.rikkahub.f21probe
+      DIR: diagnostics/f21-263/device
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare isolated target from fixed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$BASE" -- app/src
+          mkdir -p out "$DIR/src/main/kotlin" "$DIR/src/androidTest/kotlin" "$DIR/src/main/assets/st-runtime"
+          p=me/rerere/rikkahub/ui/components/richtext
+          cp app/src/main/java/$p/Panel{Touch,Gesture}.kt "$DIR/src/main/kotlin/"
+          cp app/src/androidTest/java/$p/PanelTouchTest.kt "$DIR/src/androidTest/kotlin/"
+          cp app/src/main/assets/st-runtime/panel-scroll.js "$DIR/src/main/assets/st-runtime/"
+          sha256sum "$DIR"/src/*/kotlin/*.kt "$DIR"/src/main/assets/st-runtime/* > out/sources.txt
+          test -s "$ANDROID_HOME/platforms/android-37.0/android.jar" || sdkmanager 'platforms;android-37.0'
+          sdkmanager 'build-tools;36.0.0'
+      - name: Require original certificate for both probe packages
+        shell: bash
+        env:
+          SIGNER: ${{ secrets.MVU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNER"
+          mkdir -p ~/.android
+          umask 077
+          printf '%s' "$SIGNER" | base64 -d > ~/.android/debug.keystore
+          keytool -exportcert -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android | sha256sum | grep '^6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774 '
+      - name: Build and verify real Compose WebView tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew -p "$DIR" assembleDebug assembleDebugAndroidTest --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx4g
+          cp "$DIR"/build/outputs/apk/debug/*.apk out/target.apk
+          cp "$DIR"/build/outputs/apk/androidTest/debug/*.apk out/tests.apk
+          t="$ANDROID_HOME/build-tools/36.0.0"
+          for apk in out/*.apk; do
+            "$t/apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774'
+          done
+          for kind in target tests; do
+            apkanalyzer manifest print out/$kind.apk > out/$kind.xml
+          done
+          grep -F "package=\"$TARGET\"" out/target.xml
+          grep -F "package=\"$TARGET.test\"" out/tests.xml
+          grep -F "android:targetPackage=\"$TARGET\"" out/tests.xml
+          grep -F 'androidx.test.runner.AndroidJUnitRunner' out/tests.xml
+          unzip -p out/target.apk assets/st-runtime/panel-scroll.js | cmp - app/src/main/assets/st-runtime/panel-scroll.js
+          (cd out && sha256sum *.apk *.xml sources.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: F21-263-instrumentation
+          path: out/
+          retention-days: 30
+      - name: Attempt all 12 on a disposable API 35 emulator
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          sdkmanager 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd -n f21 -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+          "$ANDROID_HOME/emulator/emulator" -avd f21 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -no-boot-anim > /tmp/avd.log 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 240 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 3; done'
+          adb shell input keyevent 82
+          adb shell dumpsys webviewupdate | head -30 > provider.txt
+          adb install -t out/target.apk
+          adb install -t out/tests.apk
+          adb shell am instrument -w -r -e class me.rerere.rikkahub.ui.components.richtext.PanelTouchTest "$TARGET.test/androidx.test.runner.AndroidJUnitRunner" | tee results.txt
+          grep -F 'OK (12 tests)' results.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: F21-263-results
+          path: |
+            results.txt
+            provider.txt
