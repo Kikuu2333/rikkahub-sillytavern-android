@@ -46,18 +46,19 @@ jobs:
           test -n "$SIGNER"
           mkdir -p ~/.android
           umask 077
-          printf '%s' "$SIGNER" | base64 -d > ~/.android/debug.keystore
-          keytool -exportcert -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android | sha256sum | grep '^6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774 '
+          printf '%s' "$SIGNER" | base64 -d > "$RUNNER_TEMP/f21.keystore"
+          keytool -exportcert -keystore "$RUNNER_TEMP/f21.keystore" -alias androiddebugkey -storepass android | sha256sum | grep '^6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774 '
       - name: Build and verify real Compose WebView tests
         shell: bash
         run: |
           set -euo pipefail
+          export F21_STORE="$RUNNER_TEMP/f21.keystore"
           ./gradlew -p "$DIR" assembleDebug assembleDebugAndroidTest --no-daemon --max-workers=2 -Dorg.gradle.jvmargs=-Xmx4g
           cp "$DIR"/build/outputs/apk/debug/*.apk out/target.apk
           cp "$DIR"/build/outputs/apk/androidTest/debug/*.apk out/tests.apk
           t="$ANDROID_HOME/build-tools/36.0.0"
           for apk in out/*.apk; do
-            "$t/apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774'
+            "$t/apksigner" verify --print-certs "$apk" | tee /dev/stderr | grep -Fx 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774'
           done
           for kind in target tests; do
             apkanalyzer manifest print out/$kind.apk > out/$kind.xml
