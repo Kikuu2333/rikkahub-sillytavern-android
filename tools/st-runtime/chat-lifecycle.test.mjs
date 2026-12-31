@@ -968,3 +968,134 @@ test('frame globals: host and prototype collisions and a superseded document fai
     h.teardownScriptIframe(b.frameElement);
     await assertReleased(pending);
 });
+
+for (const cause of ['generation', 'session', 'document', 'removed']) {
+    test('R01 stale frame before release: ' + cause, async t => {
+        const h = host(t);
+        const [a, b] = await ordinaryPair(h, h.boot);
+        const heard = [];
+        const gate = Promise.withResolvers();
+        b.eventOn('pulse', async n => { await gate.promise; heard.push(n); });
+        const send = a.eventEmit('pulse', 1);
+        assert.ok(send instanceof Promise);
+        assert.deepEqual(heard, []);
+        gate.resolve();
+        await send;
+        await a.eventEmitAndWait('pulse', 2);
+        assert.deepEqual(heard, [1, 2]);
+        const hostCalls = [];
+        eventSource.on('pulse', n => hostCalls.push(n));
+        const before = a.__rikkaEventApi.__registrySize();
+        if (cause === 'generation') h.binding.generation = '2';
+        if (cause === 'session') h.binding.id = 'B';
+        if (cause === 'document') a.document = {};
+        if (cause === 'removed') a.frameElement.remove();
+        await a.TavernHelper.eventEmit('pulse', 3);
+        await a.TavernHelper._bind._eventEmitAndWait('pulse', 4);
+        for (const method of ['eventOn', 'eventOnce', 'eventMakeFirst', 'eventMakeLast']) {
+            a[method]('pulse', () => assert.fail('stale registration'));
+        }
+        assert.deepEqual([hostCalls, a.__rikkaEventApi.__registrySize() - before], [[], 0]);
+        a.initializeGlobal('LateFrameValue', 1);
+        assert.equal(Object.hasOwn(h.window, 'LateFrameValue'), false);
+        const [fresh, peer] = await ordinaryPair(h, () => h.select('B', '3'));
+        peer.eventOnce('pulse', n => heard.push(n));
+        await fresh.eventEmitAndWait('pulse', 5);
+        assert.deepEqual(heard, [1, 2, 5]);
+        assert.deepEqual(hostCalls, [5]);
+    });
+}
+
+test('R02 expired owner: no silent write loss, explicit descriptor takeover survives cleanup', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    a.initializeGlobal('Shared', 1);
+    const old = Object.getOwnPropertyDescriptor(h.window, 'Shared');
+    a.frameElement.remove();
+    // Raw host and parent writes have the same receiver. Require an observable refusal.
+    const pending = b.waitGlobalInitialized('Shared');
+    assert.throws(() => { h.window.Shared = 2; }, TypeError);
+    assert.throws(() => { a.parent.Shared = 9; }, TypeError);
+    assert.equal(h.window.Shared, undefined);
+    Object.defineProperty(h.window, 'Shared', { configurable: true, writable: true, value: 2 });
+    shimUtil.initializeGlobal('Shared', 2);
+    assert.equal(await pending, 2);
+    old.set(3);
+    a.initializeGlobal('Shared', 4);
+    h.teardownScriptIframe(a.frameElement);
+    assert.equal(await b.waitGlobalInitialized('Shared'), 2);
+    assert.equal(h.window.Shared, 2);
+});
+
+test('R02 transfer revokes previous publisher and protects replacement descriptors', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    h.window.Data = 1;
+    a.initializeGlobal('Data', 0);
+    a.initializeGlobal('External', 2);
+    const external = () => 3;
+    Object.defineProperty(h.window, 'External', { get: external, set: undefined });
+    a.initializeGlobal('External', 0);
+    a.initializeGlobal('Shared', 4);
+    const stale = Object.getOwnPropertyDescriptor(h.window, 'Shared');
+    b.initializeGlobal('Shared', 5);
+    a.initializeGlobal('Shared', 6);
+    stale.set(7);
+    assert.equal(h.window.Shared, 5);
+    assert.throws(() => { a.parent.Shared = 8; }, TypeError);
+    h.teardownScriptIframe(a.frameElement);
+    assert.deepEqual([h.window.Data, h.window.External, h.window.Shared], [1, 3, 5]);
+    assert.equal(Object.getOwnPropertyDescriptor(h.window, 'External').get, external);
+});
+
+for (const early of [true, false]) {
+    test('R03 undefined publication, early=' + early, async t => {
+        const h = host(t);
+        const [a, b] = await ordinaryPair(h, h.boot);
+        if (early) a.initializeGlobal('Maybe', undefined);
+        const ready = b.waitGlobalInitialized('Maybe');
+        if (!early) a.initializeGlobal('Maybe', undefined);
+        await assertReleased(ready);
+        assert.ok(Object.hasOwn(b, 'Maybe'));
+        await assertReleased(b.waitGlobalInitialized('Maybe'));
+        await assertReleased(shimUtil.waitGlobalInitialized('Maybe'));
+        assert.equal(eventSource.events.global_Maybe_initialized?.length ?? 0, 0);
+        b.initializeGlobal('Maybe', 42);
+        h.teardownScriptIframe(a.frameElement);
+        assert.equal(b.Maybe, 42);
+        assert.equal(await b.waitGlobalInitialized('Maybe'), 42);
+    });
+}
+
+test('R03 expired getter is absent until live publication or consumer disposal', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    a.initializeGlobal('Lost', undefined);
+    a.frameElement.remove();
+    const waiting = b.waitGlobalInitialized('Lost');
+    h.teardownScriptIframe(a.frameElement);
+    await new Promise(setImmediate);
+    assert.equal(Object.hasOwn(b, 'Lost'), false);
+    assert.equal(eventSource.events.global_Lost_initialized.length, 1);
+    h.teardownScriptIframe(b.frameElement);
+    await assertReleased(waiting);
+    assert.equal(eventSource.events.global_Lost_initialized.length, 0);
+});
+
+test('R02 host write in the expired session must not silently disappear on release', async t => {
+    const h = host(t);
+    const [a] = await ordinaryPair(h, h.boot);
+    a.initializeGlobal('Claim', 1);
+    a.frameElement.remove();
+    h.binding.id = 'B';
+    let rejected = false;
+    try { h.window.Claim = 2; } catch (e) {
+        assert.ok(e instanceof TypeError);
+        rejected = true;
+    }
+    a.initializeGlobal('LateClaim', 3);
+    h.teardownScriptIframe(a.frameElement);
+    assert.deepEqual({ rejected, retained: Object.hasOwn(h.window, 'Claim') },
+        { rejected: true, retained: false });
+    assert.equal(Object.hasOwn(h.window, 'LateClaim'), false);
+});

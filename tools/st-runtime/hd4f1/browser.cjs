@@ -732,3 +732,42 @@ test('F14.2A old snapshot and retained script cannot affect a replacement chat',
     });
     assert.deepEqual(result, [false, true, 17, false, false, 0]);
 });
+
+test('R2 public APIs before teardown: stale emitter, explicit takeover and undefined', async t => {
+    const page = await open(t, [script('owner', `
+        parent.fixture.write = v => { parent.HdClaim = v; };
+        initializeGlobal('HdClaim', 1);
+    `), script('peer', 'parent.fixture.peer = true;')]);
+    const results = await page.evaluate(async () => {
+        const frame = document.getElementById('TH-script--owner');
+        const owner = frame.contentWindow;
+        const peer = document.getElementById('TH-script--peer').contentWindow;
+        const { eventEmit, eventEmitAndWait, eventOnce, initializeGlobal: publish } = owner;
+        const calls = [];
+        peer.eventOn('hd_ping', n => calls.push(n));
+        await eventEmit('hd_ping', 1);
+        const ready = peer.waitGlobalInitialized('HdMaybe');
+        publish('HdMaybe', undefined);
+        await ready;
+        const exposed = Object.hasOwn(peer, 'HdMaybe');
+        const api = owner.__rikkaEventApi;
+        frame.remove();
+        // No await between removal and the two dispatch attempts.
+        const queued = eventEmit('hd_ping', 2);
+        const sync = eventEmitAndWait('hd_ping', 3);
+        const before = api.__registrySize();
+        eventOnce('hd_ping', () => calls.push(99));
+        const delta = api.__registrySize() - before;
+        const stillOwned = Object.hasOwn(window, 'HdClaim');
+        if (stillOwned) {
+            try { fixture.write(9); } catch {}
+            if (window.HdClaim === 9) throw Error('retired write succeeded');
+        }
+        Object.defineProperty(window, 'HdClaim', { configurable: true, value: 4 });
+        publish('HdClaim', 5);
+        await Promise.all([queued, sync]);
+        await peer.eventEmitAndWait('hd_ping', 6);
+        return [calls, delta, exposed, window.HdClaim, Object.hasOwn(window, 'HdMaybe')];
+    });
+    assert.deepEqual(results, [[1, 6], 0, true, 4, false]);
+});
