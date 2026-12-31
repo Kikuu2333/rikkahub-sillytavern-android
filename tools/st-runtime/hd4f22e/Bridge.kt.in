@@ -1,0 +1,212 @@
+package fixture
+
+import me.rerere.rikkahub.data.st.runtime.*
+import me.rerere.rikkahub.data.model.*
+import me.rerere.ai.ui.UIMessage
+import kotlin.uuid.Uuid
+import org.json.JSONObject
+import android.webkit.WebView
+import me.rerere.rikkahub.ui.components.richtext.PanelMountState
+import me.rerere.rikkahub.ui.components.richtext.PanelBridge
+
+private annotation class JavascriptInterface
+
+private object Trial {
+    const val BASE_URL = "https://appassets.androidplatform.net/st-runtime/"
+    val ai = MessageNode(messages = listOf(UIMessage.assistant("same"), UIMessage.assistant("same")))
+    val user = UIMessage.user("user").toMessageNode()
+    val original = Conversation(assistantId = Uuid.random(), messageNodes = listOf(ai, user))
+    val chat = original.id.toString()
+    val owner = RuntimeBinding(chat, original.assistantId.toString(), 12)
+    var binding = owner
+    var current = original
+    val main = WebView()
+    var webView: WebView? = main
+    val pageReady = true
+    val auxWebViews = mutableMapOf<WebView,String>()
+    val port = TavernMessagePort(chat, { current.messageRows(null,it) }, { _,_ -> false })
+    var messagePort: TavernMessagePort? = port
+    val calls = mutableListOf<String>()
+    fun fireEvent(name:String, payload:String) { calls.add(name) }
+
+    private val mainHandler = object {
+        val queue = ArrayDeque<() -> Unit>()
+        fun post(task: () -> Unit) { queue.addLast(task) }
+    }
+    // INBOX
+    // CONSTRUCTOR
+        // OWNER
+        // ACCEPTS
+        // RENDER
+        // TAKE
+        // HOST
+        // LIFECYCLE
+            calls.add(name)
+        }
+    }
+
+    fun command(source:WebView, eventName:String): Boolean {
+        val eventPayload = "{}"
+        var ok = false
+        fun ack(value:Boolean, error:String = "") { ok = value }
+        when ("emit_event") {
+            // COMMAND
+        }
+        return ok
+    }
+
+    class Panel(node:MessageNode = ai, val key:String = "${node.id}#${node.currentMessage.id}#2") {
+        val host = WebView()
+        val mount = PanelMountState().apply {
+            attach(host)
+            submit("<div>r1</div>", null, key)
+        }
+        val html = PanelBridge(android.os.Handler(android.os.Looper.getMainLooper()), mount) {}
+        val bridge = TavernJsBridge(host,true,chat,key) { mount.renderRequest(host,key) }
+        fun changeHtml(value:String) = mount.submit("<div>$value</div>", null, key)
+        init {
+            auxWebViews[host] = "panel"
+            bridge.panelNavigation(BASE_URL+"panel.html")
+        }
+        fun begin() = bridge.beginPanelRender(html.getPendingRenderId().orEmpty())
+        fun done(ticket:String) = bridge.panelRendered(ticket)
+        fun park() { host.listener.onViewDetachedFromWindow(host) }
+        fun attach() { host.listener.onViewAttachedToWindow(host) }
+    }
+
+    val receiver = TavernJsBridge(main)
+    var wakeups = 0
+    lateinit var box: TavernInbox
+    lateinit var token: String
+    fun reset() {
+        current = original
+        binding = owner
+        webView = main
+        messagePort = port
+        auxWebViews.clear()
+        box = TavernInbox(chat) { wakeups++ }
+        TavernEvents.host = box
+        token = box.open()
+    }
+    fun take() = receiver.takeTavernEvent(token)
+    fun run() {
+        reset()
+        val p = Panel()
+        val q = Panel(user)
+        val a = p.begin()
+        val b = q.begin()
+        check(a.isNotEmpty() && b.isNotEmpty() && a != b)
+        check(!p.done(b) && !q.done(a) && !p.done("""{"messageId":1,"isUser":true}"""))
+        check(p.done(a) && !p.done(a) && p.begin().isEmpty() && q.done(b))
+        check(p.bridge.takeTavernEvent(token) == "null")
+        current = original.copy(messageNodes = listOf(UIMessage.user("insert").toMessageNode(),ai,user))
+        val first = JSONObject(take())
+        val second = JSONObject(take())
+        check(first.getString("name") == "character_message_rendered" && first.getString("node") == ai.id.toString())
+        check(second.getString("name") == "user_message_rendered" && second.getString("branch") == user.currentMessage.id.toString())
+        check(first.getInt("floor") == 1 && second.getInt("floor") == 2)
+        println("RECEIPTS [$first,$second]")
+        check(take() == "null" && wakeups == 2)
+        println("T01-04/08/13 trusted AI/user, insertion, two views and wrong ticket OK")
+        for (key in listOf("", "panel#fake", ai.id.toString(), "${ai.id}#${user.currentMessage.id}")) {
+            check(Panel(key = key).begin().isEmpty())
+        }
+        val unattached = Panel()
+        unattached.park()
+        check(unattached.begin().isEmpty())
+        unattached.attach()
+        check(unattached.bridge.beginPanelRender("other request").isEmpty())
+        auxWebViews[unattached.host] = "extension"
+        check(unattached.begin().isEmpty())
+        check(receiver.beginPanelRender("r1").isEmpty() && !receiver.panelRendered(b))
+        for (name in listOf("panel_rendered","user_message_rendered","character_message_rendered",
+            "mvu_ready","mvu_error","macros_updated","js_slash_commands_updated","js_function_tools_updated")) {
+            p.bridge.emitEvent(name,"{}")
+            p.bridge.emitHostEvent(name,"{}")
+            check(!command(p.host,name))
+        }
+        check(calls.isEmpty())
+        receiver.emitEvent("script_ready","{}")
+        check(command(p.host,"custom") && calls == listOf("script_ready","custom"))
+        println("T04-05/14 reserved surfaces blocked, main and ordinary event control OK")
+
+        for (switched in listOf(false,true)) {
+            reset()
+            bindEventInbox(owner)
+            token = TavernEvents.host!!.open()
+            val queued = Panel()
+            check(queued.done(queued.begin()))
+            check(main.js.isEmpty() && mainHandler.queue.size == 1)
+            if (switched) binding = binding.bind("B",null).bind(chat,owner.assistantId)
+            mainHandler.queue.removeFirst()()
+            if (switched) {
+                check(main.js.isEmpty() && take() == "null")
+            } else {
+                check(main.js.single() == "window.__rikkaDrain?.()" && take() != "null")
+                main.js.clear()
+            }
+        }
+        println("T11 actual bindEventInbox wakeup vs ABA before main post OK")
+        val changes = mapOf<String,Panel.() -> Unit>(
+            "switch" to { binding = binding.bind("B",null) },
+            "ABA" to { binding = binding.bind("B",null).bind(chat,owner.assistantId) },
+            "same chat new generation" to { binding = RuntimeBinding(chat,owner.assistantId,13) },
+            "main replacement" to { webView = WebView() },
+            "main reload" to { token = box.open() },
+            "new inbox" to { TavernEvents.host = TavernInbox(chat) {} },
+            "port replaced" to { messagePort = null },
+            "delete" to { current = original.copy(messageNodes = listOf(user)) },
+            "floor reused" to { current = original.copy(messageNodes = listOf(UIMessage.assistant("same").toMessageNode(), user)) },
+            "swipe same text" to { current = original.copy(messageNodes = listOf(ai.copy(selectIndex = 1-ai.selectIndex),user)) },
+            "edit" to { current = original.copy(messageNodes = listOf(ai.copy(messages = ai.messages.map {
+                it.copy(parts = UIMessage.assistant("edited").parts)
+            }),user)) },
+            "request" to { changeHtml("r2") },
+            "content ABA" to { changeHtml("r2"); changeHtml("r1") },
+            "retired" to { mount.retire() },
+            "park mount" to { mount.unbindHeight() },
+            "different view" to { mount.attach(WebView()) },
+            "removed" to { auxWebViews.remove(host) },
+            "parked" to { park() },
+            "reattached" to { park(); attach() },
+            "navigation" to { bridge.panelNavigation("about:blank") },
+            "document reuse" to { bridge.panelNavigation(BASE_URL+"panel.html") },
+        )
+        for ((name,change) in changes) {
+            for (queued in listOf(false,true)) {
+                reset()
+                val panel = Panel()
+                val ticket = panel.begin().also { check(it.isNotBlank()) }
+                if (queued) check(panel.done(ticket))
+                panel.change()
+                check(!panel.done(ticket)) { "admission $name" }
+                check(take() == "null") { "delivery $name" }
+            }
+            println("T06-11 $name before and after acceptance OK")
+        }
+        reset()
+        val live = Panel()
+        val originalId = live.html.getPendingRenderId()
+        live.changeHtml("r1")
+        check(originalId != null && live.html.getPendingRenderId() == originalId)
+        live.mount.onPageReady()
+        live.mount.tryMountIfNeeded()
+        check(live.host.js.any { it.contains(originalId) && it.contains("__rikkaPanelMount") })
+        val stale = live.begin()
+        live.changeHtml("r2")
+        val next = live.begin()
+        check(!live.done(stale) && live.done(next) && take() != "null")
+        live.park()
+        live.attach()
+        check(live.begin() == "")
+        live.changeHtml("r3")
+        check(live.done(live.begin()) && take() != "null" && take() == "null")
+        box.reset()
+        live.changeHtml("r4")
+        check(live.done(live.begin()))
+        token = box.open()
+        check(take() != "null" && take() == "null")
+        println("T09/10/12 supersession, genuine new render, startup and single consumption OK")
+    }
+}
+fun main() = Trial.run()

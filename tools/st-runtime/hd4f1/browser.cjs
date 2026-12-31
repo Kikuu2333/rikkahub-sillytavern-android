@@ -801,3 +801,28 @@ test('R2.1 P01 and P02 real iframe republish and host takeover before release', 
     });
     assert.deepEqual(result, [[1, 2, 3, 4], true, 4, 6, true]);
 });
+
+test('F14.2B main document resolves panel receipts to live numeric floors', async t => {
+    const page = await open(t, [script('render-listener', `
+        parent.fixture.rendered = [];
+        for (const name of ['character_message_rendered', 'user_message_rendered']) {
+            eventOn(name, (...args) => parent.fixture.rendered.push([name, ...args]));
+        }
+    `)]);
+    const seen = await page.evaluate(async () => {
+        const f = fixture;
+        const row = { ...f.row, is_user: false, message_id: 1 };
+        const user = { ...f.row, is_user: true, id: 'user', message_id: 0 };
+        RikkaBridge.readMessageRows = () => JSON.stringify({ token: f.generation,
+            snapshot: { rows: [user, row], count: 2, last: row.id, chat: f.chat, offset: 0 } });
+        const event = { name: 'character_message_rendered', chat: f.chat, node: row.id,
+            branch: 'b', text: 'two', swipe: 1, floor: 1 };
+        const queue = [event, { ...event, name: 'user_message_rendered', node: 'user', floor: 0 },
+            { ...event, node: 'user', floor: 0 }, { ...event, floor: 0 }, { ...event, branch: 'a' }, { ...event, swipe: 0 },
+            { ...event, text: 'old' }, { ...event, node: 'deleted' }, { ...event, chat: 'B' }];
+        RikkaBridge.takeTavernEvent = () => JSON.stringify(queue.shift() || null);
+        await window.__rikkaDrain();
+        return f.rendered;
+    });
+    assert.deepEqual(seen, [['character_message_rendered', 1], ['user_message_rendered', 0]]);
+});
