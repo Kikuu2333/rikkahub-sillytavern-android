@@ -34,8 +34,26 @@ internal class PanelTouch(private val container: ViewGroup, private val web: Web
         web.addOnAttachStateChangeListener(this)
         web.addJavascriptInterface(object {
             @JavascriptInterface
-            fun range(id: Int, up: Boolean, down: Boolean, latched: Boolean, blocksRoot: Boolean) {
-                main.post { dispatchUnused(gesture.update(id, up, down, latched, blocksRoot)) }
+            fun rangeV2(
+                id: Int,
+                seq: Int,
+                start: Int,
+                chain: Int,
+                barrier: Boolean,
+                selecting: Boolean,
+                owner: Int,
+                room: Int,
+                direction: Int,
+            ) {
+                main.post {
+                    val previous = gesture.outerDirection
+                    val delta = gesture.report(id, seq, start, chain, barrier, selecting, owner, room, direction)
+                    if (previous != gesture.outerDirection) {
+                        parentMoved = false
+                        remainder = 0f
+                    }
+                    dispatchUnused(delta)
+                }
             }
         }, "RikkaPanelScroll")
     }
@@ -51,7 +69,7 @@ internal class PanelTouch(private val container: ViewGroup, private val web: Web
             val x = event.x / web.width.coerceAtLeast(1)
             val y = event.y / web.width.coerceAtLeast(1)
             web.evaluateJavascript("!!window.__rikkaScroll?.begin($id,$x,$y)") { ready ->
-                if (ready != "true") dispatchUnused(gesture.update(id, false, false, false))
+                if (ready != "true") dispatchUnused(gesture.report(id, 1, 3, 0, false, false, 0, 0, 0))
             }
         }
         if (token == null) return
