@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F21-C 手势验收</title>
+<style>
+#f21c { font:16px/1.6 system-ui; background:#f7f9ff; color:#182941; padding:8px }
+#f21c button, #f21c input { font:inherit; margin:3px; max-width:90% }
+#f21c .edge { display:block; padding:4px; background:#154d74; color:white }
+#f21c .end { background:#862e23 }
+#f21c .well { overflow-y:auto; height:190px; border:3px solid #258270 }
+#f21c .strip { white-space:nowrap; overflow-x:auto; background:#fbe4ac }
+#f21c p { border-bottom:1px solid #c6d5df; padding:8px 0; margin:0 }
+#f21c output { font:13px monospace; display:block }
+</style>
+<section id="f21c">
+  <b class="edge">正文顶部 ▴ F21-C</b>
+  <nav><button>短面板</button><button>独立内滚</button><button>长正文</button><button>混合</button></nav>
+  <output>触摸位置</output>
+  <article></article>
+  <button class="tap">点击 0</button><input placeholder="在此输入文字" aria-label="输入测试">
+  <button class="open">弹窗</button><dialog>弹窗内也可以选中文字。<button>关闭</button></dialog>
+  <p>长按选择这句话，拖动选择柄并复制。</p>
+  <div class="strip">横向起点 ◂ 向左拖动查看隐藏文字 · 一 · 二 · 三 · 四 · 五 · 六 · 七 · 八 · 九 · 十 ▸ 横向终点</div>
+  <b class="edge end">正文底部 ▾ F21-C</b>
+</section>
+<script>
+(() => {
+  const panel = document.getElementById('f21c');
+  const get = selector => panel.querySelector(selector);
+  const rows = (count, name) => Array.from({length:count}, (_, i) =>
+    '<p>' + name + ' ' + (i+1) + '　沿着河岸慢慢走，留意每一盏灯的编号。</p>').join('');
+  const well = '<div class="well"><b class="edge">内层顶部 ▴</b>' + rows(32,'内层') +
+    '<b class="edge end">内层底部 ▾</b></div>';
+  function render(mode) {
+    get('article').innerHTML = (mode % 2 ? well : '') + (mode >= 2 ? rows(220,'正文') : '');
+    panel.querySelectorAll('nav button').forEach((button, i) => button.disabled = mode === i);
+  }
+  panel.querySelectorAll('nav button').forEach((button, i) => button.onclick = () => render(i));
+  let count = 0;
+  get('.tap').onclick = e => e.target.textContent = '点击 ' + (++count);
+  get('.open').onclick = () => get('dialog').showModal();
+  get('dialog button').onclick = () => get('dialog').close();
+  for (const type of ['touchstart','touchmove','touchend','touchcancel']) {
+    panel.addEventListener(type, () => {
+      get('output').textContent = type + ' 根 ' + Math.round(window.scrollY) +
+        ' 内 ' + Math.round(get('.well')?.scrollTop || 0);
+    }, {passive:true});
+  }
+  render(0);
+})();
+</script>
+</html>

@@ -1,0 +1,90 @@
+// Minimal collaborators for interop.py. One finger, every MOVE in the trace exceeds slop.
+enum class PointerEventPass { Initial, Main, Final }
+object IntSize
+class MotionEvent(val actionMasked: Int) { companion object { const val ACTION_DOWN = 0 } }
+class PointerEvent(val action: Int) {
+    val changes = listOf(this)
+    val internalPointerEvent get() = this
+    var suppressMovementConsumption = false
+    val pressed = action != 1
+    val position = 20
+    var isConsumed = false
+    fun consume() { isConsumed = true }
+    fun changedToDownIgnoreConsumed() = action == 0
+    fun changedToUpIgnoreConsumed() = action == 1
+    fun toMotionEventScope(offset: Offset, block: (MotionEvent) -> Unit) = block(MotionEvent(action))
+    fun toCancelMotionEventScope(offset: Offset, block: (MotionEvent) -> Unit) = block(MotionEvent(3))
+}
+fun List<PointerEvent>.fastAll(test: (PointerEvent)->Boolean) = all(test)
+fun List<PointerEvent>.fastAny(test: (PointerEvent)->Boolean) = any(test)
+fun List<PointerEvent>.fastForEach(block: (PointerEvent)->Unit) = forEach(block)
+object SystemClock { fun uptimeMillis() = 0L }
+fun emptyCancelMotionEventScope(t: Long, block: (MotionEvent)->Unit) = block(MotionEvent(3))
+class Offset(val x:Float, val y:Float) { companion object { val Zero = Offset(0f,0f) } }
+object View
+// SIGN
+fun composeToViewOffset(value:Float) = -value.toInt()
+fun toNestedScrollSource(type:Int) = type
+abstract class Filter {
+    val layoutCoordinates get() = this
+    fun localToRoot(offset:Offset) = offset
+    abstract val shareWithSiblings:Boolean
+    abstract fun onPointerEvent(pointerEvent:PointerEvent, pass:PointerEventPass, bounds:IntSize)
+    abstract fun onCancel()
+    abstract fun onNestedScroll(target:View,dxConsumed:Int,dyConsumed:Int,dxUnconsumed:Int,
+                                dyUnconsumed:Int,type:Int,consumed:IntArray)
+}
+object DragDetectionState {
+    class AwaitGesturePickup(val initialDown:PointerEvent?, val pointerId:Int)
+}
+class Replay : Filter() {
+    // STATES
+    // FILTER
+    // HOLDER
+    // PICKUP
+    val events = mutableListOf<Int>()
+    val dispatcher get() = this
+    val isNestedScrollingEnabled = true
+    val parent = mutableListOf<Float>()
+    private var pickup = false
+    private val waiting = DragDetectionState.AwaitGesturePickup(PointerEvent(0),0)
+    fun dispatchPostScroll(consumed:Offset, available:Offset, source:Int):Offset {
+        parent.add(available.y)
+        return available
+    }
+    fun moveToAwaitDownState() { pickup = false }
+    fun moveToAwaitTouchSlopState(down:PointerEvent,id:Int,change:Int) { pickup = false }
+    fun onTouchEvent(e:MotionEvent):Boolean { events.add(e.actionMasked); return true }
+    fun send(action:Int) {
+        val event = PointerEvent(action)
+        onPointerEvent(event, PointerEventPass.Initial, IntSize)
+        onPointerEvent(event, PointerEventPass.Main, IntSize)
+        if (!pickup && action == 2) {
+            if (event.isConsumed) pickup = true else event.consume()
+        }
+        if (pickup) processAwaitGesturePickup(event, PointerEventPass.Final, waiting)
+        onPointerEvent(event, PointerEventPass.Final, IntSize)
+    }
+}
+fun main() {
+    val old = Replay()
+    old.send(0); old.send(2); old.send(2); old.send(1)
+    check(old.events == listOf(0,2,3))
+    val toggle = Replay()
+    toggle.send(0); toggle.disallowIntercept = true; toggle.send(2)
+    toggle.disallowIntercept = false
+    toggle.send(2); toggle.send(2); toggle.send(2); toggle.send(1)
+    check(toggle.events == listOf(0,2,2,2,3))
+    val nested = Replay()
+    nested.send(0); nested.disallowIntercept = true; nested.send(2)
+    for (dy in listOf(12,-7)) {
+        nested.send(2)
+        val used = IntArray(2)
+        nested.onNestedScroll(View,0,0,0,dy,0,used)
+        check(used[1] == dy)
+    }
+    nested.send(2); nested.send(1)
+    check(nested.parent == listOf(-12f,7f))
+    check(nested.events == listOf(0,2,2,2,2,1))
+    println("old=${old.events} toggle=${toggle.events} nested=${nested.events} parent=${nested.parent}")
+}

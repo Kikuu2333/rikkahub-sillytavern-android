@@ -1,0 +1,156 @@
+package me.rerere.rikkahub.ui.components.richtext
+
+import android.annotation.SuppressLint
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Inject through the window, including AndroidComposeView, rather than calling the listener. */
+class PanelTouchTest {
+    @get:Rule val compose = createComposeRule()
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private lateinit var list: LazyListState
+    private lateinit var web: WebView
+    private val actions = mutableListOf<Int>()
+    private val location = IntArray(2)
+    private var downTime = 0L
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun show(body: String) {
+        val script = instrumentation.targetContext.assets.open("st-runtime/panel-scroll.js")
+            .bufferedReader().use { it.readText() }
+        val ready = CountDownLatch(1)
+        compose.setContent {
+            list = rememberLazyListState()
+            LazyColumn(Modifier.height(360.dp), state = list) {
+                item {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().height(280.dp),
+                        factory = { context ->
+                            val frame = FrameLayout(context)
+                            web = WebView(context)
+                            frame.addView(web, -1, -1)
+                            web.settings.javaScriptEnabled = true
+                            val touch = PanelTouch(frame, web)
+                            web.setOnTouchListener { _, event ->
+                                actions.add(event.actionMasked)
+                                touch.onTouch(event)
+                                false
+                            }
+                            web.webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView, url: String?) {
+                                    view.postVisualStateCallback(1L, object : WebView.VisualStateCallback() {
+                                        override fun onComplete(requestId: Long) = ready.countDown()
+                                    })
+                                }
+                            }
+                            val html = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+                                <script>$script</script><body style="margin:0">$body</body>"""
+                            web.loadDataWithBaseURL("https://example.invalid/", html, "text/html", "UTF-8", null)
+                            frame
+                        },
+                        onRelease = { it.removeAllViews(); web.destroy() },
+                    )
+                }
+                item { Spacer(Modifier.height(1200.dp)) }
+            }
+        }
+        assertTrue(ready.await(15, TimeUnit.SECONDS))
+        compose.runOnIdle { web.getLocationOnScreen(location) }
+    }
+
+    private fun send(action: Int, y: Int) {
+        val now = SystemClock.uptimeMillis()
+        if (action == MotionEvent.ACTION_DOWN) downTime = now
+        val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+        val coords = MotionEvent.PointerCoords().apply {
+            x = location[0] + web.width / 2f
+            this.y = location[1] + web.height * y / 100f
+            pressure = 1f
+        }
+        val event = MotionEvent.obtain(
+            downTime, now, action, 1, arrayOf(pointer), arrayOf(coords),
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
+        try {
+            instrumentation.sendPointerSync(event)
+        } finally {
+            event.recycle()
+        }
+        val frame = CountDownLatch(1)
+        web.postOnAnimation { frame.countDown() }
+        assertTrue(frame.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun drag(through: IntProgression) {
+        for (y in through) send(MotionEvent.ACTION_MOVE, y)
+    }
+
+    private fun offset() = compose.runOnIdle { list.firstVisibleItemScrollOffset }
+
+    @Test fun shortPanelMovesListWithoutCancellingWebView() {
+        show("<button>Tap</button>")
+        send(MotionEvent.ACTION_DOWN, 85)
+        drag(80 downTo 35 step 5)
+        send(MotionEvent.ACTION_UP, 35)
+        compose.runOnIdle {
+            assertTrue(list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0)
+            assertEquals(MotionEvent.ACTION_UP, actions.last())
+            assertTrue(MotionEvent.ACTION_CANCEL !in actions)
+        }
+    }
+
+    @Test fun longDocumentKeepsMovesAndReceivesCancel() {
+        show("<div style='height:4000px'>Long</div>")
+        compose.waitUntil(5000) { compose.runOnUiThread { web.canScrollVertically(1) } }
+        send(MotionEvent.ACTION_DOWN, 85)
+        drag(80 downTo 25 step 5)
+        send(MotionEvent.ACTION_CANCEL, 25)
+        compose.runOnIdle {
+            assertTrue(web.scrollY > 0)
+            assertEquals(0, list.firstVisibleItemScrollOffset)
+            assertEquals(MotionEvent.ACTION_CANCEL, actions.last())
+        }
+    }
+
+    @Test fun innerScrollThenListThenReverseWithoutLifting() {
+        show("<div style='height:240px;overflow-y:auto' onscroll='document.title=this.scrollTop'>" +
+            "<div style='height:320px'>Inner</div></div>")
+        send(MotionEvent.ACTION_DOWN, 80)
+        drag(75 downTo 60 step 5)
+        assertEquals(0, offset())
+        drag(55 downTo 15 step 5)
+        val atEdge = offset()
+        assertTrue(atEdge > 0)
+        compose.waitUntil(5000) { compose.runOnUiThread { (web.title?.toFloatOrNull() ?: 0f) >= 79f } }
+        drag(20..45 step 5)
+        send(MotionEvent.ACTION_UP, 45)
+        assertEquals(atEdge, offset())
+        compose.waitUntil(5000) { compose.runOnUiThread { (web.title?.toFloatOrNull() ?: 80f) < 79f } }
+        compose.runOnIdle {
+            assertTrue(web.title!!.toFloat() < 80f)
+            assertTrue(MotionEvent.ACTION_CANCEL !in actions)
+            assertEquals(MotionEvent.ACTION_UP, actions.last())
+        }
+    }
+}

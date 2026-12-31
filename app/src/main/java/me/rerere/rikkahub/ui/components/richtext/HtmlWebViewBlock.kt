@@ -631,7 +631,8 @@ private fun createPanelContainer(
         isFocusable = false
         isFocusableInTouchMode = false
         isLongClickable = false
-        setOnTouchListener { v, event ->
+        val touch = if (inline) PanelTouch(container, this) else null
+        setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                 if (inline && lease.session.open) ActivePanelWebViewPool.touch(resourceKey)
                 TavernRuntimeManager.recordWebViewBootStage("panel", key, "first_interaction")
@@ -640,9 +641,7 @@ private fun createPanelContainer(
                     isFocusableInTouchMode = true
                 }
             }
-            if (v is WebView && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
-                v.requestDisallowInterceptTouchEvent(false)
-            }
+            touch?.onTouch(event)
             false
         }
         webChromeClient = RikkaWebChromeClient(
@@ -655,6 +654,7 @@ private fun createPanelContainer(
         )
         webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                touch?.reset()
                 tavernBridge.invalidatePanelVariables()
                 super.onPageStarted(view, url, favicon)
             }
@@ -695,6 +695,7 @@ private fun createPanelContainer(
                 view: WebView,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
+                touch?.reset(rendererGone = true)
                 if (mountState.webView !== view) {
                     TavernRuntimeManager.unregisterAuxWebView(view)
                     (view.parent as? ViewGroup)?.removeView(view)
@@ -740,6 +741,7 @@ private fun createPanelContainer(
         )
         addJavascriptInterface(tavernBridge, "RikkaBridge")
         mountState.onPanelMount = {
+            touch?.reset()
             container.event("mount")
             container.begin("mount")
         }
