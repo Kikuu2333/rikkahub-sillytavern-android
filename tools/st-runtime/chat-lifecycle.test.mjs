@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { eventSource, event_types } from '../../app/src/main/assets/st-runtime/vendor/st/events.js';
 import * as shimButton from '../../app/src/main/assets/st-runtime/shims/button-shims.js';
+import * as shimUtil from '../../app/src/main/assets/st-runtime/shims/util-shims.js';
 import * as shimEvent from '../../app/src/main/assets/st-runtime/shims/event-shims.js';
 
 const source = readFileSync(new URL('../../app/src/main/assets/st-runtime/runtime.js', import.meta.url), 'utf8');
@@ -49,7 +50,7 @@ function host(t, { observe = false, allowWarnings = false } = {}) {
     });
     const binding = { id: 'A', generation: '1', scripts: [] };
     const dependencies = {
-        window, eventSource, event_types, shimEvent, shimButton, shimUtil: {}, state, extT0: 0, LOG_PREFIX: '', CORE_BARE_GLOBALS: [],
+        window, eventSource, event_types, shimEvent, shimButton, shimUtil, state, extT0: 0, LOG_PREFIX: '', CORE_BARE_GLOBALS: [],
         document: {
             createElement(tag) {
                 if (tag === 'div') return Object.assign(makeHolder(), {
@@ -820,3 +821,150 @@ for (const mode of ['log only', 'timely', 'late']) {
         assert.deepEqual(commits, [expected]);
     });
 }
+
+// F14.2A: use production iframe bootstrap, frame API, emitter and teardown.
+async function ordinaryPair(h, start) {
+    h.window.Mvu ??= { version: 'parent' };
+    h.window.__rikkaButtonHub = shimButton.buttonHub;
+    h.binding.scripts = ['pub', 'sub'].map(id => ({ id, type: 'script', content: '' }));
+    const done = start();
+    h.fireTimers(80);
+    await new Promise(setImmediate);
+    const frames = h.frames.slice(-2);
+    const pair = await Promise.all(frames.map(frame => h.bootstrap(frame)));
+    for (const frame of frames) frame.dispatchEvent(new Event('load'));
+    await done;
+    return pair;
+}
+
+// Cancellation must have settled by the next task, even on a broken host
+// with no timer of its own. Keep the pre-fix controls finite.
+async function assertReleased(promise) {
+    const pending = Symbol('still waiting');
+    assert.equal(await Promise.race([promise, new Promise(done => setImmediate(done, pending))]), undefined);
+}
+
+test('frame globals: late and early, identity, host takeover and owner-specific disposal', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    const first = { read() { return this; } };
+    const wait = b.waitGlobalInitialized('Shared');
+    h.window.__rikkaInstallFrameApi(b); // duplicate bootstrap must not replace a live subscription
+    assert.equal(wait, b.TavernHelper._bind._waitGlobalInitialized('Shared'));
+    assert.equal(eventSource.events.global_Shared_initialized.length, 1);
+    a.TavernHelper.initializeGlobal('Shared', first);
+    assert.equal(await wait, first);
+    assert.equal(b.Shared.read(), first);
+    assert.equal(eventSource.events.global_Shared_initialized.length, 0);
+    assert.equal(await a.TavernHelper.waitGlobalInitialized('Shared'), first);
+    assert.equal(a.Shared, b.Shared);
+    const next = { n: 2 };
+    b.TavernHelper._bind._initializeGlobal('Shared', next);
+    assert.equal(a.Shared, next);
+    assert.equal(h.window.Shared, next);
+    a.initializeGlobal('Replaced', first);
+    h.window.Replaced = first; // even an identical value is a new host write
+    a.initializeGlobal('Local', first);
+    Object.defineProperty(b, 'Local', { value: 42 });
+    assert.equal(await b.waitGlobalInitialized('Local'), first);
+    assert.equal(b.Local, 42);
+    h.teardownScriptIframe(a.frameElement);
+    assert.equal(h.window.Replaced, first);
+    assert.equal(b.Shared, next);
+    assert.equal('Local' in h.window, false);
+    assert.equal('Shared' in a, false);
+    h.teardownScriptIframe(b.frameElement);
+    assert.equal('Shared' in h.window, false);
+    assert.equal(b.Local, 42);
+});
+
+test('frame globals: timeout unregisters, retry works, disposal cancels only that frame', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expired = a.waitGlobalInitialized('Never');
+    t.mock.timers.tick(30000);
+    await assertReleased(expired);
+    assert.equal(eventSource.events.global_Never_initialized.length, 0);
+    const retry = a.waitGlobalInitialized('Never');
+    const other = b.waitGlobalInitialized('Never');
+    assert.equal(eventSource.events.global_Never_initialized.length, 2);
+    h.teardownScriptIframe(a.frameElement);
+    await assertReleased(retry);
+    assert.equal(eventSource.events.global_Never_initialized.length, 1);
+    shimUtil.initializeGlobal('Never', 0);
+    assert.equal(await other, 0);
+    assert.equal(b.Never, 0);
+    assert.equal('Never' in a, false);
+    assert.equal(eventSource.events.global_Never_initialized.length, 0);
+});
+
+test('frame globals: generation changes during dispatch, before JS teardown', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    const barrier = Promise.withResolvers();
+    eventSource.on('global_Snapshot_initialized', () => barrier.promise);
+    let invoked = false;
+    b.eventOn('global_Snapshot_initialized', () => {
+        invoked = true;
+        b.initializeGlobal('Wrong', {});
+    });
+    const waiting = b.waitGlobalInitialized('Snapshot');
+    a.initializeGlobal('Snapshot', {});
+    h.binding.generation = '2';
+    barrier.resolve();
+    await new Promise(setImmediate);
+    assert.equal(invoked, false);
+    assert.equal('Wrong' in h.window, false);
+    assert.equal('Snapshot' in b, false);
+    assert.equal(h.window.Snapshot, undefined);
+    h.releaseChat();
+    await assertReleased(waiting);
+});
+
+test('frame globals: reload, A to B to A, pending promises and stale async publishers', async t => {
+    const h = host(t);
+    let [a, b] = await ordinaryPair(h, h.boot);
+    for (const start of [() => h.window.__rikkaMvuReload('1'), () => h.select('B', '2'), () => h.select('A', '3')]) {
+        const old = a.initializeGlobal;
+        old('Owned', { value: 1 });
+        const previous = b.waitGlobalInitialized('Future');
+        const delayed = Promise.withResolvers();
+        const job = delayed.promise.then(() => old('Late', { value: 2 }));
+        assert.equal(eventSource.events.global_Future_initialized.length, 1);
+        [a, b] = await ordinaryPair(h, start);
+        await assertReleased(previous);
+        assert.equal(eventSource.events.global_Future_initialized.length, 0);
+        delayed.resolve();
+        await job;
+        assert.equal('Late' in h.window, false);
+        assert.equal('Owned' in h.window, false);
+        const fresh = b.waitGlobalInitialized('Fresh');
+        a.initializeGlobal('Fresh', 5);
+        assert.equal(await fresh, 5);
+    }
+});
+
+test('frame globals: host and prototype collisions and a superseded document fail closed', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    const proto = Object.getPrototypeOf(h.window);
+    Object.defineProperty(h.window, 'Fixed', { value: 7 });
+    h.window.External = 8;
+    for (const name of ['Fixed', 'External', '__proto__', 'constructor', 'RikkaBridge', 'TavernHelper']) {
+        a.initializeGlobal(name, {});
+    }
+    assert.equal(h.window.Fixed, 7);
+    assert.equal(h.window.External, 8);
+    assert.equal(Object.getPrototypeOf(h.window), proto);
+    assert.equal('RikkaBridge' in h.window, false);
+    assert.equal(typeof h.window.TavernHelper.eventOn, 'function');
+    const pending = b.waitGlobalInitialized('Detached');
+    b.document = {};
+    a.initializeGlobal('Detached', 3);
+    b.initializeGlobal('Stale', 1);
+    assert.equal('Detached' in b, false);
+    assert.equal('Stale' in h.window, false);
+    h.teardownScriptIframe(b.frameElement);
+    await assertReleased(pending);
+});

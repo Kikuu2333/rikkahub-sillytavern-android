@@ -114,7 +114,16 @@ test('B06/B07/B08/B16 wiring audit: no success in completion cleanup or Compose 
     assert.match(generation, /onSuccess \{[\s\S]*committed = \{ _, saved -> events\.complete\(saved\)/);
     assert.match(generation, /CancellationException\) \{\s*events\.cancel\(\)/);
     const save = service.slice(service.indexOf('private suspend fun saveConversationLocked'), service.indexOf('fun translateMessage'));
-    assert.match(save, /insertConversation\(toSave\)[\s\S]*updateConversation\(toSave\)[\s\S]*committed\?\.invoke/);
+    // New sessions and stamped updates are alternatives, not consecutive calls.
+    // Both the native edit and the normal save must hand off receipts after storage.
+    const write = save.slice(save.indexOf('suspend fun write()'), save.indexOf('if (edit != null)'));
+    assert.match(write, /if \(!exists\)\s*\{\s*conversationRepo\.insertSession\(toSave\)/);
+    assert.match(write, /else\s*\{\s*conversationRepo\.updateConversation\(toSave, allowShrink, expectedStamp = checkNotNull\(source\)\)/);
+    const [edit, normal] = save.split('val stored = write()');
+    assert.match(edit, /database\.withTransaction[\s\S]*updateNativeEdit\(toSave, baseline, allowShrink\)[\s\S]*write\(\)[\s\S]*owner\.publishEdit\(edit\)/);
+    assert.match(edit, /owner\.recordCommit\(source, stored\)[\s\S]*owner\.eventReceipts\.committed\(edit\.receipts\)[\s\S]*committed\?\.invoke\(edit\.before, toSave\)/);
+    assert.match(normal, /recordCommit\(source, stored\)[\s\S]*eventReceipts\.committed\(receipts\)[\s\S]*committed\?\.invoke\(before, toSave\)/);
+    assert.equal(save.match(/committed\?\.invoke\(/g)?.length, 2);
     const loop = read('data/ai/GenerationLoop.kt');
     assert.match(loop, /if \(toolCalls.isEmpty\(\)\) \{\s*val reply = messages.last\(\)[^{}]+onFinalReply\(reply\)\s*break/);
     assert.equal(loop.match(/onFinalReply\(reply\)/g).length, 1);

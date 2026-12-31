@@ -655,3 +655,80 @@ test('F19 only the explicit script identity is passed to the document snapshot',
         first: Array(3).fill('first'), second: Array(3).fill('second'), 'runtime-character-2': Array(3).fill(''),
     });
 });
+
+test('F14.2A ordinary frames share live objects and release only the departing owner', async t => {
+    const publisher = script('pub', `
+        const publish = initializeGlobal;
+        parent.fixture.publish = n => publish('HdProbe', { n, self() { return this; } });
+    `);
+    const consumer = id => script(id, `
+        const f = parent.fixture;
+        f[getScriptId()] = {
+            wait: () => waitGlobalInitialized('HdProbe'),
+            read: () => HdProbe,
+            late: () => TavernHelper.initializeGlobal('HdLate', 11),
+            future: () => waitGlobalInitialized('HdFuture'),
+        };
+    `);
+    const page = await open(t, [publisher, consumer('one'), consumer('two')]);
+    const result = await page.evaluate(async () => {
+        const f = fixture;
+        const frame = id => document.getElementById('TH-script--' + id);
+        const es = SillyTavern.getContext().eventSource;
+        const first = f.one.wait();
+        f.publish(3);
+        const shared = await first;
+        const identity = shared === await f.two.wait() && shared === f.one.read().self() &&
+            shared === f.two.read() && shared === window.HdProbe;
+        f.publish(7);
+        const reads = [f.one.read().n, f.two.read().n];
+        const old = f.one.future();
+        const live = f.two.future();
+        frame('one').remove();
+        const cancelled = await old === undefined;
+        const count = es.events.global_HdFuture_initialized.length;
+        f.one.late();
+        initializeGlobal('HdFuture', 21);
+        const stillLive = await live;
+        const current = f.two.read().n;
+        frame('pub').remove();
+        await Promise.resolve(); // allow the existing host mutation observer to run
+        f.publish(10);
+        return { identity, reads, cancelled, count, stillLive, current,
+            gone: !('HdProbe' in window) && !('HdLate' in window) && f.two.read() === undefined,
+            listeners: es.events.global_HdFuture_initialized.length };
+    });
+    assert.deepEqual(result, { identity: true, reads: [7, 7], cancelled: true, count: 1,
+        stillLive: 21, current: 7, gone: true, listeners: 0 });
+});
+
+test('F14.2A old snapshot and retained script cannot affect a replacement chat', async t => {
+    const page = await open(t, [script('source', `
+        const f = parent.fixture;
+        const publish = initializeGlobal;
+        f.old = () => publish('HdLate', 1);
+        f.pending = waitGlobalInitialized('HdFuture');
+        eventOn('hd_snapshot', () => { f.called = true; f.old(); });
+        publish('HdProbe', { v: 7 });
+    `)]);
+    const result = await page.evaluate(async () => {
+        const f = fixture;
+        const es = SillyTavern.getContext().eventSource;
+        const gate = Promise.withResolvers();
+        es.makeFirst('hd_snapshot', () => gate.promise);
+        const dispatch = es.emit('hd_snapshot');
+        f.scripts = [{ ...f.scripts[0], id: 'new', content: `
+            parent.fixture.fresh = waitGlobalInitialized('HdFuture');
+        ` }];
+        f.generation = '2';
+        f.chat = 'B';
+        await __rikkaEmit('active_conversation_changed', { conversation_id: 'B' }, '2');
+        gate.resolve();
+        await dispatch;
+        f.old();
+        initializeGlobal('HdFuture', 17);
+        return [!!f.called, await f.pending === undefined, await f.fresh, 'HdLate' in window,
+            'HdProbe' in window, es.events.global_HdFuture_initialized.length];
+    });
+    assert.deepEqual(result, [false, true, 17, false, false, 0]);
+});
