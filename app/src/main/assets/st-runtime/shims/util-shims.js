@@ -101,6 +101,10 @@ export function initializeGlobal(name, value) {
         window.parent[name] = value;
     } catch { /* cross-origin fallback */ }
 
+    notifyGlobal(name, value);
+}
+
+function notifyGlobal(name, value) {
     eventEmit(`global_${name}_initialized`);
 
     // 解决等待者
@@ -122,14 +126,112 @@ export function waitGlobalInitialized(name) {
     if (_globalValues.has(name)) return Promise.resolve(_globalValues.get(name));
 
     return new Promise(resolve => {
-        if (!_globalWaiters.has(name)) _globalWaiters.set(name, []);
-        _globalWaiters.get(name).push(resolve);
-
-        // 也监听事件
-        eventOn(`global_${name}_initialized`, () => {
-            resolve(window[name] ?? window.parent?.[name]);
+        const waiters = _globalWaiters.get(name) || new Set();
+        _globalWaiters.set(name, waiters);
+        const finish = value => {
+            if (!waiters.delete(finish)) return;
+            if (!waiters.size) _globalWaiters.delete(name);
+            subscription.stop();
+            resolve(value);
+        };
+        waiters.add(finish);
+        const subscription = eventOn(`global_${name}_initialized`, () => {
+            finish(window[name] ?? window.parent?.[name]);
         });
     });
+}
+
+// A publication belongs to one frame, not to every consumer of the name.
+// Only these descriptors may be replaced by another frame. Host/extension
+// writes take back ownership, even when assigning the very same object.
+const publications = new WeakMap();
+const reserved = new Set(['Mvu', '__proto__', 'prototype', 'constructor', 'RikkaBridge', 'RikkaPanel',
+    'SillyTavern', 'TavernHelper']);
+function shareable(name) {
+    return typeof name === 'string' && name.length > 0 && !reserved.has(name) && !name.startsWith('__rikka');
+}
+
+export function createFrameGlobals(child, current, events) {
+    const host = window;
+    const published = new Map();
+    const aliases = new Map();
+    const pending = new Map();
+    const descriptor = (target, name) => Object.getOwnPropertyDescriptor(target, name);
+
+    function publish(name, value) {
+        if (!shareable(name) || !current()) return;
+        const prior = descriptor(host, name);
+        if (name in host && (!prior?.configurable || !publications.has(prior.get))) return;
+        const get = () => current() ? value : undefined;
+        Object.defineProperty(host, name, {
+            configurable: true, enumerable: true, get,
+            set(replacement) {
+                if (!current() || descriptor(host, name)?.get !== get) return;
+                Object.defineProperty(host, name, {
+                    configurable: true, enumerable: true, writable: true, value: replacement,
+                });
+                published.delete(name);
+            },
+        });
+        publications.get(prior?.get)?.delete(name);
+        publications.set(get, published);
+        published.set(name, get);
+        // Never put a frame-owned value in the host's persistent fallback cache.
+        notifyGlobal(name, value);
+    }
+
+    function expose(name) {
+        if (!current()) return;
+        const value = host[name];
+        if (value === undefined || !current()) return;
+        if (!(name in child)) {
+            const get = () => current() ? host[name] : undefined;
+            Object.defineProperty(child, name, { configurable: true, get });
+            aliases.set(name, get);
+        }
+        // Existing cards use the resolved value in addition to the JSR getter.
+        return value;
+    }
+
+    function wait(name) {
+        if (!shareable(name) || !current()) return Promise.resolve(undefined);
+        if (pending.has(name)) return pending.get(name).promise;
+        const existing = expose(name);
+        if (existing !== undefined || !current()) return Promise.resolve(existing);
+        let resolve;
+        const promise = new Promise(done => { resolve = done; });
+        function finish(value) {
+            if (pending.get(name)?.promise !== promise) return;
+            pending.delete(name);
+            clearTimeout(timer);
+            subscription.stop();
+            resolve(value);
+        }
+        const subscription = events.eventOn(`global_${name}_initialized`, () => {
+            // A removed listener may already be in an in-flight emitter snapshot.
+            if (pending.get(name)?.promise !== promise) return;
+            if (!current()) return finish(undefined);
+            const value = expose(name);
+            if (value !== undefined) finish(value);
+        });
+        const timer = setTimeout(() => finish(undefined), 30000);
+        pending.set(name, { promise, finish });
+        return promise;
+    }
+
+    function dispose() {
+        for (const waiter of pending.values()) waiter.finish(undefined);
+        for (const [target, entries] of [[host, published], [child, aliases]]) {
+            for (const [name, get] of entries) {
+                try {
+                    const prop = descriptor(target, name);
+                    if (prop?.configurable && prop.get === get) delete target[name];
+                } catch { /* the child may already have navigated */ }
+            }
+            entries.clear();
+        }
+    }
+    return { publish, wait, dispose };
 }
 
 export function registerMacroLike(_name, _fn) {

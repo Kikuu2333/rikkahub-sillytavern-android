@@ -73,7 +73,7 @@ export function createEventApi(perIframe) {
     function ownedWrapper(eventType, listener) {
         const invoke = createWrapper(eventType, listener);
         return function (...args) {
-            if (disposed) return;
+            if (disposed || (api.isFrameCurrent && !api.isFrameCurrent())) return;
             if (!api.isStartupEvent?.(eventType)) return invoke.apply(this, args);
             // Keep the restriction local to this frame, including across await.
             startupListeners++;

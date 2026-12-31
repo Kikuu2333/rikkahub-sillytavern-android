@@ -3246,6 +3246,7 @@ window.__rikkaEvalMacrosBatch = async function __rikkaEvalMacrosBatch(seq, reque
 
 // ---------------------------------------------------------------- 卡脚本装载（TH-script iframe，JSR 兼容）
 const scriptIframes = new Map();      // scriptId → HTMLIFrameElement
+const frameBindings = new WeakMap();
 function scriptEnabled(v) {
     if (v === undefined || v === null) return true;
     if (typeof v === 'boolean') return v;
@@ -3549,7 +3550,8 @@ function teardownScriptIframe(frame, reason = 'release') {
     frame.__rikkaCancelLoad?.();
     frame.__rikkaStopRepair?.();
     frame.__rikkaStopIdentityRepair?.();
-    try { frame.contentWindow?.__rikkaReleaseMvuWaiters?.(); } catch (_e) { /* noop */ }
+    // The browsing context can already be gone when the host observes removal.
+    frameBindings.get(frame)?.release();
     try { if (frame.__rikkaHostVerifyTimer) clearTimeout(frame.__rikkaHostVerifyTimer); } catch (_e) { /* noop */ }
     try { frame.contentWindow?.__rikkaDisposeInjections?.(); } catch (_e) { /* noop */ }
     try { frame.contentWindow?.__rikkaEventApi?.dispose(); } catch (_e) { /* noop */ }
@@ -3928,6 +3930,12 @@ function maintainScriptList(run, ids) {
     };
     repair();
     const observer = typeof MutationObserver === 'function' ? new MutationObserver(records => {
+        // Removing an iframe directly need not dispatch pagehide.
+        if (records?.some(record => record.removedNodes.length) && run === activeRun) {
+            for (const frame of scriptIframes.values()) {
+                if (!frame.isConnected) teardownScriptIframe(frame, 'removed');
+            }
+        }
         // Ignore ordinary rendering outside the helper lists.
         if (records && !records.some(record => record.target.closest?.('#tavern_helper') ||
             [...record.addedNodes, ...record.removedNodes].some(node =>
@@ -4210,15 +4218,18 @@ function mvuRealm(value) {
 
 
 window.__rikkaInstallFrameApi = w => {
-    const api = installPerIframeEventApi(w, () => shimEvent.createEventApi(true), window.TavernHelper);
     const frame = w.frameElement;
     const run = activeRun;
+    const documentAtBind = w.document;
+    const prior = frameBindings.get(frame);
+    if (prior && prior.document === documentAtBind) {
+        w.__rikkaRestoreMvuAliases?.();
+        return;
+    }
+    prior?.release();
+    const api = installPerIframeEventApi(w, () => shimEvent.createEventApi(true), window.TavernHelper);
     registerFrameRealm(w, frame);
     let released = false;
-    w.addEventListener('pagehide', () => {
-        api?.dispose();
-        if (frame?.__rikkaIdentity) teardownScriptIframe(frame, 'pagehide');
-    }, { once: true });
     const publish = value => {
         if (released || !frame || !run || !claimMvu(run, value, frame)) return;
         frame.dispatchEvent(new Event('rikka-mvu-published'));
@@ -4233,8 +4244,13 @@ window.__rikkaInstallFrameApi = w => {
         set: publish,
     });
     // Do not use the parent shim's persistent global cache/waiters for Mvu.
-    const wait = w.waitGlobalInitialized || shimUtil.waitGlobalInitialized;
-    const init = w.initializeGlobal || shimUtil.initializeGlobal;
+    const frameValid = () => {
+        if (released || !run || !isCurrent(run) || !frame?.isConnected || frame.__rikkaDisposed) return false;
+        try { return frame.contentWindow === w && w.document === documentAtBind; }
+        catch { return false; } // a navigation can revoke same-origin access
+    };
+    if (api && run && frame) api.isFrameCurrent = frameValid;
+    const globals = shimUtil.createFrameGlobals(w, frameValid, api);
     const waiters = new Set();
     const settle = value => {
         for (const resolve of waiters) resolve(value);
@@ -4242,26 +4258,33 @@ window.__rikkaInstallFrameApi = w => {
     };
     if (run) run.mvuWaiters.add(settle);
     const release = () => {
+        if (released) return;
         released = true;
+        frameBindings.delete(frame);
+        globals.dispose();
+        api?.dispose();
         run?.mvuWaiters.delete(settle);
         settle(undefined);
     };
-    w.__rikkaReleaseMvuWaiters = release;
-    w.addEventListener('pagehide', release, { once: true });
+    if (frame) frameBindings.set(frame, { document: documentAtBind, release });
+    w.addEventListener('pagehide', () => {
+        if (released) return;
+        release();
+        if (frame?.__rikkaIdentity) teardownScriptIframe(frame, 'pagehide');
+    }, { once: true });
     const waitForGlobal = name => {
-        if (name !== 'Mvu') return wait(name);
+        if (name !== 'Mvu') return globals.wait(name);
         if (released || !run || !isCurrent(run) || !frame?.isConnected || frame.__rikkaDisposed) return Promise.resolve(undefined);
         if (run.mvu || run.mvuSettled) return Promise.resolve(run.mvu);
         return new Promise(resolve => waiters.add(resolve));
     };
     const initGlobal = (name, value) => {
-        if (name !== 'Mvu') return init(name, value);
+        if (name !== 'Mvu') return globals.publish(name, value);
         publish(value);
     };
     if (api) api.isStartupEvent = name => !!run && !run.ready && [
         'mag_variable_initialized', 'global_Mvu_initialized', 'chat_changed', event_types.CHAT_CHANGED,
     ].includes(name);
-    const frameValid = () => !released && !!run && isCurrent(run) && frame?.isConnected && !frame.__rikkaDisposed;
     const messageValid = () => frameValid() && (!run.publishers.has(frame) || !run.mvuOwner || run.mvuOwner === frame);
     frameValid.insideStartup = messageValid.insideStartup = api?.insideStartup;
     const owned = window.__rikkaFrameMessages?.(messageValid, run, frame);
