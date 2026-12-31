@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.components.richtext
 
 import android.annotation.SuppressLint
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.webkit.WebView
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -79,17 +81,28 @@ class PanelTouchTest {
         compose.runOnIdle { web.getLocationOnScreen(location) }
     }
 
-    private fun send(action: Int, y: Int) {
+    private fun send(
+        action: Int,
+        y: Int,
+        xPercent: Float = 50f,
+        two: Boolean = false,
+        awaitFrame: Boolean = true,
+    ) {
         val now = SystemClock.uptimeMillis()
         if (action == MotionEvent.ACTION_DOWN) downTime = now
-        val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
-        val coords = MotionEvent.PointerCoords().apply {
-            x = location[0] + web.width / 2f
-            this.y = location[1] + web.height * y / 100f
-            pressure = 1f
+        val count = if (two) 2 else 1
+        val pointers = Array(count) { index ->
+            MotionEvent.PointerProperties().apply { id = index; toolType = MotionEvent.TOOL_TYPE_FINGER }
+        }
+        val positions = Array(count) { index ->
+            MotionEvent.PointerCoords().apply {
+                x = location[0] + web.width * (xPercent + 20 * index) / 100f
+                this.y = location[1] + web.height * y / 100f
+                pressure = 1f
+            }
         }
         val event = MotionEvent.obtain(
-            downTime, now, action, 1, arrayOf(pointer), arrayOf(coords),
+            downTime, now, action, count, pointers, positions,
             0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
         )
         try {
@@ -97,6 +110,7 @@ class PanelTouchTest {
         } finally {
             event.recycle()
         }
+        if (!awaitFrame) return
         val frame = CountDownLatch(1)
         web.postOnAnimation { frame.countDown() }
         assertTrue(frame.await(5, TimeUnit.SECONDS))
@@ -152,5 +166,112 @@ class PanelTouchTest {
             assertTrue(MotionEvent.ACTION_CANCEL !in actions)
             assertEquals(MotionEvent.ACTION_UP, actions.last())
         }
+    }
+
+    // Read only from the instrumentation thread between test actions. The production
+    // MOVE path never queries JS. Coordinates here are percentages of the WebView.
+    private fun selection(): JSONArray {
+        val done = CountDownLatch(1)
+        var value = ""
+        compose.runOnUiThread {
+            web.evaluateJavascript(
+                """(() => {
+                    const s = getSelection();
+                    if (!s.rangeCount || s.isCollapsed) return [];
+                    const start = s.getRangeAt(0).cloneRange();
+                    start.collapse(true);
+                    const r = start.getBoundingClientRect();
+                    return [s.toString(), 100*r.left/innerWidth, 100*(r.bottom+12)/innerHeight];
+                })()"""
+            ) {
+                value = it
+                done.countDown()
+            }
+        }
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        return JSONArray(value)
+    }
+
+    private fun selectByLongPress() {
+        show("<div style='text-align:center;padding-top:80px;font:20px/40px sans-serif'>" +
+            "one two three four five<br>one two three four five</div>")
+        send(MotionEvent.ACTION_DOWN, 50)
+        compose.waitUntil(5000) { selection().length() == 3 }
+        send(MotionEvent.ACTION_UP, 50)
+        assertTrue(selection().getString(0).isNotBlank())
+    }
+
+    @Test fun existingSelectionDoesNotTrapShortPanelBodyDrag() {
+        selectByLongPress()
+        send(MotionEvent.ACTION_DOWN, 90)
+        drag(85 downTo 65 step 5)
+        send(MotionEvent.ACTION_UP, 65)
+        compose.runOnIdle {
+            assertTrue(list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0)
+            assertTrue(MotionEvent.ACTION_CANCEL !in actions)
+        }
+    }
+
+    @Test fun nativeSelectionHandleExtendsRangeWithoutMovingList() {
+        selectByLongPress()
+        val initial = selection()
+        val x = initial.getDouble(1).toFloat()
+        val y = initial.getInt(2)
+        // Pull the start handle up a line. At list offset zero a downward drag
+        // cannot expose a stolen scroll, even if the host wrongly consumes it.
+        send(MotionEvent.ACTION_DOWN, y, x)
+        for (step in 1..8) send(MotionEvent.ACTION_MOVE, y - step * 2, x)
+        send(MotionEvent.ACTION_UP, y - 16, x)
+        compose.waitUntil(5000) { selection().optString(0).length > initial.getString(0).length }
+        compose.runOnIdle {
+            assertEquals(0, list.firstVisibleItemIndex)
+            assertEquals(0, list.firstVisibleItemScrollOffset)
+        }
+    }
+
+    @Test fun twoFingersKeepNativeStreamAndNextDownRestoresList() {
+        show("<p>Short panel</p>")
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        send(MotionEvent.ACTION_DOWN, 85)
+        send(MotionEvent.ACTION_POINTER_DOWN or second, 85, two = true)
+        for (y in 80 downTo 55 step 5) send(MotionEvent.ACTION_MOVE, y, two = true)
+        send(MotionEvent.ACTION_POINTER_UP or second, 55, two = true)
+        drag(50 downTo 30 step 5)
+        send(MotionEvent.ACTION_UP, 30)
+        compose.runOnIdle {
+            assertEquals(0, list.firstVisibleItemIndex)
+            assertEquals(0, list.firstVisibleItemScrollOffset)
+            assertTrue(MotionEvent.ACTION_POINTER_DOWN in actions)
+            assertTrue(MotionEvent.ACTION_POINTER_UP in actions)
+            assertTrue(MotionEvent.ACTION_CANCEL !in actions)
+        }
+        send(MotionEvent.ACTION_DOWN, 85)
+        drag(80 downTo 55 step 5)
+        send(MotionEvent.ACTION_CANCEL, 55)
+        assertTrue(offset() > 0)
+    }
+
+    @Test fun rapidEdgeBurstContinuesOnListBeforeUp() {
+        show("<div style='height:240px;overflow-y:auto;overscroll-behavior:contain' " +
+            "onscroll='document.title=this.scrollTop'><div style='height:320px'>Inner</div></div>" +
+            "<div style='height:2000px'>Scrollable root</div>")
+        send(MotionEvent.ACTION_DOWN, 80)
+        drag(75 downTo 60 step 5)
+        assertEquals(0, offset())
+        val burstStart = SystemClock.uptimeMillis()
+        for (y in 58 downTo 34 step 2) send(MotionEvent.ACTION_MOVE, y, awaitFrame = false)
+        compose.waitUntil(5000) { compose.runOnUiThread { (web.title?.toFloatOrNull() ?: 0f) >= 79f } }
+        val before = offset()
+        val edgeMs = SystemClock.uptimeMillis() - burstStart
+        val samples = (32 downTo 10 step 2).map { y ->
+            send(MotionEvent.ACTION_MOVE, y)
+            offset()
+        }
+        send(MotionEvent.ACTION_CANCEL, 10)
+        Log.i("PanelTouchTest", "burstToObservedEdgeMs=$edgeMs heightPx=${web.height} " +
+            "listAtEdgePx=$before listAfterEdgePx=$samples")
+        assertTrue(samples.last() > before)
+        assertTrue(samples.zipWithNext().all { (a, b) -> b >= a })
+        compose.runOnIdle { assertEquals(0, web.scrollY) }
     }
 }

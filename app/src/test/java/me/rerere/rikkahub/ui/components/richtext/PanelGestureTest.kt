@@ -110,4 +110,85 @@ class PanelGestureTest {
         gesture.update(id, false, true, false)
         assertEquals(0f, gesture.move(20f, 60f, noRoot))
     }
+
+    @Test fun delayedRootAtEitherEdgeChecksOnlyDragDirection() {
+        for (direction in listOf(-1, 1)) {
+            val id = gesture.down(20f, 100f)
+            val queries = mutableListOf<Int>()
+            assertEquals(0f, gesture.move(20f, 100f - direction * 24f) {
+                queries.add(it)
+                it == -direction
+            })
+            assertEquals(listOf(direction), queries)
+            assertEquals(direction * 16f, gesture.update(id, false, false, false))
+            assertEquals(direction, gesture.outerDirection)
+        }
+    }
+
+    @Test fun delayedInnerOppositeRoomThenReverseOnSameFinger() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 120f, noRoot)
+        gesture.move(20f, 125f, noRoot)
+        assertEquals(-17f, gesture.update(id, up = false, down = true, latched = false))
+        assertEquals(0f, gesture.move(20f, 118f, noRoot))
+        assertEquals(0, gesture.outerDirection)
+        assertEquals(-3f, gesture.move(20f, 121f, noRoot))
+    }
+
+    @Test fun reversalBeforeHitOnlyOffsetsUnusedMotion() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f, noRoot)
+        gesture.move(20f, 95f, noRoot)
+        assertEquals(12f, gesture.update(id, true, false, false))
+        assertEquals(0, gesture.outerDirection)
+        assertEquals(0f, gesture.update(id, false, false, false))
+        assertEquals(-5f, gesture.move(20f, 100f, noRoot))
+    }
+
+    @Test fun rootAndInnerMovesAreNeverReplayedOnEdgeNotification() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f) { it > 0 }
+        gesture.move(20f, 70f, noRoot)
+        assertEquals(10f, gesture.update(id, true, false, false))
+        assertEquals(0f, gesture.update(id, true, false, false))
+        val second = gesture.down(20f, 100f)
+        gesture.move(20f, 75f, noRoot)
+        assertEquals(0f, gesture.update(second, false, true, false))
+        assertEquals(0f, gesture.update(second, true, false, true))
+        assertEquals(5f, gesture.move(20f, 70f, noRoot))
+    }
+
+    @Test fun cssBarrierExcludesEvenAScrollableRootDuringAndAfterHit() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f) { true }
+        assertEquals(12f, gesture.update(id, true, false, false, blocksRoot = true))
+        assertEquals(10f, gesture.move(20f, 70f) { true })
+        assertEquals(0f, gesture.move(20f, 80f) { true })
+        assertEquals(0f, gesture.update(id, true, false, false))
+        assertEquals(0f, gesture.move(20f, 60f) { true })
+    }
+
+    @Test fun quickUpBeforeHitCannotDispatchIntoNextDrag() {
+        val old = gesture.down(20f, 100f)
+        gesture.move(20f, 130f) { it > 0 }
+        gesture.reset()
+        assertEquals(0f, gesture.update(old, false, true, false))
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f, noRoot)
+        assertEquals(0f, gesture.update(old, true, true, true))
+        assertEquals(12f, gesture.update(id, true, false, false))
+    }
+
+    @Test fun fastMovesAtAsyncBoundaryOnlyForwardConfirmedRemainder() {
+        val old = start(down = true)
+        // Model 3 x 6 px with just 6 px left in Blink. Two more MOVE samples
+        // (12 px) may be lost before the bridge responds. Do not replay them.
+        for (y in listOf(86f, 80f, 74f)) assertEquals(0f, gesture.move(20f, y, noRoot))
+        assertEquals(0f, gesture.update(old, true, false, true))
+        for (y in listOf(68f, 62f, 56f)) assertEquals(6f, gesture.move(20f, y) { true })
+        assertEquals(0f, gesture.move(20f, 62f) { true })
+        start(down = true)
+        assertEquals(0f, gesture.update(old, true, false, true))
+        assertEquals(0f, gesture.move(20f, 80f, noRoot))
+    }
 }
