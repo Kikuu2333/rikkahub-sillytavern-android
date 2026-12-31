@@ -84,8 +84,9 @@
             !/^table-(row|column)/.test(style.display);
     }
 
-    function viewportBody(root) {
-        return root.overflowX === 'visible' && root.overflowY === 'visible' && root.contain === 'none';
+    function viewportBody(root, body) {
+        return root.overflowX === 'visible' && root.overflowY === 'visible' &&
+            root.contain === 'none' && body.contain === 'none';
     }
 
     // Blink restores panning per user-scrollable axis, including zero-range
@@ -98,9 +99,15 @@
             mask &= permission(style.touchAction);
             if (!mask || node === document.scrollingElement ||
                 (direct(style.overflowY) &&
-                    (node !== document.body || !viewportBody(getComputedStyle(document.documentElement))))) break;
+                    (node !== document.body || !viewportBody(getComputedStyle(document.documentElement), style)))) break;
         }
         return mask;
+    }
+
+    // A later capture (or scroll) sees the previous dispatch's final veto.
+    // Reentrant dispatch is ambiguous too. Keep that evidence until a new DOWN.
+    function recordVeto(t) {
+        if (t.move && (t.move.eventPhase !== Event.NONE || t.move.defaultPrevented)) t.ambiguous = true;
     }
 
     // Native touch dispatch and evaluateJavascript(begin) can arrive in either
@@ -117,12 +124,11 @@
         document.addEventListener('touchmove', event => {
             if (!contact || event.touches.length !== 1) return;
             const t = event.touches[0];
+            recordVeto(contact);
+            contact.move = event;
             const dy = contact.last - t.screenY;
             contact.last = t.screenY;
             if (dy) {
-                // Read defaultPrevented only later, after author listeners ran.
-                // A cancellation can veto a grant but cannot prove its source.
-                contact.move = event;
                 if (contact.dir !== Math.sign(dy)) contact.run = contact.serial;
                 contact.dir = Math.sign(dy);
                 contact.serial++;
@@ -197,7 +203,10 @@
             }
             // Kotlin checks the initial over-slop direction. Blink can reverse
             // after takeover even when only one start direction was allowed.
-            if (input.move.defaultPrevented || input.dir !== dir || !mask ||
+            recordVeto(input);
+            // Pre-MOVE drift also invalidates repeated same-direction samples:
+            // they can all belong to a fling that started before begin().
+            if (drift || input.ambiguous || input.dir !== dir || !mask ||
                 (!input.takeover && !(mask & bit(dir)))) {
                 candidate = null;
                 return;
@@ -216,7 +225,7 @@
                 // Crossing either boundary plus a matching browser takeover
                 // can resolve a single coalesced movement (including a fast edge).
                 const edge = !(now.room & bit(dir)) || old.room === bit(dir);
-                if (repeated || (edge && input.takeover && !drift)) {
+                if (repeated || (edge && input.takeover)) {
                     owner = node;
                     ownerDir = dir;
                 } else {
@@ -242,7 +251,7 @@
                 if (!hasBox(node, style)) continue;
                 if (node === document.body) {
                     htmlStyle = getComputedStyle(document.documentElement);
-                    if (viewportBody(htmlStyle)) {
+                    if (viewportBody(htmlStyle, style)) {
                         bodyOverflow = style.overflowY;
                         continue;
                     }
