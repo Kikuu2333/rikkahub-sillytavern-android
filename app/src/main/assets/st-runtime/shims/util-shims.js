@@ -178,30 +178,19 @@ export function createFrameGlobals(child, current, events) {
         if (!shareable(name) || !current()) return;
         const prior = publication(host, name);
         if (name in host && !prior) return;
-        // A superseded publisher cannot reclaim this live publication by a delayed call.
-        const retired = prior?.retired ?? new WeakSet();
-        if (retired.has(published)) return;
-        const transfer = prior && prior.owner !== published;
         const get = () => current() ? value : undefined;
-        const record = { host, name, current, owner: published, retired,
-            contested: !!transfer || !!prior?.contested, set };
+        const record = { host, name, current, owner: published, set };
         function set(replacement) {
+            // Direct assignment takes ownership even before an expired frame is released.
+            // The receiver cannot identify the caller. Only the installed descriptor matters.
             if (publication(host, name) !== record) return;
-            // A raw parent write has no caller identity. Never silently swallow a host
-            // write or let a former publisher use this setter to take ownership.
-            if (!current() || record.contested) {
-                throw new TypeError('Ambiguous shared write: explicit property replacement required');
-            }
             Object.defineProperty(host, name, {
                 configurable: true, enumerable: true, writable: true, value: replacement,
             });
             published.delete(name);
         }
         Object.defineProperty(host, name, { configurable: true, enumerable: true, get, set });
-        if (transfer) {
-            retired.add(prior.owner);
-            prior.owner.delete(name);
-        }
+        prior?.owner.delete(name);
         publications.set(get, record);
         published.set(name, get);
         // Never put a frame-owned value in the host's persistent fallback cache.
