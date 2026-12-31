@@ -13,7 +13,12 @@ const path = require('node:path');
         await page.setContent(fs.readFileSync(path.join(__dirname, 'acceptance.html'), 'utf8'));
         await page.evaluate(() => {
             window.reports = [];
-            window.RikkaPanelScroll = { range: (...args) => reports.push(args) };
+            // Project V2 onto the original five assertions. Do not deduplicate here.
+            window.RikkaPanelScroll = { rangeV2(id, seq, start, chain, barrier, selecting, owner, room) {
+                if (seq === 1 && owner) throw Error('owned baseline');
+                const available = selecting ? 3 : !start || owner === -1 ? 0 : owner ? room : chain;
+                reports.push([id, !!(available & 1), !!(available & 2), owner === 1, barrier || !start]);
+            }};
         });
         await page.addScriptTag({ path: 'app/src/main/assets/st-runtime/panel-scroll.js' });
         const session = await page.context().newCDPSession(page);

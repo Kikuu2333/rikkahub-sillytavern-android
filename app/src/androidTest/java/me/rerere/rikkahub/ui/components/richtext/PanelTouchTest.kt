@@ -38,12 +38,12 @@ class PanelTouchTest {
     private var downTime = 0L
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    private fun show(body: String) {
+    private fun show(body: String, initialOffset: Int = 0) {
         val script = instrumentation.targetContext.assets.open("st-runtime/panel-scroll.js")
             .bufferedReader().use { it.readText() }
         val ready = CountDownLatch(1)
         compose.setContent {
-            list = rememberLazyListState()
+            list = rememberLazyListState(initialFirstVisibleItemScrollOffset = initialOffset)
             LazyColumn(Modifier.height(360.dp), state = list) {
                 item {
                     AndroidView(
@@ -170,7 +170,7 @@ class PanelTouchTest {
 
     // Read only from the instrumentation thread between test actions. The production
     // MOVE path never queries JS. Coordinates here are percentages of the WebView.
-    private fun selection(): JSONArray {
+    private fun selection(start: Boolean = true): JSONArray {
         val done = CountDownLatch(1)
         var value = ""
         compose.runOnUiThread {
@@ -179,7 +179,7 @@ class PanelTouchTest {
                     const s = getSelection();
                     if (!s.rangeCount || s.isCollapsed) return [];
                     const start = s.getRangeAt(0).cloneRange();
-                    start.collapse(true);
+                    start.collapse($start);
                     const r = start.getBoundingClientRect();
                     return [s.toString(), 100*r.left/innerWidth, 100*(r.bottom+12)/innerHeight];
                 })()"""
@@ -273,5 +273,91 @@ class PanelTouchTest {
         assertTrue(samples.last() > before)
         assertTrue(samples.zipWithNext().all { (a, b) -> b >= a })
         compose.runOnIdle { assertEquals(0, web.scrollY) }
+    }
+
+    private fun evaluateBetweenActions(expression: String): String {
+        val done = CountDownLatch(1)
+        var value = ""
+        compose.runOnUiThread {
+            web.evaluateJavascript(expression) {
+                value = it
+                done.countDown()
+            }
+        }
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        return value
+    }
+
+    private fun scrollable(touch: String, overflow: String = "auto") =
+        "<div id='box' style='height:260px;overflow:$overflow;touch-action:$touch'>" +
+            "<div style='height:1200px'>Inner</div></div><div style='height:2000px'>Root</div>"
+
+    @Test fun panUpRejectsFingerUpDespiteRootRoom() {
+        show(scrollable("pan-up"))
+        compose.waitUntil(5000) { compose.runOnUiThread { web.canScrollVertically(1) } }
+        send(MotionEvent.ACTION_DOWN, 75)
+        drag(70 downTo 35 step 5)
+        send(MotionEvent.ACTION_CANCEL, 35)
+        assertTrue(offset() > 0)
+        assertEquals("0", evaluateBetweenActions("box.scrollTop"))
+        compose.runOnIdle { assertEquals(0, web.scrollY) }
+    }
+
+    @Test fun panDownAllowsInnerThenReversesWithoutList() {
+        show(scrollable("pan-down"))
+        send(MotionEvent.ACTION_DOWN, 75)
+        drag(70 downTo 35 step 5)
+        val inner = evaluateBetweenActions("box.scrollTop").toDouble()
+        assertTrue(inner > 0)
+        drag(40..55 step 5)
+        send(MotionEvent.ACTION_CANCEL, 55)
+        assertTrue(evaluateBetweenActions("box.scrollTop").toDouble() < inner)
+        assertEquals(0, offset())
+        compose.runOnIdle { assertEquals(0, web.scrollY) }
+    }
+
+    @Test fun hiddenDataBarrierLeavesRootStill() {
+        show("<style>#box[data-locked]{overscroll-behavior-y:contain}</style>" + scrollable("auto", "hidden"))
+        send(MotionEvent.ACTION_DOWN, 75)
+        evaluateBetweenActions("box.dataset.locked='yes'; box.scrollTop=40")
+        // Let the attribute batch and its main-thread report complete before dragging.
+        send(MotionEvent.ACTION_MOVE, 75)
+        send(MotionEvent.ACTION_MOVE, 75)
+        drag(70 downTo 35 step 5)
+        send(MotionEvent.ACTION_CANCEL, 35)
+        assertEquals("40", evaluateBetweenActions("box.scrollTop"))
+        assertTrue(offset() > 0)
+        compose.runOnIdle { assertEquals(0, web.scrollY) }
+    }
+
+    @Test fun scriptAtEdgeBeforeMoveDoesNotExcludeRoot() {
+        show(scrollable("auto"))
+        send(MotionEvent.ACTION_DOWN, 75)
+        evaluateBetweenActions("box.scrollTo(0,box.scrollHeight)")
+        assertEquals("true", evaluateBetweenActions("box.scrollTop === box.scrollHeight-box.clientHeight"))
+        drag(70 downTo 35 step 5)
+        send(MotionEvent.ACTION_CANCEL, 35)
+        compose.runOnIdle { assertTrue(web.scrollY > 0) }
+        assertEquals(0, offset())
+    }
+
+    @Test fun rtlEndHandleExtendsSelectionWithoutMovingList() {
+        // Start away from the list edge so either stolen direction is observable.
+        show("<div dir='rtl' style='text-align:center;padding-top:80px;font:20px/40px sans-serif'>" +
+            "שלום עולם שלום עולם<br>שלום עולם שלום עולם<br>שלום עולם שלום עולם<br>שלום עולם שלום עולם</div>",
+            initialOffset = 40)
+        send(MotionEvent.ACTION_DOWN, 50)
+        compose.waitUntil(5000) { selection().length() == 3 }
+        send(MotionEvent.ACTION_UP, 50)
+        val initial = selection(start = false)
+        val x = initial.getDouble(1).toFloat()
+        val y = initial.getInt(2)
+        val before = offset()
+        assertTrue(before > 0)
+        send(MotionEvent.ACTION_DOWN, y, x)
+        for (step in 1..8) send(MotionEvent.ACTION_MOVE, y + step * 2, x)
+        send(MotionEvent.ACTION_UP, y + 16, x)
+        compose.waitUntil(5000) { selection().optString(0).length > initial.getString(0).length }
+        assertEquals(before, offset())
     }
 }

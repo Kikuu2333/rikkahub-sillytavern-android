@@ -191,4 +191,129 @@ class PanelGestureTest {
         assertEquals(0f, gesture.update(old, true, false, true))
         assertEquals(0f, gesture.move(20f, 80f, noRoot))
     }
+
+    private fun report(
+        id: Int,
+        seq: Int = 1,
+        start: Int = 3,
+        chain: Int = 3,
+        barrier: Boolean = false,
+        selecting: Boolean = false,
+        owner: Int = 0,
+        room: Int = 0,
+        direction: Int = 0,
+    ) = gesture.report(id, seq, start, chain, barrier, selecting, owner, room, direction)
+
+    @Test fun singleDirectionStartsThenReversesWithAndWithoutDelayedHit() {
+        for (allowed in listOf(-1, 1)) for (initial in listOf(-1, 1)) for (late in listOf(false, true)) {
+            val id = gesture.down(20f, 100f)
+            val mask = if (allowed < 0) 1 else 2
+            if (!late) report(id, start = mask)
+            val move = gesture.move(20f, 100f - initial * 20f) { true }
+            val first = if (late) report(id, start = mask) else move
+            assertEquals(if (allowed == initial) 0f else initial * 12f, first)
+            // A later style update cannot change the initial permission.
+            report(id, 2, start = 3 - mask)
+            assertEquals(if (allowed == initial) 0f else -initial * 20f, gesture.move(20f, 100f) { true })
+        }
+    }
+
+    @Test fun delayedMaskUsesFirstDirectionAndSettlesOnce() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f) { true }
+        gesture.move(20f, 95f) { true }
+        assertEquals(-3f, report(id, start = 1))
+        assertEquals(-1, gesture.outerDirection)
+        assertEquals(0f, report(id, start = 1))
+        val next = gesture.down(20f, 100f)
+        gesture.move(20f, 80f, noRoot)
+        gesture.move(20f, 95f, noRoot)
+        assertEquals(-15f, report(next, start = 2, chain = 2))
+    }
+
+    @Test fun blockedStartBypassesEvenScrollableRootAndInner() {
+        val id = gesture.down(20f, 100f)
+        report(id, start = 0)
+        assertEquals(12f, gesture.move(20f, 80f) { error("unreachable root") })
+        val next = gesture.down(20f, 100f)
+        report(next, chain = 0, barrier = true)
+        assertEquals(12f, gesture.move(20f, 80f) { error("barrier") })
+        report(next, 2, chain = 0)
+        assertEquals(0f, gesture.move(20f, 75f) { true })
+    }
+
+    @Test fun staleOrOwnedFirstReportCannotClaimTheGesture() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f, noRoot)
+        assertEquals(0f, report(id, owner = 1, direction = 1))
+        assertEquals(0f, report(id, 3, chain = 0))
+        assertEquals(12f, report(id, chain = 0))
+        report(id, 3, chain = 2)
+        report(id, 2, chain = 0)
+        assertEquals(0f, gesture.move(20f, 65f, noRoot))
+        gesture.reset()
+        assertEquals(0f, report(id, 4, start = 0))
+    }
+
+    @Test fun noOwnerWithoutMatchingOverSlopNativeMove() {
+        for (y in listOf(100f, 96f, 120f)) {
+            val id = gesture.down(20f, 100f)
+            report(id)
+            gesture.move(20f, y, noRoot)
+            report(id, 2, owner = 1, room = 1, direction = 1)
+            assertEquals(0f, gesture.move(20f, 70f, noRoot))
+            report(id, 3, owner = 1, room = 1, direction = 1)
+            assertEquals(0f, gesture.move(20f, 60f, noRoot))
+        }
+    }
+
+    @Test fun inferredInnerExcludesRootUntilInvalidatedAndKeepsReverse() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f) { true }
+        report(id, start = 2)
+        report(id, 2, owner = 1, room = 1, direction = 1)
+        assertEquals(10f, gesture.move(20f, 70f) { true })
+        assertEquals(0f, gesture.move(20f, 85f, noRoot))
+        report(id, 3, owner = 1, room = 2, direction = 1)
+        assertEquals(-5f, gesture.move(20f, 90f) { true })
+        report(id, 4)
+        assertEquals(0f, gesture.move(20f, 95f, noRoot))
+    }
+
+    @Test fun rootGrantRequiresMoveOfferedToRoot() {
+        val id = gesture.down(20f, 100f)
+        report(id, chain = 1)
+        gesture.move(20f, 80f) { true }
+        report(id, 2, chain = 1, owner = -1, direction = 1)
+        assertEquals(-10f, gesture.move(20f, 90f, noRoot))
+        val next = gesture.down(20f, 100f)
+        report(next)
+        gesture.move(20f, 80f) { true }
+        report(next, 2, owner = -1, direction = 1)
+        assertEquals(0f, gesture.move(20f, 70f, noRoot))
+    }
+
+    @Test fun selectionPrecedesPolicyAndClearsPendingAndFling() {
+        val id = gesture.down(20f, 100f)
+        gesture.move(20f, 80f, noRoot)
+        assertEquals(0f, report(id, start = 0, selecting = true))
+        assertEquals(0f, gesture.move(20f, 70f, noRoot))
+        report(id, 2)
+        assertEquals(4f, gesture.move(20f, 66f, noRoot))
+        report(id, 3, selecting = true)
+        assertEquals(0, gesture.outerDirection)
+    }
+
+    @Test fun twoViewsWithEqualTokenHaveIndependentOwnersAndPermissions() {
+        val other = PanelGesture(8)
+        val id = gesture.down(20f, 100f)
+        assertEquals(id, other.down(20f, 100f))
+        report(id)
+        other.report(id, 1, 1, 3, false, false, 0, 0, 0)
+        assertEquals(0f, gesture.move(20f, 80f, noRoot))
+        assertEquals(12f, other.move(20f, 80f) { true })
+        report(id, 2, owner = 1, room = 1, direction = 1)
+        other.reset()
+        assertEquals(6f, gesture.move(20f, 74f) { true })
+    }
 }

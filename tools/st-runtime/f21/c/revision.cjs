@@ -28,7 +28,12 @@ const assert = require('node:assert/strict');
                 '<style>body{margin:0} div{overflow-y:auto}</style>' + html);
             await page.evaluate(() => {
                 window.reports = [];
-                window.RikkaPanelScroll = { range: (...args) => reports.push(args) };
+                // Project V2 onto the original five assertions. Do not deduplicate here.
+                window.RikkaPanelScroll = { rangeV2(id, seq, start, chain, barrier, selecting, owner, room) {
+                    if (seq === 1 && owner) throw Error('owned baseline');
+                    const available = selecting ? 3 : !start || owner === -1 ? 0 : owner ? room : chain;
+                    reports.push([id, !!(available & 1), !!(available & 2), owner === 1, barrier || !start]);
+                }};
                 window.observations = { reads: 0, observe: 0, disconnect: 0 };
                 const style = window.getComputedStyle;
                 window.getComputedStyle = (...args) => { observations.reads++; return style(...args); };
