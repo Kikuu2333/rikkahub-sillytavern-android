@@ -1006,18 +1006,19 @@ for (const cause of ['generation', 'session', 'document', 'removed']) {
     });
 }
 
-test('R02 expired owner: no silent write loss, explicit descriptor takeover survives cleanup', async t => {
+test('R02 P01 direct takeover before release and host notification', async t => {
     const h = host(t);
     const [a, b] = await ordinaryPair(h, h.boot);
     a.initializeGlobal('Shared', 1);
     const old = Object.getOwnPropertyDescriptor(h.window, 'Shared');
     a.frameElement.remove();
-    // Raw host and parent writes have the same receiver. Require an observable refusal.
     const pending = b.waitGlobalInitialized('Shared');
-    assert.throws(() => { h.window.Shared = 2; }, TypeError);
-    assert.throws(() => { a.parent.Shared = 9; }, TypeError);
-    assert.equal(h.window.Shared, undefined);
-    Object.defineProperty(h.window, 'Shared', { configurable: true, writable: true, value: 2 });
+    h.window.Shared = 2;
+    assert.deepEqual(Object.getOwnPropertyDescriptor(h.window, 'Shared'),
+        { configurable: true, enumerable: true, writable: true, value: 2 });
+    a.initializeGlobal('Shared', 9);
+    assert.equal(h.window.Shared, 2);
+    assert.equal(eventSource.events.global_Shared_initialized.length, 1);
     shimUtil.initializeGlobal('Shared', 2);
     assert.equal(await pending, 2);
     old.set(3);
@@ -1027,7 +1028,7 @@ test('R02 expired owner: no silent write loss, explicit descriptor takeover surv
     assert.equal(h.window.Shared, 2);
 });
 
-test('R02 transfer revokes previous publisher and protects replacement descriptors', async t => {
+test('R02 P02 valid republish and external descriptor protection', async t => {
     const h = host(t);
     const [a, b] = await ordinaryPair(h, h.boot);
     h.window.Data = 1;
@@ -1041,10 +1042,11 @@ test('R02 transfer revokes previous publisher and protects replacement descripto
     b.initializeGlobal('Shared', 5);
     a.initializeGlobal('Shared', 6);
     stale.set(7);
-    assert.equal(h.window.Shared, 5);
-    assert.throws(() => { a.parent.Shared = 8; }, TypeError);
+    assert.equal(h.window.Shared, 6);
+    h.window.Shared = 8;
+    assert.equal(h.window.Shared, 8);
     h.teardownScriptIframe(a.frameElement);
-    assert.deepEqual([h.window.Data, h.window.External, h.window.Shared], [1, 3, 5]);
+    assert.deepEqual([h.window.Data, h.window.External, h.window.Shared], [1, 3, 8]);
     assert.equal(Object.getOwnPropertyDescriptor(h.window, 'External').get, external);
 });
 
@@ -1082,20 +1084,102 @@ test('R03 expired getter is absent until live publication or consumer disposal',
     assert.equal(eventSource.events.global_Lost_initialized.length, 0);
 });
 
-test('R02 host write in the expired session must not silently disappear on release', async t => {
+test('R02 P01 host write in the expired session must not silently disappear on release', async t => {
     const h = host(t);
     const [a] = await ordinaryPair(h, h.boot);
     a.initializeGlobal('Claim', 1);
     a.frameElement.remove();
     h.binding.id = 'B';
-    let rejected = false;
-    try { h.window.Claim = 2; } catch (e) {
-        assert.ok(e instanceof TypeError);
-        rejected = true;
-    }
+    h.window.Claim = 2;
     a.initializeGlobal('LateClaim', 3);
     h.teardownScriptIframe(a.frameElement);
-    assert.deepEqual({ rejected, retained: Object.hasOwn(h.window, 'Claim') },
-        { rejected: true, retained: false });
+    assert.deepEqual(Object.getOwnPropertyDescriptor(h.window, 'Claim'),
+        { configurable: true, enumerable: true, writable: true, value: 2 });
     assert.equal(Object.hasOwn(h.window, 'LateClaim'), false);
+});
+
+for (const transferred of [false, true]) {
+    test('R02 P01 direct data takeover, transfer=' + transferred, async t => {
+        const h = host(t);
+        const [a, b] = await ordinaryPair(h, h.boot);
+        const original = {};
+        const replacements = { Same: original, Different: {}, Unset: undefined };
+        for (const [key, value] of Object.entries(replacements)) {
+            a.initializeGlobal(key, original);
+            if (transferred) b.initializeGlobal(key, original);
+            const old = Object.getOwnPropertyDescriptor(h.window, key);
+            h.window[key] = value;
+            old.set(7);
+            a.initializeGlobal(key, 8);
+            assert.equal(await b.waitGlobalInitialized(key), value);
+        }
+        h.teardownScriptIframe(a.frameElement);
+        h.teardownScriptIframe(b.frameElement);
+        for (const [key, value] of Object.entries(replacements)) {
+            const prop = Object.getOwnPropertyDescriptor(h.window, key);
+            assert.deepEqual(prop, { value, writable: true, configurable: true, enumerable: true });
+            assert.equal(prop.value, value);
+        }
+    });
+}
+
+test('R02 P02 live A-B-A follows getter, stale B and old setters cannot reclaim', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    const publish = a.TavernHelper._bind._initializeGlobal;
+    const second = b.initializeGlobal;
+    publish('RoundTrip', 1);
+    assert.equal(await b.waitGlobalInitialized('RoundTrip'), 1);
+    const first = Object.getOwnPropertyDescriptor(h.window, 'RoundTrip');
+    second('RoundTrip', 2);
+    first.set(8);
+    assert.equal(b.RoundTrip, 2);
+    const middle = Object.getOwnPropertyDescriptor(h.window, 'RoundTrip');
+    publish('RoundTrip', 3);
+    middle.set(9);
+    assert.equal(b.RoundTrip, 3);
+    b.frameElement.remove();
+    second('RoundTrip', 4);
+    h.teardownScriptIframe(b.frameElement);
+    assert.equal(h.window.RoundTrip, 3);
+    h.teardownScriptIframe(a.frameElement);
+    assert.equal(Object.hasOwn(h.window, 'RoundTrip'), false);
+});
+
+test('R02 P02 removed A after A-B cannot reclaim or change a replaced setter', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    const publish = a.initializeGlobal;
+    publish('Shared', 1);
+    publish('External', 2);
+    const old = Object.getOwnPropertyDescriptor(h.window, 'External');
+    const external = () => {};
+    Object.defineProperty(h.window, 'External', { set: external });
+    old.set(8);
+    b.initializeGlobal('External', 9);
+    b.initializeGlobal('Shared', 3);
+    a.frameElement.remove();
+    publish('Shared', 4);
+    h.teardownScriptIframe(a.frameElement);
+    assert.equal(h.window.Shared, 3);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(h.window, 'External'), { ...old, set: external });
+});
+
+test('R02 falsy values settle once, can be republished and leave no waiting listeners', async t => {
+    const h = host(t);
+    const [a, b] = await ordinaryPair(h, h.boot);
+    for (const [index, value] of [undefined, null, false, 0].entries()) {
+        const key = 'Falsy' + index;
+        const pending = b.waitGlobalInitialized(key);
+        assert.equal(pending, b.waitGlobalInitialized(key));
+        a.initializeGlobal(key, value);
+        assert.equal(await pending, value);
+        assert.equal(await b.waitGlobalInitialized(key), value);
+        assert.ok(Object.hasOwn(b, key));
+        assert.equal(b[key], value);
+        b.initializeGlobal(key, 1);
+        a.initializeGlobal(key, value);
+        assert.equal(b[key], value);
+        assert.equal(eventSource.events['global_' + key + '_initialized']?.length ?? 0, 0);
+    }
 });

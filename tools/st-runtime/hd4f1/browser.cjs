@@ -735,7 +735,7 @@ test('F14.2A old snapshot and retained script cannot affect a replacement chat',
 
 test('R2 public APIs before teardown: stale emitter, explicit takeover and undefined', async t => {
     const page = await open(t, [script('owner', `
-        parent.fixture.write = v => { parent.HdClaim = v; };
+        parent.fixture.write = initializeGlobal;
         initializeGlobal('HdClaim', 1);
     `), script('peer', 'parent.fixture.peer = true;')]);
     const results = await page.evaluate(async () => {
@@ -758,11 +758,8 @@ test('R2 public APIs before teardown: stale emitter, explicit takeover and undef
         const before = api.__registrySize();
         eventOnce('hd_ping', () => calls.push(99));
         const delta = api.__registrySize() - before;
-        const stillOwned = Object.hasOwn(window, 'HdClaim');
-        if (stillOwned) {
-            try { fixture.write(9); } catch {}
-            if (window.HdClaim === 9) throw Error('retired write succeeded');
-        }
+        fixture.write('HdClaim', 9);
+        if (window.HdClaim !== undefined) throw Error('stale bound publication');
         Object.defineProperty(window, 'HdClaim', { configurable: true, value: 4 });
         publish('HdClaim', 5);
         await Promise.all([queued, sync]);
@@ -770,4 +767,37 @@ test('R2 public APIs before teardown: stale emitter, explicit takeover and undef
         return [calls, delta, exposed, window.HdClaim, Object.hasOwn(window, 'HdMaybe')];
     });
     assert.deepEqual(results, [[1, 6], 0, true, 4, false]);
+});
+
+test('R2.1 P01 and P02 real iframe republish and host takeover before release', async t => {
+    const page = await open(t, [script('one', 'parent.fixture.one = initializeGlobal;'),
+        script('two', 'parent.fixture.two = initializeGlobal;')]);
+    const result = await page.evaluate(async () => {
+        const a = document.getElementById('TH-script--one');
+        const b = document.getElementById('TH-script--two');
+        const { one, two } = fixture;
+        one('HdLive', 1);
+        const peer = b.contentWindow;
+        const values = [await peer.waitGlobalInitialized('HdLive')];
+        two('HdLive', 2);
+        values.push(peer.HdLive);
+        one('HdLive', 3);
+        values.push(peer.HdLive);
+        window.HdLive = 4;
+        values.push(peer.HdLive);
+        one('HdExit', 5);
+        if (window.HdExit !== 5) throw Error('missing live publication');
+        // remove() may synchronously release via pagehide. Invalidate the bridge first.
+        fixture.generation = '2';
+        const managed = typeof Object.getOwnPropertyDescriptor(window, 'HdExit')?.set === 'function';
+        if (window.HdExit !== undefined) throw Error('owner still current');
+        window.HdExit = 6;
+        one('HdExit', 7);
+        a.remove();
+        b.remove();
+        await Promise.resolve();
+        return [values, managed, window.HdLive, window.HdExit,
+            Object.getOwnPropertyDescriptor(window, 'HdExit').writable];
+    });
+    assert.deepEqual(result, [[1, 2, 3, 4], true, 4, 6, true]);
 });
