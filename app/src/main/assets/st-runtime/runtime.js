@@ -4249,8 +4249,9 @@ window.__rikkaInstallFrameApi = w => {
         try { return frame.contentWindow === w && w.document === documentAtBind; }
         catch { return false; } // a navigation can revoke same-origin access
     };
-    if (api && run && frame) api.isFrameCurrent = frameValid;
-    const globals = shimUtil.createFrameGlobals(w, frameValid, api);
+    const currentSession = () => frameValid() && run.id === callBridge('getActiveConversationId');
+    if (api && run && frame) api.isFrameCurrent = currentSession;
+    const globals = shimUtil.createFrameGlobals(w, currentSession, api);
     const waiters = new Set();
     const settle = value => {
         for (const resolve of waiters) resolve(value);

@@ -93,9 +93,9 @@ const _globalValues = new Map();
 const _globalWaiters = new Map();
 
 export function initializeGlobal(name, value) {
-    _globalValues.set(name, value);
     // 设置到 iframe 自身
     window[name] = value;
+    _globalValues.set(name, value);
     // 设置到 parent（SillyTavern 主窗口）
     try {
         window.parent[name] = value;
@@ -117,10 +117,10 @@ function notifyGlobal(name, value) {
 
 export function waitGlobalInitialized(name) {
     // 检查 iframe 自身
-    if (window[name] !== undefined) return Promise.resolve(window[name]);
+    if (present(window, name)) return Promise.resolve(window[name]);
     // 检查 parent
     try {
-        if (window.parent[name] !== undefined) return Promise.resolve(window.parent[name]);
+        if (present(window.parent, name)) return Promise.resolve(window.parent[name]);
     } catch { /* cross-origin */ }
     // 检查已注册
     if (_globalValues.has(name)) return Promise.resolve(_globalValues.get(name));
@@ -136,7 +136,8 @@ export function waitGlobalInitialized(name) {
         };
         waiters.add(finish);
         const subscription = eventOn(`global_${name}_initialized`, () => {
-            finish(window[name] ?? window.parent?.[name]);
+            if (present(window, name)) finish(window[name]);
+            else if (present(window.parent, name)) finish(window.parent[name]);
         });
     });
 }
@@ -145,6 +146,21 @@ export function waitGlobalInitialized(name) {
 // Only these descriptors may be replaced by another frame. Host/extension
 // writes take back ownership, even when assigning the very same object.
 const publications = new WeakMap();
+
+function publication(target, name) {
+    const prop = Object.getOwnPropertyDescriptor(target, name);
+    const record = publications.get(prop?.get);
+    return record && record.name === name && record.host === target && record.set === prop.set &&
+        prop.configurable && prop.enumerable ? record : undefined;
+}
+
+function present(target, name) {
+    if (!target || !Object.hasOwn(target, name)) return false;
+    // A retired frame's getter may still exist until the mutation observer runs.
+    const record = publication(target, name);
+    return !record || record.current();
+}
+
 const reserved = new Set(['Mvu', '__proto__', 'prototype', 'constructor', 'RikkaBridge', 'RikkaPanel',
     'SillyTavern', 'TavernHelper']);
 function shareable(name) {
@@ -160,30 +176,43 @@ export function createFrameGlobals(child, current, events) {
 
     function publish(name, value) {
         if (!shareable(name) || !current()) return;
-        const prior = descriptor(host, name);
-        if (name in host && (!prior?.configurable || !publications.has(prior.get))) return;
+        const prior = publication(host, name);
+        if (name in host && !prior) return;
+        // A superseded publisher cannot reclaim this live publication by a delayed call.
+        const retired = prior?.retired ?? new WeakSet();
+        if (retired.has(published)) return;
+        const transfer = prior && prior.owner !== published;
         const get = () => current() ? value : undefined;
-        Object.defineProperty(host, name, {
-            configurable: true, enumerable: true, get,
-            set(replacement) {
-                if (!current() || descriptor(host, name)?.get !== get) return;
-                Object.defineProperty(host, name, {
-                    configurable: true, enumerable: true, writable: true, value: replacement,
-                });
-                published.delete(name);
-            },
-        });
-        publications.get(prior?.get)?.delete(name);
-        publications.set(get, published);
+        const record = { host, name, current, owner: published, retired,
+            contested: !!transfer || !!prior?.contested, set };
+        function set(replacement) {
+            if (publication(host, name) !== record) return;
+            // A raw parent write has no caller identity. Never silently swallow a host
+            // write or let a former publisher use this setter to take ownership.
+            if (!current() || record.contested) {
+                throw new TypeError('Ambiguous shared write: explicit property replacement required');
+            }
+            Object.defineProperty(host, name, {
+                configurable: true, enumerable: true, writable: true, value: replacement,
+            });
+            published.delete(name);
+        }
+        Object.defineProperty(host, name, { configurable: true, enumerable: true, get, set });
+        if (transfer) {
+            retired.add(prior.owner);
+            prior.owner.delete(name);
+        }
+        publications.set(get, record);
         published.set(name, get);
         // Never put a frame-owned value in the host's persistent fallback cache.
         notifyGlobal(name, value);
     }
 
+    const absent = Symbol('unpublished');
     function expose(name) {
-        if (!current()) return;
+        if (!current() || !present(host, name)) return absent;
         const value = host[name];
-        if (value === undefined || !current()) return;
+        if (!current()) return absent;
         if (!(name in child)) {
             const get = () => current() ? host[name] : undefined;
             Object.defineProperty(child, name, { configurable: true, get });
@@ -197,7 +226,8 @@ export function createFrameGlobals(child, current, events) {
         if (!shareable(name) || !current()) return Promise.resolve(undefined);
         if (pending.has(name)) return pending.get(name).promise;
         const existing = expose(name);
-        if (existing !== undefined || !current()) return Promise.resolve(existing);
+        if (existing !== absent) return Promise.resolve(existing);
+        if (!current()) return Promise.resolve(undefined);
         let resolve;
         const promise = new Promise(done => { resolve = done; });
         function finish(value) {
@@ -212,7 +242,7 @@ export function createFrameGlobals(child, current, events) {
             if (pending.get(name)?.promise !== promise) return;
             if (!current()) return finish(undefined);
             const value = expose(name);
-            if (value !== undefined) finish(value);
+            if (value !== absent) finish(value);
         });
         const timer = setTimeout(() => finish(undefined), 30000);
         pending.set(name, { promise, finish });
@@ -225,6 +255,8 @@ export function createFrameGlobals(child, current, events) {
             for (const [name, get] of entries) {
                 try {
                     const prop = descriptor(target, name);
+                    if (target === host && publication(host, name)?.owner !== published) continue;
+                    if (target === child && (prop?.set || prop?.enumerable)) continue;
                     if (prop?.configurable && prop.get === get) delete target[name];
                 } catch { /* the child may already have navigated */ }
             }

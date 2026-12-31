@@ -70,10 +70,12 @@ export function createEventApi(perIframe) {
     // listener alone cannot cancel a callback already in that snapshot.
     let disposed = false;
     let startupListeners = 0;
+    // Unsubscription remains available during teardown, but only for this API's registrations.
+    const active = () => !disposed && (!api.isFrameCurrent || api.isFrameCurrent());
     function ownedWrapper(eventType, listener) {
         const invoke = createWrapper(eventType, listener);
         return function (...args) {
-            if (disposed || (api.isFrameCurrent && !api.isFrameCurrent())) return;
+            if (!active()) return;
             if (!api.isStartupEvent?.(eventType)) return invoke.apply(this, args);
             // Keep the restriction local to this frame, including across await.
             startupListeners++;
@@ -129,7 +131,7 @@ export function createEventApi(perIframe) {
     }
 
     function eventOn(eventType, listener) {
-        if (disposed) return { stop() {} };
+        if (!active()) return { stop() {} };
         const es = getEventSource();
         const wrapperMap = getOrCreateWrapperMap(listener);
 
@@ -148,7 +150,7 @@ export function createEventApi(perIframe) {
     }
 
     function eventOnce(eventType, listener) {
-        if (disposed) return { stop() {} };
+        if (!active()) return { stop() {} };
         const es = getEventSource();
         const wrapper = ownedWrapper(eventType, listener);
 
@@ -164,19 +166,19 @@ export function createEventApi(perIframe) {
     }
 
     async function eventEmit(eventType, ...data) {
+        if (!active()) return;
         const es = getEventSource();
-        if (disposed) return;
         return es.emit(eventType, ...data);
     }
 
     function eventEmitAndWait(eventType, ...data) {
+        if (!active()) return;
         const es = getEventSource();
-        if (disposed) return;
         return es.emitAndWait(eventType, ...data);
     }
 
     function eventMakeLast(eventType, listener) {
-        if (disposed) return { stop() {} };
+        if (!active()) return { stop() {} };
         const es = getEventSource();
         const wrapperMap = getOrCreateWrapperMap(listener);
 
@@ -192,7 +194,7 @@ export function createEventApi(perIframe) {
     }
 
     function eventMakeFirst(eventType, listener) {
-        if (disposed) return { stop() {} };
+        if (!active()) return { stop() {} };
         const es = getEventSource();
         const wrapperMap = getOrCreateWrapperMap(listener);
 
