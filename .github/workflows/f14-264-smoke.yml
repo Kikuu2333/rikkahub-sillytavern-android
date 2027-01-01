@@ -1,0 +1,87 @@
+name: F14.2AB signed 263 to 264 update smoke
+on:
+  push:
+    branches: [test/hd-4f-2-2e-r1-release]
+    paths: ['.github/workflows/f14-264-smoke.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  update:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android' && github.ref == 'refs/heads/test/hd-4f-2-2e-r1-release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    env:
+      PKG: me.rerere.rikkahub.huadeng.debug
+      BUILD: de7cefa90472447df910334eec269b5c796c4c2b
+      BUSINESS: 2515f134e19eff316558de11870462c8c7c3e30c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Pin original signed APKs and verify both with apksigner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="repos/$GITHUB_REPOSITORY"
+          gh api "$base/commits/$BUILD" | jq -e '.parents[0].sha==env.BUSINESS'
+          gh api "$base/actions/runs/53104248007" | jq -e '.head_sha==env.BUILD and .conclusion=="success"'
+          gh api "$base/actions/artifacts/18386999688" | jq -e '.workflow_run.id==53104248007 and .workflow_run.head_sha==env.BUILD'
+          gh api "$base/actions/artifacts/18386999688/zip" > release.zip
+          echo 'ff02807aa32ea8dc8cf0ca76bb5f8b8abbf4e4e4a0bddddba56b5198bbce2396  release.zip' | sha256sum -c -
+          unzip -p release.zip HD-4F.2.2-F14.2AB-release-264.apk > 264.apk
+          curl --retry 3 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/test-f21-c-r2-1-263/HD-4F.3-F21-C-R2-1-release-263.apk" -o 263.apk
+          echo 'afbbca4a346664c9b68e8dfdb5116848cd22c9167d14ece8240cbc79f7f6165e  263.apk' | sha256sum -c -
+          echo 'f72a153352c2da2eb3d8705a4452949357fd923782fc3103ff78ea7e0df7c6d8  264.apk' | sha256sum -c -
+          for file in 263.apk 264.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$file" | grep -Fxi 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774'
+          done
+      - name: Boot Google APIs with ARM translation and update in place
+        run: |
+          exec > >(tee smoke.txt) 2>&1
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          test -e /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          img='system-images;android-35;google_apis;x86_64'
+          sdkmanager 'platform-tools' 'emulator' "$img" > sdk.log
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n f14 -k "$img" -d pixel_6
+          ini=$(find "$RUNNER_TEMP" "$HOME" -name f14.ini -print -quit)
+          test -s "$ini"
+          export ANDROID_AVD_HOME="$(dirname "$ini")"
+          "$ANDROID_HOME/emulator/emulator" -avd f14 -cores 2 -memory 4096 -no-window -no-audio -no-snapshot -gpu swiftshader -no-boot-anim >/tmp/avd.log 2>&1 &
+          timeout 240 adb wait-for-device
+          timeout 240 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 3; done'
+          adb shell getprop ro.product.cpu.abilist | tee abi.txt
+          grep -F arm64-v8a abi.txt
+          adb shell svc power stayon true
+          adb shell wm dismiss-keyguard
+          sleep 10
+          trap 'adb logcat -b crash -d | tail -80' ERR
+          for code in 263 264; do
+            adb install -r "$code.apk" | tee install.txt
+            grep -Fx Success install.txt
+            adb shell dumpsys package "$PKG" > "$code.pkg"
+            grep -F "versionCode=$code " "$code.pkg"
+            grep -E 'firstInstallTime=|userId=|appId=' "$code.pkg" > "$code.identity"
+            cat "$code.identity"
+            activity=$(adb shell cmd package resolve-activity --brief "$PKG" | tail -1 | tr -d '\r')
+            adb shell am start -W -n "$activity" | tee start.txt
+            grep -F 'Status: ok' start.txt
+            pid=$(adb shell pidof "$PKG")
+            sleep 15
+            test "$pid" = "$(adb shell pidof "$PKG")"
+            adb shell dumpsys activity activities > activities.txt
+            grep -Ei 'ResumedActivity|topResumed' activities.txt | grep -F "$PKG"
+            echo "PASS launch $code pid=$pid"
+          done
+          grep firstInstallTime 263.identity
+          diff 263.identity 264.identity
+          echo 'PASS signed 263 to 264 update and foreground launch'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-264
+          path: smoke.txt
