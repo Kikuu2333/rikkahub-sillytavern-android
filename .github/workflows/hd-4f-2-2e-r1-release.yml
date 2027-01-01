@@ -1,0 +1,290 @@
+name: HD-4F.2.2-F14.2AB MVU Release
+run-name: HD-4F.2.2-F14.2AB MVU Release ${{ github.sha }}
+
+on:
+  push:
+    branches: [test/hd-4f-2-2e-r1-release]
+    paths: ['.github/workflows/hd-4f-2-2e-r1-release.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android' && github.ref == 'refs/heads/test/hd-4f-2-2e-r1-release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: 2515f134e19eff316558de11870462c8c7c3e30c
+      PREVIOUS: 02a9de60d6348f0b035b1ed11e189013aa4ba36e
+      EXPECTED_ID: me.rerere.rikkahub.huadeng.debug
+      EXPECTED_LABEL: 华灯 MVU
+      BUILD_TOOLS_VERSION: '36.0.0' # AGP 9.4 default
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record source revision
+        id: source
+        run: |
+          test "$GITHUB_REF" = refs/heads/test/hd-4f-2-2e-r1-release
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code --stat "$SOURCE_SHA" HEAD -- '*/src/main/**' app/schemas
+          test "$(cat gradle/mvu-debug-certificate.sha256)" = 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774
+          git diff --check 2515f134e19eff316558de11870462c8c7c3e30c HEAD
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          git diff --exit-code "$PREVIOUS" HEAD -- app/schemas app/src/main/java/me/rerere/rikkahub/data/db app/proguard-rules.pro build-tools/hd-p1/{dex.py,focus.pro} gradle/mvu-debug-certificate.sha256
+          test "$(git rev-parse HEAD:app/src/main)" = e6e2a0acc2352a574553f20a66a7b782d8ceb796
+          git diff --exit-code --stat HEAD^ HEAD -- . \
+            ':(exclude).github/workflows/hd-4f-2-2e-r1-release.yml' \
+            ':(exclude)app/build.gradle.kts' ':(exclude)gradle/mvu-debug-certificate.sha256' \
+            ':(exclude)build-tools/hd-p1/*'
+          test "$(git rev-parse HEAD:app/src/main)" = "$(git rev-parse "$SOURCE_SHA:app/src/main")"
+          echo "name=HD-4F.2.2-F14.2AB-MVU-release-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "BUILD_UTC=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+          echo "HD-4F.2.2-F14.2AB MVU Release source=$SOURCE_SHA build=$GITHUB_SHA main=$(git rev-parse HEAD:app/src/main)" | tee source.log
+
+      - name: Record runner capacity
+        run: |
+          { free -h; df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; } | tee runner-capacity.log
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Confirm pinned test signer before building
+        env:
+          MVU_DEBUG_KEYSTORE_BASE64: ${{ secrets.MVU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$MVU_DEBUG_KEYSTORE_BASE64" || { echo "::error::Missing original test signer"; exit 1; }
+          keystore=$(mktemp "$RUNNER_TEMP/mvu-check.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$MVU_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset MVU_DEBUG_KEYSTORE_BASE64
+          digest=$(keytool -exportcert -keystore "$keystore" -alias androiddebugkey -storepass android | sha256sum | cut -d ' ' -f 1)
+          test "$digest" = 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774
+          keytool -J-Duser.language=en -list -v -keystore "$keystore" -alias androiddebugkey -storepass android | grep -Fx 'Entry type: PrivateKeyEntry'
+          echo "Verified test certificate SHA-256 $digest"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare Python build tools
+        run: python -m pip install --upgrade pip setuptools wheel
+
+      - name: Setup Android native toolchain
+        uses: ./.github/actions/setup-android-native
+      - name: Install Android SDK platforms and Build Tools
+        run: |
+          sdk="$ANDROID_HOME"
+          if [[ ! -s "$sdk/platforms/android-37.0/android.jar" ||
+                ! -s "$sdk/platforms/android-36.1/android.jar" ||
+                ! -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --install \
+              'platforms;android-37.0' 'platforms;android-36.1' "build-tools;$BUILD_TOOLS_VERSION"
+          fi
+          test -s "$sdk/platforms/android-37.0/android.jar"
+          test -s "$sdk/platforms/android-36.1/android.jar"
+          test -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-mvu-debug-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+      - name: Build Web UI resources
+        working-directory: web-ui
+        run: |
+          pnpm install --frozen-lockfile 2>&1 | tee ../web-install.log
+          pnpm run build 2>&1 | tee ../web-build.log
+          test -s ../web/src/main/resources/static/index.html
+
+      - name: Record tools and generate About text
+        run: |
+          {
+            echo "$BUILD_UTC"
+            java -version
+            python --version
+            node -v
+            pnpm -v
+            grep -E 'rikkahub.(ndkVersion|cmakeVersion)' gradle.properties
+            grep -E '^(kotlin|agp) =' gradle/libs.versions.toml
+            echo "Android build tools $BUILD_TOOLS_VERSION"
+            ./gradlew --version
+          } 2>&1 | tee -a source.log
+          python -m py_compile build-tools/hd-p1/{dex,identity,verify}.py
+          python build-tools/hd-p1/identity.py
+
+      - name: Verify the 263 archive, APK digest, signature and manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact="repos/$GITHUB_REPOSITORY/actions/artifacts/18321049575"
+          gh api "$artifact" | jq -e --arg head "$PREVIOUS" '
+            .expired == false and .workflow_run.id == 52945424941 and
+            .workflow_run.head_sha == $head and .name == "HD-4F.3-F21-C-R2-1-MVU-release-02a9de60d634"'
+          mkdir previous
+          gh api "$artifact/zip" > previous/263.zip
+          echo 'b11fb0186f3d2764181febc050d2c5e2b250ac685602862f89f34b179b40d232  previous/263.zip' | sha256sum -c -
+          unzip -p previous/263.zip HD-4F.3-F21-C-R2-1-release-263.apk > previous/app-release.apk
+          echo 'afbbca4a346664c9b68e8dfdb5116848cd22c9167d14ece8240cbc79f7f6165e  previous/app-release.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify --verbose --print-certs previous/app-release.apk > previous-signer.log
+          grep -Fxi "Signer #1 certificate SHA-256 digest: $(cat gradle/mvu-debug-certificate.sha256)" previous-signer.log
+          grep -Fx 'Number of signers: 1' previous-signer.log
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print previous/app-release.apk > previous-manifest.xml
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt" dump badging previous/app-release.apk > previous-badging.log
+          grep -Fx "native-code: 'arm64-v8a'" previous-badging.log
+
+      - name: Assemble optimized unsigned Release
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP" | tee disk-before-build.log
+          ./gradlew :app:assembleRelease -Phd4f22F14Release=true -x :web:buildWebUi -Prikkahub.enableFirebase=false \
+            --no-build-cache --no-daemon --console=plain --stacktrace --max-workers=1 \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            '-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1536m' 2>&1 | tee build.log
+          git diff --exit-code --stat "$SOURCE_SHA" -- app/src/main app/schemas
+          test -z "$(git ls-files --others --exclude-standard -- app/src/main app/schemas)"
+
+      - name: Sign with pinned project test certificate
+        env:
+          MVU_DEBUG_KEYSTORE_BASE64: ${{ secrets.MVU_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$MVU_DEBUG_KEYSTORE_BASE64" ]]; then
+            echo "::error::Configure the MVU_DEBUG_KEYSTORE_BASE64 Actions secret."
+            exit 1
+          fi
+          keystore=$(mktemp "$RUNNER_TEMP/mvu-debug.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          if ! printf '%s' "$MVU_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$keystore"; then
+            echo "::error::The project test keystore secret is not valid Base64."
+            exit 1
+          fi
+          if ! digest=$(keytool -exportcert -keystore "$keystore" -alias androiddebugkey \
+              -storepass android 2>/dev/null | sha256sum | cut -d ' ' -f 1); then
+            echo "::error::Cannot read the project test keystore or its androiddebugkey entry."
+            exit 1
+          fi
+          if [[ "$digest" != "$(cat gradle/mvu-debug-certificate.sha256)" ]]; then
+            echo "::error::The test keystore certificate differs from the pinned HD-G1A certificate."
+            exit 1
+          fi
+          unset MVU_DEBUG_KEYSTORE_BASE64
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" sign \
+            --ks "$keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --v4-signing-enabled false --out app-release.apk app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Verify signed APK and optimized code
+        run: |
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          "$tools/apksigner" verify --verbose --print-certs app-release.apk 2>&1 | tee signer.log
+          "$tools/aapt" dump badging app-release.apk > apk-badging.log
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print app-release.apk > manifest.xml
+          python build-tools/hd-p1/verify.py 2>&1 | tee apk-verification.log
+          "$tools/zipalign" -c -P 16 4 app-release.apk
+          echo 'zipalign -c -P 16 4 PASS' >> apk-verification.log
+          "$tools/zipalign" -c -P 16 4 previous/app-release.apk
+          diff -u previous-manifest.xml manifest.xml > manifest.diff || test "$?" = 1
+          for path in previous/app-release.apk app-release.apk; do
+            unzip -Z1 "$path" | grep '^lib/.*[.]so$' | sort > "$path.libs"
+          done
+          diff previous/app-release.apk.libs app-release.apk.libs
+          echo 'PASS identical JNI library list and both APKs 16 KiB zipalign' >> apk-verification.log
+          grep -E "runtime-visible public JS methods: .*'beginPanelRender'.*'panelRendered'" apk-verification.log
+          mkdir delivery
+          cp manifest.diff app-release.apk.libs delivery/
+          cp app-release.apk delivery/HD-4F.2.2-F14.2AB-release-264.apk
+          cp signer.log apk-verification.log source.log apk-badging.log previous-signer.log delivery/
+          cat > delivery/构建记录.md <<EOF
+          # HD-4F.2.2-F14.2AB 优化版 264
+          - 业务 $SOURCE_SHA
+          - 上版构建 $PREVIOUS
+          - 构建 $GITHUB_REF_NAME @ $GITHUB_SHA
+          - $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID （第 $GITHUB_RUN_ATTEMPT 次）
+          - $BUILD_UTC，复用并覆盖比对 263 的 52945424941。
+          - :app:assembleRelease，R8，proguard-android-optimize.txt、proguard-rules.pro、focus.pro。Web UI 预构建，Firebase 关闭，Chaquopy 裁剪，arm64-v8a。详细命令见该构建提交的工作流。
+          - $EXPECTED_ID，3.4.0 (264)，minSdk 26，targetSdk 37，debuggable=false。
+          - v2/v3 证书 SHA-256 $(cat gradle/mvu-debug-certificate.sha256)
+          - signer.log、apk-verification.log 和 apk-badging.log 为签名及兼容性检查记录。尚待真机验证。
+          EOF
+          cat > delivery/真机验收清单.md <<'EOF'
+          # 263 → 264 真机复验（待执行）
+          1. 核对 SHA256SUMS 和原机包名、证书、版本、ABI。备份后仅更新安装，冲突请停止，保留原数据。
+          2. 核对系统版本码 264 和原设置、会话、分支、附件。无需重导。不要上传私人数据。
+          3. 按 TEST.md 复查 MyGO、MVU、共享对象、渲染通知、Swipe、会话切换及面板恢复。
+          EOF
+          (cd delivery && sha256sum *.apk *.log *.md > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cp delivery/SHA256SUMS .
+          {
+            echo "### HD-4F.2.2-F14.2AB Release 264"
+            echo '~~~'
+            head -n 1 source.log
+            cat SHA256SUMS
+            grep -F 'Signer #1 certificate SHA-256 digest:' signer.log
+            grep '^PASS F14 Git blob' apk-verification.log
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record final disk usage
+        if: ${{ !cancelled() && steps.source.outputs.name != '' }}
+        run: |
+          {
+            df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+            echo 'Gradle caches, Android SDK components, and generated project files:'
+            for path in ~/.gradle/{caches,wrapper} "$ANDROID_HOME" \
+                "$ANDROID_HOME"/{platforms,build-tools,ndk,cmake} \
+                ./*/build ./*/.cxx web-ui/node_modules web/src/main/resources/static; do
+              if [[ -e "$path" ]]; then
+                du -sh -- "$path" || true
+              fi
+            done
+          } 2>&1 | tee disk-final.log
+
+      - name: Upload build logs
+        if: ${{ !cancelled() && steps.source.outputs.name != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.name }}-logs
+          retention-days: 30
+          path: |
+            source.log
+            runner-capacity.log
+            disk-before-build.log
+            disk-final.log
+            web-install.log
+            web-build.log
+            build.log
+            apk-verification.log
+            SHA256SUMS
+            apk-badging.log
+            signer.log
+            manifest.xml
+            previous-badging.log
+            previous-manifest.xml
+            previous-signer.log
+            app/build/outputs/mapping/release/*.txt
+
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.name }}
+          path: delivery/
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
