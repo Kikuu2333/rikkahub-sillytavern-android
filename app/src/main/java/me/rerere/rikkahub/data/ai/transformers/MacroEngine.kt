@@ -95,42 +95,42 @@ class MacroEngine(
 
     /** 解析并求值整段文本。任何解析失败都会原样返回输入，绝不吞文本。 */
     fun substitute(text: String, ctx: PlaceholderCtx): String {
-        return substitute(text, ctx, null)
-    }
-
-    internal fun substitute(text: String, ctx: PlaceholderCtx, capture: ((String) -> String)?): String {
-        if (!text.contains("{")) return capture?.invoke(text) ?: text
         return try {
-            // \{{ 转义：先换成哨兵，解析完再还原为字面 {{
-            val escaped = text.replace("\\{{", ESCAPE_SENTINEL)
-            // 旧单花括号兼容：{cur_date} {char} 等。必须在 parse 之前做，
-            // 且单遍扫描、替换值不再重扫——否则把宏文档粘贴进消息时
-            // （值里含字面 {{lastUserMessage}} 等自引用宏）会把原文反复展开复制
-            var legacyRandomOccurrence = 0
-            val preReplaced = legacyPlaceholderRegex?.replace(escaped) { match ->
-                val key = match.groupValues[1]
-                // 旧单花括号 {random} 走不到 {{random}} 的稳定种子路径（此前总是真随机，
-                // agentic 步循环每步重渲染都会改写前缀、缓存归零）；缓存友好模式下
-                // 对齐 {{random}} 的（对话+内容+位置）种子语义
-                if (key.equals("random", ignoreCase = true) && ctx.assistant.cacheFriendlyRandomMacros) {
-                    legacyStableRandom(ctx, escaped, legacyRandomOccurrence++)
-                } else {
-                    resolveLegacyKey(key, ctx) ?: match.value
-                }
-            } ?: escaped
-            var out = if (preReplaced.contains("{{")) {
-                val nodes = parse(preReplaced)
-                val seedSource = preReplaced
-                evaluate(nodes, EvalState(ctx, seedSource, capture), 0)
-            } else {
-                capture?.invoke(preReplaced) ?: preReplaced
-            }
-            // 非作用域 {{trim}} 后处理：去除周围的换行（对齐酒馆格式宏）
-            out = trimRegex.replace(out) { "" }
-            out.replace(ESCAPE_SENTINEL, "{{")
+            substituteStrict(text, ctx, null)
         } catch (_: Exception) {
             text
         }
+    }
+
+    internal fun substituteStrict(text: String, ctx: PlaceholderCtx, capture: ((String) -> String)?): String {
+        if (!text.contains("{")) return capture?.invoke(text) ?: text
+        // \{{ 转义：先换成哨兵，解析完再还原为字面 {{
+        val escaped = text.replace("\\{{", ESCAPE_SENTINEL)
+        // 旧单花括号兼容：{cur_date} {char} 等。必须在 parse 之前做，
+        // 且单遍扫描、替换值不再重扫——否则把宏文档粘贴进消息时
+        // （值里含字面 {{lastUserMessage}} 等自引用宏）会把原文反复展开复制
+        var legacyRandomOccurrence = 0
+        val preReplaced = legacyPlaceholderRegex?.replace(escaped) { match ->
+            val key = match.groupValues[1]
+            // 旧单花括号 {random} 走不到 {{random}} 的稳定种子路径（此前总是真随机，
+            // agentic 步循环每步重渲染都会改写前缀、缓存归零）；缓存友好模式下
+            // 对齐 {{random}} 的（对话+内容+位置）种子语义
+            if (key.equals("random", ignoreCase = true) && ctx.assistant.cacheFriendlyRandomMacros) {
+                legacyStableRandom(ctx, escaped, legacyRandomOccurrence++)
+            } else {
+                resolveLegacyKey(key, ctx) ?: match.value
+            }
+        } ?: escaped
+        var out = if (preReplaced.contains("{{")) {
+            val nodes = parse(preReplaced)
+            val seedSource = preReplaced
+            evaluate(nodes, EvalState(ctx, seedSource, capture), 0)
+        } else {
+            capture?.invoke(preReplaced) ?: preReplaced
+        }
+        // 非作用域 {{trim}} 后处理：去除周围的换行（对齐酒馆格式宏）
+        out = trimRegex.replace(out) { "" }
+        return out.replace(ESCAPE_SENTINEL, "{{")
     }
 
     /** 非作用域 {{trim}} 后处理：去除周围的换行（对齐酒馆格式宏） */

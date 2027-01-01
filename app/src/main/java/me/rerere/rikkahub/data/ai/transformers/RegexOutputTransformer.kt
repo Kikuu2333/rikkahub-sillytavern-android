@@ -12,6 +12,7 @@ import me.rerere.rikkahub.data.st.regex.RegexScriptEngine
 import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
+import me.rerere.rikkahub.data.st.runtime.VariableStorage
 import me.rerere.rikkahub.data.st.runtime.isHidden
 import kotlin.uuid.Uuid
 
@@ -75,6 +76,7 @@ internal class MessageRegexes(
     modeIds: Set<Uuid>,
     private val conversationId: Uuid?,
     private val consumeVariables: Boolean = true,
+    private val storage: VariableStorage = TavernVariableStore,
 ) {
     private val scripts = mergeActiveRegexScripts(settings, assistant, modeIds)
     val requestFingerprint = scripts.filter { it.promptOnly }.hashCode()
@@ -83,54 +85,71 @@ internal class MessageRegexes(
     private val character = assistant.tavernData?.nickname?.ifBlank { null } ?: assistant.name
     private val chatKey = conversationId?.toString()
 
-    // Find patterns, trimStrings and non-persistent stages never authorize writes.
-    private fun substitute(value: String): String {
-        if ("{{" !in value) return value
-        return reads.replace(value) { match ->
-            val key = match.groupValues[2].trim()
-            when (match.groupValues[1].lowercase()) {
-                "user" -> user
-                "char" -> character
-                "getvar" -> chatKey?.let { TavernVariableStore.macroGet(it, key) }.orEmpty()
-                else -> TavernVariableStore.macroGet(null, key).orEmpty()
+    // Never keep a transaction on the reusable MessageRegexes instance.
+    private fun <T> evaluate(stage: RegexStage, block: Evaluation.() -> T): T =
+        if (stage == RegexStage.PERSIST) {
+            storage.withMacroTransaction(chatKey) { Evaluation(stage, PlaceholderTransformer.StoreVars(it)).block() }
+        } else {
+            Evaluation(stage, DynamicReads(PlaceholderTransformer.StoreVars(storage))).block()
+        }
+
+    private inner class Evaluation(private val stage: RegexStage, private val vars: MacroVars) {
+        // Find patterns, trimStrings and non-persistent stages never authorize writes.
+        private fun substitute(value: String): String {
+            if ("{{" !in value) return value
+            return reads.replace(value) { match ->
+                val key = match.groupValues[2].trim()
+                when (match.groupValues[1].lowercase()) {
+                    "user" -> user
+                    "char" -> character
+                    "getvar" -> chatKey?.let { vars.get(it, key) }.orEmpty()
+                    else -> vars.get(null, key).orEmpty()
+                }
             }
         }
-    }
 
-    private fun storedReplacement(template: String, captures: (String) -> String): String =
-        PlaceholderTransformer.substituteStoredVariables(
-            settings, assistant, checkNotNull(conversationId), template, captures, ::substitute,
-        )
+        private fun storedReplacement(template: String, captures: (String) -> String): String =
+            PlaceholderTransformer.substituteStoredVariables(
+                settings, assistant, checkNotNull(conversationId), template, captures, ::substitute, vars,
+            )
+
+        fun applyRules(text: String, placement: Int, depth: Int?, edit: Boolean) =
+            RegexScriptEngine.getRegexedString(
+                text, scripts, placement, stage, edit, depth, ::substitute,
+                storedReplacement = if (consumeVariables && stage == RegexStage.PERSIST && conversationId != null) {
+                    ::storedReplacement
+                } else null,
+            )
+
+        fun submitted(
+            text: String, placement: Int, depth: Int?, edit: Boolean,
+            greeting: Context? = null,
+        ): String {
+            fun evaluate(template: String, capture: (String) -> String) = if (greeting != null) {
+                PlaceholderTransformer.evaluateGreeting(
+                    greeting, settings, assistant, template, conversationId, capture, vars,
+                )
+            } else {
+                PlaceholderTransformer.substituteStoredVariables(
+                    settings, assistant, checkNotNull(conversationId), template, capture, vars = vars,
+                )
+            }
+            val body = if ("{{" in text && scripts.isNotEmpty()) SubmittedText(text) else null
+            val filtered = RegexScriptEngine.getRegexedString(
+                text, scripts, placement, RegexStage.PERSIST, edit, depth, ::substitute,
+                if (greeting != null) ::evaluate else ::storedReplacement,
+                onReplace = body?.let { it::replaced },
+            )
+            if ("{{" !in text) return filtered
+            return body?.render(filtered, ::evaluate) ?: evaluate(filtered) { it }
+        }
+    }
 
     fun apply(text: String, placement: Int, stage: RegexStage, depth: Int? = null, edit: Boolean = false) =
-        RegexScriptEngine.getRegexedString(
-            text, scripts, placement, stage, edit, depth, ::substitute,
-            storedReplacement = if (consumeVariables && stage == RegexStage.PERSIST && conversationId != null) {
-                ::storedReplacement
-            } else null,
-        )
-
-    private fun submitted(
-        text: String, placement: Int, depth: Int?, edit: Boolean,
-        greeting: Context? = null,
-    ): String {
-        fun evaluate(template: String, capture: (String) -> String) = if (greeting != null) {
-            PlaceholderTransformer.substituteGreetingMacros(greeting, settings, assistant, template, conversationId, capture)
-        } else {
-            PlaceholderTransformer.substituteStoredVariables(settings, assistant, checkNotNull(conversationId), template, capture)
-        }
-        val body = if ("{{" in text && scripts.isNotEmpty()) SubmittedText(text) else null
-        val filtered = RegexScriptEngine.getRegexedString(
-            text, scripts, placement, RegexStage.PERSIST, edit, depth, ::substitute,
-            if (greeting != null) ::evaluate else ::storedReplacement,
-            onReplace = body?.let { it::replaced },
-        )
-        if ("{{" !in text) return filtered
-        return body?.render(filtered, ::evaluate) ?: evaluate(filtered) { it }
-    }
+        evaluate(stage) { applyRules(text, placement, depth, edit) }
 
     fun greeting(context: Context, text: String, placement: Int): String =
-        submitted(text, placement, null, false, context)
+        evaluate(RegexStage.PERSIST) { submitted(text, placement, null, false, context) }
 
     fun parts(
         parts: List<UIMessagePart>,
@@ -151,29 +170,31 @@ internal class MessageRegexes(
             MessageRole.ASSISTANT -> if (slash) RegexPlacement.SLASH_COMMAND else RegexPlacement.AI_OUTPUT
             else -> return parts
         }
-        // Streaming appends parts. Non-streaming providers can coalesce the first
-        // delta into the last Text, including a continuation's existing prefill.
-        fun rewrite(value: String, old: String?, target: Int): String {
-            if (edit && old == value) return value
-            if (greetingContext != null && target != RegexPlacement.REASONING) {
-                return greeting(greetingContext, value, target)
+        return evaluate(stage) {
+            // Streaming appends parts. Non-streaming providers can coalesce the first
+            // delta into the last Text, including a continuation's existing prefill.
+            fun rewrite(value: String, old: String?, target: Int): String {
+                if (edit && old == value) return value
+                if (stage == RegexStage.PERSIST && greetingContext != null && target != RegexPlacement.REASONING) {
+                    return submitted(value, target, null, false, greetingContext)
+                }
+                if (consume && conversationId != null && target != RegexPlacement.REASONING) {
+                    // ST runs input/edit rules first. Removed text has no authority to write.
+                    return submitted(value, target, depth, edit)
+                }
+                if (old == null || edit) return applyRules(value, target, depth, edit)
+                if (value == old || !value.startsWith(old)) return value
+                return old + applyRules(value.substring(old.length), target, depth, edit)
             }
-            if (consume && conversationId != null && target != RegexPlacement.REASONING) {
-                // ST runs input/edit rules first. Removed text has no authority to write.
-                return submitted(value, target, depth, edit)
-            }
-            if (old == null || edit) return apply(value, target, stage, depth, edit)
-            if (value == old || !value.startsWith(old)) return value
-            return old + apply(value.substring(old.length), target, stage, depth, edit)
-        }
-        return parts.mapIndexed { index, part ->
-            val old = previous.getOrNull(index)
-            when (part) {
-                is UIMessagePart.Text -> part.copy(text = rewrite(part.text, (old as? UIMessagePart.Text)?.text, placement))
-                is UIMessagePart.Reasoning -> part.copy(reasoning = rewrite(
-                    part.reasoning, (old as? UIMessagePart.Reasoning)?.reasoning, RegexPlacement.REASONING,
-                ))
-                else -> part
+            parts.mapIndexed { index, part ->
+                val old = previous.getOrNull(index)
+                when (part) {
+                    is UIMessagePart.Text -> part.copy(text = rewrite(part.text, (old as? UIMessagePart.Text)?.text, placement))
+                    is UIMessagePart.Reasoning -> part.copy(reasoning = rewrite(
+                        part.reasoning, (old as? UIMessagePart.Reasoning)?.reasoning, RegexPlacement.REASONING,
+                    ))
+                    else -> part
+                }
             }
         }
     }

@@ -714,6 +714,13 @@ object RegexScriptEngine {
             return out
         }
 
+        fun namedCapture(name: String): MatchGroup? = try {
+            (match.groups as? MatchNamedGroupCollection)?.get(name)
+        } catch (_: IllegalArgumentException) {
+            // JVM matchers throw for unknown names. ST expands them like unmatched groups.
+            null
+        }
+
         fun captures(text: String) = REPLACEMENT_TOKEN.replace(text) { token ->
             val num = token.groupValues[1]
             val name = token.groupValues[2]
@@ -721,7 +728,7 @@ object RegexScriptEngine {
                 token.value == "$$" -> "$"
                 token.value == "$&" || token.value.equals("{{match}}", ignoreCase = true) -> filtered(match.value)
                 num.isNotEmpty() -> filtered(match.groupValues.getOrNull(num.toIntOrNull() ?: -1))
-                name.isNotEmpty() -> filtered((match.groups as? MatchNamedGroupCollection)?.get(name)?.value)
+                name.isNotEmpty() -> filtered(namedCapture(name)?.value)
                 else -> filtered(match.value)
             }
         }

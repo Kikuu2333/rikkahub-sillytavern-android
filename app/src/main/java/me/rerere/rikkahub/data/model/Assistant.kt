@@ -361,7 +361,7 @@ private fun applyReplacementManually(
     input: String, compiled: Regex, replacement: String,
     render: ((MatchResult, Int) -> String)? = null,
 ): String? {
-    return runCatching {
+    fun replace(): String {
         val out = StringBuilder()
         var last = 0
         for (m in compiled.findAll(input)) {
@@ -375,8 +375,10 @@ private fun applyReplacementManually(
         // 即「把整段原文再追加一遍，末尾拼上偏移量」，
         // 实测产出形如 "...</mainbody>3253" 的脏数据（3253 就是
         out.append(input.substring(last))
-        out.toString()
-    }.getOrNull()
+        return out.toString()
+    }
+    // A persistent template can fail after staging writes. Let its caller abort the message.
+    return if (render != null) replace() else runCatching { replace() }.getOrNull()
 }
 
 /**

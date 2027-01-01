@@ -18,18 +18,29 @@ import me.rerere.rikkahub.data.st.macro.MacroVariableStore
 
 internal object TavernVariableStore : VariableStorage()
 
+internal interface MacroAccess {
+    fun macroGet(chatKey: String?, name: String): String?
+    fun macroHas(chatKey: String?, name: String): Boolean
+    fun macroSet(chatKey: String?, name: String, value: String)
+    fun macroDelete(chatKey: String?, name: String)
+    fun macroAdd(chatKey: String?, name: String, value: String): String
+    fun macroInc(chatKey: String?, name: String) = macroAdd(chatKey, name, "1")
+    fun macroDec(chatKey: String?, name: String) = macroAdd(chatKey, name, "-1")
+}
+
 /** The file is published as a unit. No mutable map escapes the monitor. */
 internal open class VariableStorage(
     private val write: (File, String) -> Unit = ::atomicWrite,
     private val background: Boolean = true,
-) {
+) : MacroAccess {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writer = Any()
     private val lock = Any()
     private var file: File? = null
     private var scheduled = false
     private var persisted = 0L
-    @Volatile var mutationVersion = 0L
+    var mutationVersion = 0L
+        get() = synchronized(lock) { field }
         private set
 
     private val json = Json
@@ -165,13 +176,25 @@ internal open class VariableStorage(
 
     private fun publish(chat: String?, next: Map<String, JsonElement>, keys: Set<String>? = null) {
         checkScope(chat)
+        checkCapacity(values(chat).orEmpty().size, next.size)
+        install(chat, next)
+        dirty()
+        recordChanges(chat, keys)
+    }
+
+    private fun checkCapacity(previous: Int, next: Int) {
         // Oversized legacy scopes remain readable and can shrink without losing keys.
-        require(next.size <= maxOf(5000, values(chat).orEmpty().size)) { "Variable capacity exceeded" }
+        require(next <= maxOf(5000, previous)) { "Variable capacity exceeded" }
+    }
+
+    private fun install(chat: String?, next: Map<String, JsonElement>) {
         if (chat == null) {
             global.clear()
             global.putAll(next)
         } else chats[chat] = next.toMutableMap()
-        dirty()
+    }
+
+    private fun recordChanges(chat: String?, keys: Set<String>?) {
         val log = changes.getOrPut(chat) { Changes() }
         log.latest = mutationVersion
         if (keys == null || log.keys.size + keys.size > 10000) {
@@ -284,16 +307,18 @@ internal open class VariableStorage(
         snapshot(chat)
     }
 
-    fun macroGet(chatKey: String?, name: String): String? = synchronized(lock) {
-        when (val value = values(chatKey)?.get(name)) {
-            null -> null
-            JsonNull -> ""
-            is JsonPrimitive -> JsNumberNormalizer.getNormalized(value.content)
-            else -> value.toString()
-        }
+    private fun macroValue(value: JsonElement?): String? = when (value) {
+        null -> null
+        JsonNull -> ""
+        is JsonPrimitive -> JsNumberNormalizer.getNormalized(value.content)
+        else -> value.toString()
     }
 
-    fun macroHas(chatKey: String?, name: String) = synchronized(lock) { name in values(chatKey).orEmpty() }
+    override fun macroGet(chatKey: String?, name: String) = synchronized(lock) {
+        macroValue(values(chatKey)?.get(name))
+    }
+
+    override fun macroHas(chatKey: String?, name: String) = synchronized(lock) { name in values(chatKey).orEmpty() }
 
     private fun change(chat: String?, name: String, value: JsonElement?) {
         val next = values(chat).orEmpty().toMutableMap()
@@ -301,11 +326,11 @@ internal open class VariableStorage(
         publish(chat, next, setOf(name))
     }
 
-    fun macroSet(chatKey: String?, name: String, value: String) = synchronized(lock) {
+    override fun macroSet(chatKey: String?, name: String, value: String) = synchronized(lock) {
         change(chatKey, name, JsonPrimitive(value))
     }
 
-    fun macroDelete(chatKey: String?, name: String) = synchronized(lock) { change(chatKey, name, null) }
+    override fun macroDelete(chatKey: String?, name: String) = synchronized(lock) { change(chatKey, name, null) }
     fun slash(chat: String, cmd: String, name: String, value: String, valid: () -> Boolean): String? =
         synchronized(lock) {
             check(valid())
@@ -344,13 +369,79 @@ internal open class VariableStorage(
         next
     }
 
-    fun macroInc(chatKey: String?, name: String) = macroAdd(chatKey, name, "1")
-    fun macroDec(chatKey: String?, name: String) = macroAdd(chatKey, name, "-1")
-
-    fun macroAdd(chatKey: String?, name: String, value: String): String = synchronized(lock) {
+    override fun macroAdd(chatKey: String?, name: String, value: String): String = synchronized(lock) {
         val result = computeAdd(values(chatKey)?.get(name), value)
         change(chatKey, name, result)
         stringify(result)
+    }
+
+    /** One synchronous evaluation. Exceptions discard the private views without replaying macros. */
+    internal fun <T> withMacroTransaction(chat: String?, evaluate: (MacroAccess) -> T): T {
+        val transaction = MacroTransaction(chat)
+        val result = evaluate(transaction)
+        transaction.commit()
+        return result
+    }
+
+    private class ScopeView(val version: Long?, val data: MutableMap<String, JsonElement>) {
+        val changed = mutableSetOf<String>()
+    }
+
+    private inner class MacroTransaction(private val chat: String?) : MacroAccess {
+        private val views = mutableMapOf<String?, ScopeView>()
+        private var writes = 0
+
+        // Snapshot on first access only. Regex matching and macro evaluation run outside the lock.
+        private fun view(scope: String?): ScopeView = views.getOrPut(scope) {
+            require(scope == null || scope == chat)
+            synchronized(lock) {
+                // An uninitialized read must never overwrite a later load of the same scope.
+                val version = if (file == null) null else changes[scope]?.latest ?: 0L
+                ScopeView(version, values(scope).orEmpty().toMutableMap())
+            }
+        }
+
+        override fun macroGet(chatKey: String?, name: String) = macroValue(view(chatKey).data[name])
+        override fun macroHas(chatKey: String?, name: String) = name in view(chatKey).data
+
+        private fun stage(scope: String?, name: String, value: JsonElement?) {
+            val view = view(scope)
+            val data = view.data
+            if (value == null) {
+                data.remove(name)
+            } else {
+                if (name !in data) checkCapacity(data.size, data.size + 1)
+                data[name] = value
+            }
+            view.changed.add(name)
+            writes++
+        }
+
+        override fun macroSet(chatKey: String?, name: String, value: String) =
+            stage(chatKey, name, JsonPrimitive(value))
+
+        override fun macroDelete(chatKey: String?, name: String) = stage(chatKey, name, null)
+
+        override fun macroAdd(chatKey: String?, name: String, value: String): String {
+            val result = computeAdd(view(chatKey).data[name], value)
+            stage(chatKey, name, result)
+            return stringify(result)
+        }
+
+        fun commit() {
+            if (writes == 0) return
+            synchronized(lock) {
+                checkScope(chat)
+                // Validate reads too: a local write may depend on a global value or vice versa.
+                for ((scope, view) in views) {
+                    check(view.version == (changes[scope]?.latest ?: 0L)) { "Variable transaction conflict" }
+                }
+                val updates = views.filterValues { it.changed.isNotEmpty() }
+                for ((scope, view) in updates) install(scope, view.data)
+                dirty(writes)
+                for ((scope, view) in updates) recordChanges(scope, view.changed)
+            }
+        }
     }
 
     fun local(chat: String?, valid: () -> Boolean = { true }): MacroVariableStore =
@@ -444,8 +535,11 @@ internal open class VariableStorage(
         }
     }
 
-    private fun dirty() {
-        mutationVersion++
+    private fun dirty(count: Int = 1) {
+        // Preserve the per-mutation clock. Readers only observe the completed batch.
+        repeat(count) {
+            mutationVersion++
+        }
         schedule()
     }
 

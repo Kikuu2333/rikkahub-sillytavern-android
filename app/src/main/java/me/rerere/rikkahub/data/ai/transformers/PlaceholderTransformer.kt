@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import me.rerere.rikkahub.data.st.runtime.MacroAccess
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.content.Context
 import android.os.BatteryManager
@@ -437,7 +438,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         val ids = ctx.chatIds.toHashSet()
         val chat = messages.filter { it.id in ids }
         val store = get<SettingsStore>()
-        val engine = MacroEngine(defaultProvider.placeholders, DynamicReads(TavernVars))
+        val engine = MacroEngine(defaultProvider.placeholders, DynamicReads(liveVars))
         val frozen = TurnMacroSnapshot(
             frozenTime = LocalDateTime.now(),
             frozenLastIndex = chat.lastIndex,
@@ -454,8 +455,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         messages: List<UIMessage>,
     ): List<UIMessage> {
         val settingsStore = get<SettingsStore>()
-        val vars = TavernVars
-        val engine = MacroEngine(defaultProvider.placeholders, vars)
+        val engine = MacroEngine(defaultProvider.placeholders, liveVars)
 
         // 按用户轮冻结：首步建快照，后续步骤复用（见 frozenTurnMacros 注释）
         val turnKey = "${ctx.assistant.id}:${ctx.conversationId ?: "no-conversation"}"
@@ -551,10 +551,11 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         text: String,
         capture: ((String) -> String)? = null,
         names: ((String) -> String)? = null,
+        vars: MacroVars = liveVars,
     ): String {
         if ("{{" !in text) return capture?.invoke(text) ?: text
         val ctx = PlaceholderCtx(null, null, settings, Model(), assistant, conversationId = conversationId)
-        return MacroEngine(defaultProvider.placeholders, TavernVars).substituteStored(text, ctx, capture, names)
+        return MacroEngine(defaultProvider.placeholders, vars).substituteStored(text, ctx, capture, names)
     }
 
     /**
@@ -570,24 +571,33 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         conversationId: Uuid?,
         capture: ((String) -> String)? = null,
     ): String {
-        if (!text.contains("{{")) return capture?.invoke(text) ?: text
         return try {
-            val settingsStore = get<SettingsStore>()
-            val ctx = PlaceholderCtx(
-                context = context,
-                settingsStore = settingsStore,
-                settings = settings,
-                model = Model(),
-                assistant = assistant,
-                conversationId = conversationId,
-            )
-            val vars = TavernVars
-            val engine = MacroEngine(defaultProvider.placeholders, vars)
-            // 非作用域 {{trim}} 后处理与旧单花括号兼容均由引擎内部完成，与生成管线保持一致
-            engine.substitute(text, ctx, capture)
+            evaluateGreeting(context, settings, assistant, text, conversationId, capture, liveVars)
         } catch (_: Exception) {
             text
         }
+    }
+
+    // Persistent regex processing needs failures to reach its transaction boundary.
+    internal fun evaluateGreeting(
+        context: Context,
+        settings: Settings,
+        assistant: Assistant,
+        text: String,
+        conversationId: Uuid?,
+        capture: ((String) -> String)?,
+        vars: MacroVars,
+    ): String {
+        if (!text.contains("{{")) return capture?.invoke(text) ?: text
+        val ctx = PlaceholderCtx(
+            context = context,
+            settingsStore = get<SettingsStore>(),
+            settings = settings,
+            model = Model(),
+            assistant = assistant,
+            conversationId = conversationId,
+        )
+        return MacroEngine(defaultProvider.placeholders, vars).substituteStrict(text, ctx, capture)
     }
 
     private fun replacePlaceholders(
@@ -625,15 +635,17 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         return result
     }
 
-    private object TavernVars : MacroVars {
-        override fun get(chatKey: String?, name: String) = TavernVariableStore.macroGet(chatKey, name)
-        override fun has(chatKey: String?, name: String) = TavernVariableStore.macroHas(chatKey, name)
-        override fun set(chatKey: String?, name: String, value: String) = TavernVariableStore.macroSet(chatKey, name, value)
-        override fun inc(chatKey: String?, name: String) = TavernVariableStore.macroInc(chatKey, name)
-        override fun dec(chatKey: String?, name: String) = TavernVariableStore.macroDec(chatKey, name)
+    private val liveVars = StoreVars(TavernVariableStore)
+
+    internal class StoreVars(private val store: MacroAccess) : MacroVars {
+        override fun get(chatKey: String?, name: String) = store.macroGet(chatKey, name)
+        override fun has(chatKey: String?, name: String) = store.macroHas(chatKey, name)
+        override fun set(chatKey: String?, name: String, value: String) = store.macroSet(chatKey, name, value)
+        override fun inc(chatKey: String?, name: String) = store.macroInc(chatKey, name)
+        override fun dec(chatKey: String?, name: String) = store.macroDec(chatKey, name)
         override fun add(chatKey: String?, name: String, value: String) {
-            TavernVariableStore.macroAdd(chatKey, name, value)
+            store.macroAdd(chatKey, name, value)
         }
-        override fun delete(chatKey: String?, name: String) = TavernVariableStore.macroDelete(chatKey, name)
+        override fun delete(chatKey: String?, name: String) = store.macroDelete(chatKey, name)
     }
 }
