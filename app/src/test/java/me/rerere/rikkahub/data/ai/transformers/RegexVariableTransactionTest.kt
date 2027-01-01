@@ -12,10 +12,13 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.toRegexScript
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexScriptEngine
+import me.rerere.rikkahub.data.st.regex.RegexScriptEngine.RegexExecutionBudgetExceededException
 import me.rerere.rikkahub.data.st.regex.RegexStage
 import me.rerere.rikkahub.data.st.regex.SubstituteRegex
 import me.rerere.rikkahub.data.st.runtime.VariableStorage
@@ -275,5 +278,101 @@ class RegexVariableTransactionTest {
         assertEquals(version + 4, store.mutationVersion)
         assertTrue(store.flushNow())
         assertEquals(2, writes)
+    }
+
+    // /A/g matches immediately, then must scan more characters than the step budget.
+    private fun budgetInput() = "A" + "x".repeat(RegexScriptEngine.MAX_REGEX_CHAR_ACCESS_STEPS + 1)
+
+    @Test fun budgetExhaustionDiscardsTheFirstCompletedMacro() {
+        store.macroSet(key, "partial", "7")
+        assertTrue(store.flushNow())
+        val version = store.mutationVersion
+        val persisted = file.readText()
+        val completed = mutableListOf<String>()
+        assertThrows(RegexExecutionBudgetExceededException::class.java) {
+            store.withMacroTransaction(key) { tx ->
+                RegexScriptEngine.getRegexedString(
+                    budgetInput(), listOf(increment.toRegexScript()), RegexPlacement.AI_OUTPUT, RegexStage.PERSIST,
+                    storedReplacement = { template, capture ->
+                        PlaceholderTransformer.substituteStoredVariables(
+                            Settings(), Assistant(), chat, template, capture, vars = PlaceholderTransformer.StoreVars(tx),
+                        )
+                    },
+                    onReplace = { _, _, value ->
+                        completed.add(value)
+                        assertEquals("8", tx.macroGet(key, "partial"))
+                    },
+                )
+            }
+        }
+        assertEquals(listOf("8"), completed)
+        assertEquals("7", store.macroGet(key, "partial"))
+        assertEquals(version, store.mutationVersion)
+        assertTrue(store.flushNow())
+        assertEquals(1, writes)
+        assertEquals(persisted, file.readText())
+    }
+
+    @Test fun budgetExhaustionRollsBackEarlierRulesAndParts() {
+        val scripts = rules(rule("/^B/", "{{incglobalvar::earlier}}"), increment)
+        val version = store.mutationVersion
+        assertThrows(RegexExecutionBudgetExceededException::class.java) {
+            scripts.parts(
+                listOf(UIMessagePart.Text("B"), UIMessagePart.Reasoning(budgetInput())),
+                MessageRole.ASSISTANT, RegexStage.PERSIST,
+            )
+        }
+        assertNull(store.macroGet(null, "earlier"))
+        assertNull(store.macroGet(key, "partial"))
+        assertEquals(version, store.mutationVersion)
+    }
+
+    @Test fun persistPropagatesBudgetFailureEvenWithoutReplacementCallbacks() {
+        val scripts = MessageRegexes(
+            Settings(), Assistant(regexes = listOf(increment)), emptySet(), chat,
+            consumeVariables = false, storage = store,
+        )
+        assertThrows(RegexExecutionBudgetExceededException::class.java) { scripts.persist(budgetInput()) }
+    }
+
+    @Test fun displayAndRequestFallBackToNormalizedInputOnBudgetExhaustion() {
+        val scripts = rules(increment.copy(visualOnly = true, promptOnly = true))
+        val input = budgetInput()
+        val version = store.mutationVersion
+        for (stage in listOf(RegexStage.DISPLAY, RegexStage.REQUEST)) {
+            assertEquals(input + "\n", scripts.apply(input + "\r\n", RegexPlacement.AI_OUTPUT, stage))
+        }
+        assertNull(store.macroGet(key, "partial"))
+        assertEquals(version, store.mutationVersion)
+    }
+
+    @Test fun readOnlyTransactionRejectsAConcurrentChange() {
+        store.macroSet(null, "x", "1")
+        val version = store.mutationVersion
+        val failure = assertThrows(IllegalStateException::class.java) {
+            store.withMacroTransaction(key) { tx ->
+                assertEquals("1", tx.macroGet(null, "x"))
+                val other = FutureTask { store.macroSet(null, "x", "2") }
+                thread { other.run() }
+                other.get(5, TimeUnit.SECONDS)
+            }
+        }
+        assertEquals("Variable transaction conflict", failure.message)
+        assertEquals("2", store.macroGet(null, "x"))
+        assertEquals(version + 1, store.mutationVersion)
+    }
+
+    @Test fun readOnlyTransactionValidatesWithoutPublishing() {
+        store.macroSet(key, "x", "local")
+        store.macroSet(null, "x", "global")
+        assertTrue(store.flushNow())
+        val version = store.mutationVersion
+        val values = store.withMacroTransaction(key) { tx ->
+            tx.macroGet(key, "x") to tx.macroGet(null, "x")
+        }
+        assertEquals("local" to "global", values)
+        assertEquals(version, store.mutationVersion)
+        assertTrue(store.flushNow())
+        assertEquals(1, writes)
     }
 }

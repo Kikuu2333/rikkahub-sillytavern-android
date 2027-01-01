@@ -429,13 +429,14 @@ internal open class VariableStorage(
         }
 
         fun commit() {
-            if (writes == 0) return
             synchronized(lock) {
-                checkScope(chat)
-                // Validate reads too: a local write may depend on a global value or vice versa.
+                // A regex that never accessed variables has no storage dependency.
+                if (views.isNotEmpty()) checkScope(chat)
+                // Even a read-only result may contain values from a stale snapshot.
                 for ((scope, view) in views) {
                     check(view.version == (changes[scope]?.latest ?: 0L)) { "Variable transaction conflict" }
                 }
+                if (writes == 0) return
                 val updates = views.filterValues { it.changed.isNotEmpty() }
                 for ((scope, view) in updates) install(scope, view.data)
                 dirty(writes)

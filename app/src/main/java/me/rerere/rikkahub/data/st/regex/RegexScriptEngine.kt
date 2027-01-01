@@ -567,6 +567,7 @@ object RegexScriptEngine {
     fun runRegexScript(
         script: RegexScript,
         rawString: String,
+        stage: RegexStage,
         substitute: (String) -> String = { it },
         storedReplacement: ((String, (String) -> String) -> String)? = null,
         onReplace: ((Int, Int, String) -> Unit)? = null,
@@ -684,6 +685,8 @@ object RegexScriptEngine {
             val msg = "[regex] aborted excessive backtracking (${budgetErr.message}): pattern=$pattern"
             warn(msg)
             onCompileDegraded?.invoke(msg)
+            // Earlier matches may have staged writes. Only read-only stages can fall back safely.
+            if (stage == RegexStage.PERSIST) throw budgetErr
             return normalizedRaw
         }
         if (!matched) return normalizedRaw
@@ -766,7 +769,7 @@ object RegexScriptEngine {
                 )
                 if (stage == RegexStage.DISPLAY && replaced != finalString) substitute(replaced) else replaced
             } else {
-                runRegexScript(script, finalString, substitute, storedReplacement, onReplace)
+                runRegexScript(script, finalString, stage, substitute, storedReplacement, onReplace)
             }
         }
         return finalString
