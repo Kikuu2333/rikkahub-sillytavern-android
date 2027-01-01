@@ -1,0 +1,116 @@
+name: Publish verified F15A-D02-R1 265 files to isolated prerelease
+on:
+  push:
+    branches: [test/hd-4f-3-f15a-d02-release]
+    paths: ['.github/workflows/f15a-265-delivery.yml']
+permissions: {}
+env:
+  BUILD: 7e3a3f7133447d230b0bd13a10604240ad28fe3e
+  APK_SHA: b9fb2e9cb684d987bfff66484aeb69b6df53489516414819d67bfb42a89f29dd
+  APK: HD-4F.3-F15A-D02-R1-release-265.apk
+  TAG: test-hd-4f-3-f15a-d02-265
+  SMOKE_SHA: bdee73b34f3de4b40d2c6f151d249410b6c638eb
+jobs:
+  verify:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android' && github.ref == 'refs/heads/test/hd-4f-3-f15a-d02-release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check build tree and signed archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$BUILD^")" = 26dad9a579dcbbbe2e5e3c9527ea7bd9ba14fd4c
+          test "$(git rev-parse HEAD:app/src/main)" = 4f9b30153327105bd02e33c999183fca9c71954d
+          git diff --exit-code "$BUILD" HEAD -- . ':(exclude).github/workflows/f15a-265-smoke.yml' ':(exclude).github/workflows/f15a-265-delivery.yml' ':(exclude)diagnostics/f15a-265/TEST.md'
+          base="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$base/artifacts/18410493508" | jq -e '.workflow_run.id==53161879572 and .workflow_run.head_sha==env.BUILD and .expired==false'
+          gh api "$base/artifacts/18410493508/zip" > signed.zip
+          echo '49235e6000ec2968ed7c768b53e86c18259fd1ff6b18957fd17d158712c4cfbe  signed.zip' | sha256sum -c -
+          unzip -q signed.zip -d signed
+          (cd signed && sha256sum -c SHA256SUMS)
+          mkdir out
+          cp signed/"$APK" out/
+          test "$(git rev-parse HEAD^)" = "$SMOKE_SHA"
+          gh api "$base/runs/53161879572" | jq -e '.head_sha==env.BUILD and .conclusion=="success"'
+          gh api "$base/runs/53163970783" | jq -e '.head_sha==env.SMOKE_SHA and .conclusion=="success"'
+          gh api "$base/artifacts/18411456739" | jq -e '.workflow_run.id==53163970783 and .workflow_run.head_sha==env.SMOKE_SHA and .expired==false'
+          gh api "$base/artifacts/18411456739/zip" > smoke.zip
+          echo '0f3afe04375ab7290a17d5df03e066cdc78a19ce5b2650293781a4343581f30e  smoke.zip' | sha256sum -c -
+          unzip -p smoke.zip smoke.txt > smoke.txt
+          grep -Fx 'PASS signed 264 to 265 update and foreground launch' smoke.txt
+          grep -F "source=26dad9a579dcbbbe2e5e3c9527ea7bd9ba14fd4c build=$BUILD" signed/source.log
+          python3 tools/generate_db_schema.py --check > schema.log
+          python3 tools/verify_db_migrations.py >> schema.log
+          cp diagnostics/f15a-265/TEST.md out/
+          cp signed/构建记录.md out/BUILD.md
+          cat >> out/BUILD.md <<EOF
+          - APK SHA-256 $APK_SHA，$(stat -c %s "out/$APK") 字节。构建 Artifact 18410493508。
+          - 264 APK SHA-256 f72a153352c2da2eb3d8705a4452949357fd923782fc3103ff78ea7e0df7c6d8，原构建 Artifact 18386999688。
+          - API 35 模拟器正常更新及前台启动通过，首次安装时间与应用 UID 一致。未验收真实手机或私人数据。
+          - 模拟器 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/53163970783
+          - 交付 $GITHUB_SHA，$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          - 原签名证书及 APK 静态核验见 verification.txt。完整编译及签名核验日志由构建 Actions 单独保存。
+          EOF
+          for f in signed/{source.log,previous-signer.log,signer.log,manifest.diff,app-release.apk.libs,apk-verification.log,apk-badging.log} schema.log smoke.txt; do
+            echo "=== $f ==="
+            cat "$f"
+          done > out/verification.txt
+          zip -q out/diagnostics.zip signed/*.log signed/manifest.diff signed/app-release.apk.libs signed/SHA256SUMS smoke.txt schema.log .github/workflows/*f15a*.yml build-tools/hd-p1/{*.py,focus.pro} gradle/mvu-debug-certificate.sha256
+          (cd out && sha256sum "$APK" BUILD.md TEST.md verification.txt diagnostics.zip > SHA256SUMS)
+          (cd out && sha256sum -c SHA256SUMS)
+          echo "$APK_SHA  out/$APK" | sha256sum -c -
+          grep -F 'PASS identical JNI library list and both APKs 16 KiB zipalign' signed/apk-verification.log
+          grep -F 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774' signed/signer.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-265
+          path: out/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+  stage:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-265
+          path: out
+      - name: Attach only to the empty pinned prerelease draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/tags/$TAG" --jq .object.sha)" = "$BUILD"
+          gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name' > ../tags.txt
+          if grep -Fx "$TAG" ../tags.txt; then exit 1; fi
+          RELEASE=$(gh api -X POST "$repo/releases" -f tag_name="$TAG" -f target_commitish="$BUILD" -F draft=true -F prerelease=true -f make_latest=false -f name="HD-4F.3 F15A-D02-R1 · 华灯 MVU 265" -f body="$(cat BUILD.md)" --jq .id)
+          api="$repo/releases/$RELEASE"
+          gh api "$api" | jq -e '.draft and .prerelease and .tag_name==env.TAG and .target_commitish==env.BUILD and (.assets|length)==0'
+          for asset in "$APK" TEST.md diagnostics.zip BUILD.md verification.txt SHA256SUMS; do
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@$asset" \
+              "https://uploads.github.com/$api/assets?name=$asset" \
+              | jq -e --arg digest "$digest" '.state=="uploaded" and .digest==("sha256:"+$digest)'
+          done
+          gh api "$api" | jq -e '.draft and (.assets|length)==6'
+          gh api "$api/assets" | jq -r '.[] | [.name,.size,.digest] | @tsv'
+          gh api -X PATCH "$api" -F draft=false -F prerelease=true -f make_latest=false | jq -e '.draft==false and .prerelease and .tag_name==env.TAG and (.assets|length)==6'
+          gh api "$api" --jq .html_url
