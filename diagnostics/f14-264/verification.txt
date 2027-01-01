@@ -1,0 +1,404 @@
+=== source.log ===
+HD-4F.2.2-F14.2AB MVU Release source=2515f134e19eff316558de11870462c8c7c3e30c build=de7cefa90472447df910334eec269b5c796c4c2b main=e6e2a0acc2352a574553f20a66a7b782d8ceb796
+2027-01-01T07:02:50Z
+openjdk version "21.0.13.1" 2026-11-17 LTS
+OpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)
+OpenJDK 64-Bit Server VM Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS, mixed mode, sharing)
+Python 3.12.16
+v22.24.0
+11.29.2
+rikkahub.ndkVersion=28.2.13676358
+rikkahub.cmakeVersion=3.22.1
+agp = "9.4.0"
+kotlin = "2.4.21"
+Android build tools 36.0.0
+Downloading https://mirrors.cloud.tencent.com/gradle/gradle-9.6.0-bin.zip
+.............10%.............20%..............30%.............40%..............50%.............60%.............70%..............80%.............90%..............100%
+
+Welcome to Gradle 9.6.0!
+
+Here are the highlights of this release:
+ - Improved Configuration Cache hit rates
+ - Additional CLI rendering options
+ - Important project hierarchy lookup deprecations
+
+For more details see https://docs.gradle.org/9.6.0/release-notes.html
+
+
+------------------------------------------------------------
+Gradle 9.6.0
+------------------------------------------------------------
+
+Build time:    2026-06-18 23:19:03 UTC
+Revision:      3f750f03d77e42327c5f9fcb9992110088330a32
+
+Kotlin:        2.3.21
+Groovy:        4.0.32
+Ant:           Apache Ant(TM) version 1.10.17 compiled on April 6 2026
+Launcher JVM:  21.0.13.1 (Eclipse Adoptium 21.0.13.1+2-LTS)
+Daemon JVM:    /usr/lib/jvm/temurin-21-jdk-amd64 (no Daemon JVM specified, using current Java home)
+OS:            Linux 7.0.0-1024-azure amd64
+
+=== previous-signer.log ===
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=Android Debug, O=Android, C=US
+Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774
+Signer #1 certificate SHA-1 digest: a60f33802596840feb74a1fdbc06b8072c7d7dcc
+Signer #1 certificate MD5 digest: 9015c319adf62b637fcbe5122a0ec722
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 2048
+Signer #1 public key SHA-256 digest: 188ace3c4bd73316119b8160c13cec643a5f644068d1fe405be0d5db5eadb410
+Signer #1 public key SHA-1 digest: 89494d4e62f715eff9eb9f88de1b7b3c83d1c78e
+Signer #1 public key MD5 digest: 093e462bc88a91af33a767e6712f58b9
+=== signer.log ===
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=Android Debug, O=Android, C=US
+Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774
+Signer #1 certificate SHA-1 digest: a60f33802596840feb74a1fdbc06b8072c7d7dcc
+Signer #1 certificate MD5 digest: 9015c319adf62b637fcbe5122a0ec722
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 2048
+Signer #1 public key SHA-256 digest: 188ace3c4bd73316119b8160c13cec643a5f644068d1fe405be0d5db5eadb410
+Signer #1 public key SHA-1 digest: 89494d4e62f715eff9eb9f88de1b7b3c83d1c78e
+Signer #1 public key MD5 digest: 093e462bc88a91af33a767e6712f58b9
+=== manifest.diff ===
+--- previous-manifest.xml	2027-01-01 07:03:57.070598254 +0000
++++ manifest.xml	2027-01-01 07:19:57.110098652 +0000
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest
+     xmlns:android="http://schemas.android.com/apk/res/android"
+-    android:versionCode="263"
++    android:versionCode="264"
+     android:versionName="3.4.0"
+     android:compileSdkVersion="37"
+     android:compileSdkVersionCodename="17"
+=== app-release.apk.libs ===
+lib/arm64-v8a/libandroidx.graphics.path.so
+lib/arm64-v8a/libbarhopper_v3.so
+lib/arm64-v8a/libc++_shared.so
+lib/arm64-v8a/libchaquopy_java.so
+lib/arm64-v8a/libcrypto_chaquopy.so
+lib/arm64-v8a/libcrypto_python.so
+lib/arm64-v8a/libdatastore_shared_counter.so
+lib/arm64-v8a/libgraphics-core.so
+lib/arm64-v8a/libhdguard.so
+lib/arm64-v8a/libimage_processing_util_jni.so
+lib/arm64-v8a/libink.so
+lib/arm64-v8a/libmupdf_java.so
+lib/arm64-v8a/libproot_exec.so
+lib/arm64-v8a/libproot_loader.so
+lib/arm64-v8a/libpython3.12.so
+lib/arm64-v8a/libquickjs-android-wrapper.so
+lib/arm64-v8a/libquickjs.so
+lib/arm64-v8a/libsimple.so
+lib/arm64-v8a/libsqlite3_chaquopy.so
+lib/arm64-v8a/libsqlite3_python.so
+lib/arm64-v8a/libsqlite3x.so
+lib/arm64-v8a/libssl_chaquopy.so
+lib/arm64-v8a/libssl_python.so
+lib/arm64-v8a/libsurface_util_jni.so
+lib/arm64-v8a/libtermux.so
+lib/arm64-v8a/libucrop.so
+lib/arm64-v8a/libworkspace.so
+=== apk-verification.log ===
+APK 119387570 bytes f72a153352c2da2eb3d8705a4452949357fd923782fc3103ff78ea7e0df7c6d8
+me.rerere.rikkahub.huadeng.debug 华灯 MVU 3.4.0 (264) min26 target37 arm64-v8a debuggable=false
+Release authorities ['me.rerere.rikkahub.huadeng.debug.androidx-startup', 'me.rerere.rikkahub.huadeng.debug.documents', 'me.rerere.rikkahub.huadeng.debug.fileprovider', 'me.rerere.rikkahub.huadeng.debug.firebaseinitprovider', 'me.rerere.rikkahub.huadeng.debug.floatingx.app.init', 'me.rerere.rikkahub.huadeng.debug.jlatexmathinitprovider', 'me.rerere.rikkahub.huadeng.debug.mlkitinitprovider']
+263 Release authorities ['me.rerere.rikkahub.huadeng.debug.androidx-startup', 'me.rerere.rikkahub.huadeng.debug.documents', 'me.rerere.rikkahub.huadeng.debug.fileprovider', 'me.rerere.rikkahub.huadeng.debug.firebaseinitprovider', 'me.rerere.rikkahub.huadeng.debug.floatingx.app.init', 'me.rerere.rikkahub.huadeng.debug.jlatexmathinitprovider', 'me.rerere.rikkahub.huadeng.debug.mlkitinitprovider']
+previous/app-release.apk Room v34 identity, DB name and LoginVault markers present
+app-release.apk Room v34 identity, DB name and LoginVault markers present
+PASS 263 Release to Release static update checks
+> Task :app:minifyReleaseWithR8
+> Task :app:stripChaquopyTests
+> Task :app:packageRelease
+R8 mapping bytes 275452072
+✅ Chaquopy 瘦身: 78.2 MB -> 59.6 MB (省 18.6 MB)
+> Task :app:mergeReleaseArtProfile
+> Task :app:expandReleaseArtProfileWildcards
+> Task :app:mergeReleaseStartupProfile
+> Task :app:compileReleaseArtProfile
+PASS F14 Git blob assets/st-runtime/panel-scroll.js 21a14b3080474d3b2424ec59248cf323a1cbd62b4c32515d8d49a9f8aec81da4
+PASS F14 Git blob assets/st-runtime/shims/message-data.js 80431f77f8bfe62f0684df9e4f6daf2e27d455f98c123c10b902b070b89380ad
+PASS F14 Git blob assets/st-runtime/shims/chat-shims.js 37cf2c03ec7e090ac022ec74414a7cd9919304bd5402ba55608084a68a01f333
+PASS F14 Git blob assets/st-runtime/runtime.js 4dbd5e46a2dcd56d4faedca3b47d3e81e677607620097c6db76e0cb4257f2090
+PASS F14 Git blob assets/webui/app.js 3de4ef7cf5d1505568dd320344b093547c9d85dca96503ef3a27a97b94d1d0c9
+PASS F14 Git blob assets/st-runtime/mvu/bundle.js 14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3
+PASS F14 Git blob assets/st-runtime/generation-hooks.js 164fc3ec75e3e192d2d98043680c578445651a565b80233a9b85d6640078c501
+PASS F14 Git blob assets/st-runtime/prompt-ejs.js 4980ca80157e531f13f508e20d827adbe61c36e57aaedfc1e607f8365396db38
+PASS F14 Git blob assets/st-runtime/shims/ejs-render.js eb3f676e09acc08203562de119e8b6f6655131316e3fcde85c98fc613a9efd2d
+PASS F14 Git blob assets/st-runtime/vendor/lib/ejs.umd.js 66b3c84f33adbf154950e18cb55704062e3fa5e2f4e69001f6df296d11548d54
+PASS F14 Git blob assets/st-runtime/vendor/lib/lodash.min.js a9705dfc47c0763380d851ab1801be6f76019f6b67e40e9b873f8b4a0603f7a9
+PASS F14 Git blob assets/st-runtime/shims/event-shims.js 140a0b3c97d29b266f919914937e905560be79a6844478931c1b6653cd8076a1
+PASS F14 Git blob assets/st-runtime/shims/native-events.js 5db9de2d74df68b7acaf10b246065999568e2ce24437734f2686fed6bf55fff8
+PASS F14 Git blob assets/st-runtime/shims/util-shims.js 684862148d960c1b5e9ba32ce637d3cc9d66d46b0701756d60fe623ef060717d
+About stamp 2515f134e19eff316558de11870462c8c7c3e30c de7cefa90472447df910334eec269b5c796c4c2b 2027-01-01T07:02:50Z
+web/src/main/resources/static 373 byte-identical
+app/src/main/assets/st-runtime 432 byte-identical
+app/src/main/assets/webui 4 byte-identical
+HD-4E.1 legacy button binding and guarded dispatch present
+st-runtime/generation-hooks.js 164fc3ec75e3e192d2d98043680c578445651a565b80233a9b85d6640078c501
+st-runtime/st-compat/openai.js d2774c84232473f8f7b9152c62400dcb031a1b561107bbd87304eb5befeb7f54
+st-runtime/runtime.js 4dbd5e46a2dcd56d4faedca3b47d3e81e677607620097c6db76e0cb4257f2090
+st-runtime/shims/event-shims.js 140a0b3c97d29b266f919914937e905560be79a6844478931c1b6653cd8076a1
+st-runtime/shims/lorebook-shims.js 1ca3b8c7c410e2007cd47ca1cab8070a0cfa5a29427415ba81fbae25c630e468
+st-runtime/mvu/bundle.js 14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3
+webui/app.js 3de4ef7cf5d1505568dd320344b093547c9d85dca96503ef3a27a97b94d1d0c9
+st-runtime/shims/message-data.js 80431f77f8bfe62f0684df9e4f6daf2e27d455f98c123c10b902b070b89380ad
+st-runtime/shims/native-events.js 5db9de2d74df68b7acaf10b246065999568e2ce24437734f2686fed6bf55fff8
+st-runtime/shims/button-shims.js 9bc2932ce16d52b7f905ed59336ee29fe8f1213c90fe200e8f3fe14db8959f1d
+st-runtime/shims/message-macros.js 16b113cef8089ce64a49afcc1c18d4da87b302cdb67e3b31a55f903e233229fb
+JNI 27 ['lib/arm64-v8a/libandroidx.graphics.path.so', 'lib/arm64-v8a/libbarhopper_v3.so', 'lib/arm64-v8a/libc++_shared.so', 'lib/arm64-v8a/libchaquopy_java.so', 'lib/arm64-v8a/libcrypto_chaquopy.so', 'lib/arm64-v8a/libcrypto_python.so', 'lib/arm64-v8a/libdatastore_shared_counter.so', 'lib/arm64-v8a/libgraphics-core.so', 'lib/arm64-v8a/libhdguard.so', 'lib/arm64-v8a/libimage_processing_util_jni.so', 'lib/arm64-v8a/libink.so', 'lib/arm64-v8a/libmupdf_java.so', 'lib/arm64-v8a/libproot_exec.so', 'lib/arm64-v8a/libproot_loader.so', 'lib/arm64-v8a/libpython3.12.so', 'lib/arm64-v8a/libquickjs-android-wrapper.so', 'lib/arm64-v8a/libquickjs.so', 'lib/arm64-v8a/libsimple.so', 'lib/arm64-v8a/libsqlite3_chaquopy.so', 'lib/arm64-v8a/libsqlite3_python.so', 'lib/arm64-v8a/libsqlite3x.so', 'lib/arm64-v8a/libssl_chaquopy.so', 'lib/arm64-v8a/libssl_python.so', 'lib/arm64-v8a/libsurface_util_jni.so', 'lib/arm64-v8a/libtermux.so', 'lib/arm64-v8a/libucrop.so', 'lib/arm64-v8a/libworkspace.so']
+assets/chaquopy/requirements-common.imy 6564 remaining candidates 0
+assets/chaquopy/requirements-arm64-v8a.imy 0 remaining candidates 0
+assets/dexopt/baseline.prof 19784 bytes b'pro\x00010\x00' 9ab2d5995d99151e99fb00437f8a5754766cb81fae644a6cc7a349b7d499210b
+assets/dexopt/baseline.profm 917 bytes b'prm\x00002\x00' 1e2871e2f49a98db40c8f1680a9f4b7346422099592f89b894cdd5c22689fab8
+F05 R8 GenerationLoop.generateInternal -> GenerationHooks.runGenerationHooks {'from': {'generateInternal$prepare', 'generateInternal$checkEjsOwner', 'generateInternal$attempt', 'generateInternal'}, 'to': {'runGenerationHooks$fallback', 'runGenerationHooks$app'}, 'found': False, 'app': 'me.rerere.rikkahub.RikkaHubApp', 'view': 'androidx.compose.ui.platform.AndroidComposeView', 'caller': 'me.rerere.rikkahub.data.ai.GenerationLoop', 'owner': 'Lme/rerere/rikkahub/data/st/runtime/GenerationHooks;'}
+F18 androidx.compose.ui.platform.AndroidComposeView addFocusables pc 0 0x63 v 0
+F18 androidx.compose.ui.platform.AndroidComposeView focusSearch pc 123 0x63 v 0
+F18 androidx.compose.ui.platform.AndroidComposeView moveFocusInChildren-3ESFkO8 pc 0 0x63 v 0
+F18 androidx.compose.ui.platform.AndroidComposeView requestFocus pc 0 0x63 v 0
+F18 androidx.compose.ui.platform.AndroidComposeView requestOwnerFocus-7o62pno pc 0 0x63 v 0
+F18 me.rerere.rikkahub.RikkaHubApp onCreate pc 8 0x6a v 3
+F05 DEX invoke me.rerere.rikkahub.data.ai.GenerationLoop generateInternal pc 5538 Lme/rerere/rikkahub/data/st/runtime/GenerationHooks; runGenerationHooks$app
+androidx.compose.ui.platform.AndroidComposeView -> androidx.compose.ui.platform.AndroidComposeView 172 methods
+com.soreverse.mcp.nativecore.HdGuard -> com.soreverse.mcp.nativecore.HdGuard 5 methods
+me.rerere.ai.ui.UIMessage$$serializer -> me.rerere.ai.ui.UIMessage$$serializer 9 methods
+me.rerere.rikkahub.RikkaHubApp -> me.rerere.rikkahub.RikkaHubApp 3 methods
+me.rerere.rikkahub.data.ai.GenerationLoop -> me.rerere.rikkahub.data.ai.GenerationLoop 8 methods
+me.rerere.rikkahub.data.ai.transformers.MessageRegexes -> me.rerere.rikkahub.data.ai.transformers.MessageRegexes 12 methods
+me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer -> me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer 5 methods
+me.rerere.rikkahub.data.db.AppDatabase_Impl -> me.rerere.rikkahub.data.db.AppDatabase_Impl 19 methods
+me.rerere.rikkahub.data.model.AssistantRegex$$serializer -> me.rerere.rikkahub.data.model.AssistantRegex$$serializer 9 methods
+me.rerere.rikkahub.data.model.Conversation$$serializer -> me.rerere.rikkahub.data.model.Conversation$$serializer 9 methods
+me.rerere.rikkahub.data.st.regex.RegexScriptEngine -> me.rerere.rikkahub.data.st.regex.RegexScriptEngine 12 methods
+me.rerere.rikkahub.data.st.runtime.GenerationHookProjection -> me.rerere.rikkahub.data.st.runtime.GenerationHookProjection 2 methods
+me.rerere.rikkahub.data.st.runtime.GenerationHooks -> me.rerere.rikkahub.data.st.runtime.GenerationHooks 7 methods
+me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager$TavernJsBridge -> me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager$TavernJsBridge 155 methods
+runtime-visible public JS methods: 90 ['beginPanelRender', 'cancelImageGenerationFromJs', 'chatCompletionCancel', 'chatCompletionProbe', 'chatCompletionStart', 'chatCompletionStatus', 'checkWorldInfo', 'closeFloatingWindow', 'closeSettingsVariables', 'commitMessageRows', 'completeInjection', 'createLorebook', 'createOrReplaceLorebook', 'deleteLorebook', 'deleteUserFile', 'deleteUserImage', 'detachInjectionFrame', 'editInjections', 'emitEvent', 'emitHostEvent', 'generateImageFromJsAsync', 'generateQuiet', 'generationHookActive', 'generationListeners', 'getActiveConversationId', 'getAllThirdPartyExtensionsJson', 'getCharacterJson', 'getChatJson', 'getChatMetadataJson', 'getGlobalVariableJson', 'getImageGenerationStatusJson', 'getLocalVariableJson', 'getLorebookJson', 'getMessageVariablesJson', 'getRuntimeGeneration', 'getScopedVariablesJson', 'getSettingsJson', 'getTavernScriptsJson', 'getThirdPartyExtensionsJson', 'getThirdPartySettingsJson', 'getVersion', 'getWorldInfoPrompt', 'getWorldNamesJson', 'injectionListeners', 'listUserImagesJson', 'log', 'nodePluginHttpAbort', 'nodePluginHttpRequestAsync', 'onEjsResult', 'onFloatingTargetResult', 'onFunctionToolResult', 'onGenerationHooksResult', 'onMacrosResult', 'onMessageFormatterHooksChanged', 'onMessageFormatterStageResult', 'onMvuInitialization', 'onScriptButtons', 'onSlashResult', 'openInjectionFrame', 'openTavernEvents', 'panelCommand', 'panelRendered', 'panelVariableKey', 'proxyHttpAbort', 'proxyHttpRequestAsync', 'readAllVariables', 'readGenerationHook', 'readInjection', 'readMessageRows', 'readUserFileJson', 'rebindLorebooks', 'releaseGenerationHooks', 'replaceScopedVariables', 'saveChat', 'saveMetadataDebounced', 'saveSettingsDebounced', 'saveThirdPartySettings', 'scopedVariableRequest', 'sendUserMessage', 'settingsVariableKey', 'stopGeneration', 'substituteParams', 'takeTavernEvent', 'triggerBoundSlash', 'triggerSlash', 'updateLorebookEntries', 'upsertLorebookEntries', 'variableRequest', 'writeUserFileBase64', 'writeUserImageBase64']
+me.rerere.rikkahub.data.st.runtime.TavernVariableStore -> me.rerere.rikkahub.data.st.runtime.TavernVariableStore 1 methods
+me.rerere.rikkahub.plugin.ui.PluginMiniAppBridge -> me.rerere.rikkahub.plugin.ui.PluginMiniAppBridge 6 methods
+runtime-visible public JS methods: 5 ['all', 'get', 'keys', 'remove', 'set']
+me.rerere.rikkahub.ui.components.richtext.MermaidInterface -> me.rerere.rikkahub.ui.components.richtext.MermaidInterface 2 methods
+runtime-visible public JS methods: 1 ['exportImage']
+me.rerere.rikkahub.ui.components.richtext.PanelBridge -> me.rerere.rikkahub.ui.components.richtext.PanelBridge 19 methods
+runtime-visible public JS methods: 9 ['getMountHtml', 'getPendingHtml', 'getPendingKey', 'log', 'onPanelError', 'onPanelResourcesSettled', 'onPanelRuntimeReady', 'panelResize', 'panelResizeFor']
+me.rerere.rikkahub.ui.pages.chat.RikkaNativeBridge -> me.rerere.rikkahub.ui.pages.chat.RikkaNativeBridge 13 methods
+runtime-visible public JS methods: 12 ['clipboard', 'insertSymbol', 'openImage', 'openLink', 'ready', 'regenerate', 'request', 'requestMenu', 'send', 'slash', 'stop', 'syncCall']
+PASS F03/F07/F08/F10/F11/HD-4E markers
+PASS HD-P2B viewport and HD-P2D geometry, HD-P2F session DEX markers
+PASS static APK checks. Device smoke test still required.
+zipalign -c -P 16 4 PASS
+PASS identical JNI library list and both APKs 16 KiB zipalign
+=== apk-badging.log ===
+package: name='me.rerere.rikkahub.huadeng.debug' versionCode='264' versionName='3.4.0' platformBuildVersionName='17' platformBuildVersionCode='37' compileSdkVersion='37' compileSdkVersionCodename='17'
+sdkVersion:'26'
+targetSdkVersion:'37'
+uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.CAMERA'
+uses-permission: name='android.permission.RECORD_AUDIO'
+uses-permission: name='android.permission.WRITE_EXTERNAL_STORAGE' maxSdkVersion='28'
+uses-permission: name='android.permission.POST_NOTIFICATIONS'
+uses-permission: name='android.permission.POST_PROMOTED_NOTIFICATIONS'
+uses-permission: name='android.permission.ACCESS_WIFI_STATE'
+uses-permission: name='android.permission.CHANGE_WIFI_MULTICAST_STATE'
+uses-permission: name='android.permission.FOREGROUND_SERVICE'
+uses-permission: name='android.permission.FOREGROUND_SERVICE_DATA_SYNC'
+uses-permission: name='android.permission.FOREGROUND_SERVICE_MICROPHONE'
+uses-permission: name='android.permission.FOREGROUND_SERVICE_SPECIAL_USE'
+uses-permission: name='android.permission.ACCESS_LOCAL_NETWORK'
+uses-permission: name='android.permission.READ_EXTERNAL_STORAGE'
+uses-permission: name='android.permission.MANAGE_EXTERNAL_STORAGE'
+uses-permission: name='android.permission.PACKAGE_USAGE_STATS'
+uses-permission: name='android.permission.READ_CALENDAR'
+uses-permission: name='android.permission.WRITE_CALENDAR'
+uses-permission: name='android.permission.VIBRATE'
+uses-permission: name='android.permission.SET_ALARM'
+uses-permission: name='android.permission.SET_WALLPAPER'
+uses-permission: name='android.permission.WAKE_LOCK'
+uses-permission: name='android.permission.SCHEDULE_EXACT_ALARM'
+uses-permission: name='android.permission.RECEIVE_BOOT_COMPLETED'
+uses-permission: name='android.permission.READ_SMS'
+uses-permission: name='android.permission.READ_CONTACTS'
+uses-permission: name='android.permission.READ_CALL_LOG'
+uses-permission: name='android.permission.READ_PHONE_STATE'
+uses-permission: name='android.permission.ACCESS_FINE_LOCATION'
+uses-permission: name='android.permission.ACCESS_COARSE_LOCATION'
+uses-permission: name='android.permission.SYSTEM_ALERT_WINDOW'
+uses-permission: name='android.permission.ACCESS_NETWORK_STATE'
+uses-permission: name='android.permission.NEARBY_WIFI_DEVICES'
+uses-permission: name='com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE'
+uses-permission: name='com.google.android.gms.permission.AD_ID'
+uses-permission: name='android.permission.ACCESS_ADSERVICES_ATTRIBUTION'
+uses-permission: name='android.permission.ACCESS_ADSERVICES_AD_ID'
+uses-permission: name='me.rerere.rikkahub.huadeng.debug.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
+application-label:'华灯 MVU'
+application-label-af:'华灯 MVU'
+application-label-am:'华灯 MVU'
+application-label-ar:'华灯 MVU'
+application-label-as:'华灯 MVU'
+application-label-az:'华灯 MVU'
+application-label-be:'华灯 MVU'
+application-label-bg:'华灯 MVU'
+application-label-bn:'华灯 MVU'
+application-label-bs:'华灯 MVU'
+application-label-ca:'华灯 MVU'
+application-label-cs:'华灯 MVU'
+application-label-da:'华灯 MVU'
+application-label-de:'华灯 MVU'
+application-label-el:'华灯 MVU'
+application-label-en:'华灯 MVU'
+application-label-en-AU:'华灯 MVU'
+application-label-en-CA:'华灯 MVU'
+application-label-en-GB:'华灯 MVU'
+application-label-en-IN:'华灯 MVU'
+application-label-en-XC:'华灯 MVU'
+application-label-es:'华灯 MVU'
+application-label-es-419:'华灯 MVU'
+application-label-es-US:'华灯 MVU'
+application-label-et:'华灯 MVU'
+application-label-eu:'华灯 MVU'
+application-label-fa:'华灯 MVU'
+application-label-fi:'华灯 MVU'
+application-label-fr:'华灯 MVU'
+application-label-fr-CA:'华灯 MVU'
+application-label-gl:'华灯 MVU'
+application-label-gu:'华灯 MVU'
+application-label-hi:'华灯 MVU'
+application-label-hr:'华灯 MVU'
+application-label-hu:'华灯 MVU'
+application-label-hy:'华灯 MVU'
+application-label-in:'华灯 MVU'
+application-label-is:'华灯 MVU'
+application-label-it:'华灯 MVU'
+application-label-iw:'华灯 MVU'
+application-label-ja:'华灯 MVU'
+application-label-ka:'华灯 MVU'
+application-label-kk:'华灯 MVU'
+application-label-km:'华灯 MVU'
+application-label-kn:'华灯 MVU'
+application-label-ko:'华灯 MVU'
+application-label-ko-KR:'华灯 MVU'
+application-label-ky:'华灯 MVU'
+application-label-lo:'华灯 MVU'
+application-label-lt:'华灯 MVU'
+application-label-lv:'华灯 MVU'
+application-label-mk:'华灯 MVU'
+application-label-ml:'华灯 MVU'
+application-label-mn:'华灯 MVU'
+application-label-mr:'华灯 MVU'
+application-label-ms:'华灯 MVU'
+application-label-my:'华灯 MVU'
+application-label-nb:'华灯 MVU'
+application-label-ne:'华灯 MVU'
+application-label-nl:'华灯 MVU'
+application-label-or:'华灯 MVU'
+application-label-pa:'华灯 MVU'
+application-label-pl:'华灯 MVU'
+application-label-pt:'华灯 MVU'
+application-label-pt-BR:'华灯 MVU'
+application-label-pt-PT:'华灯 MVU'
+application-label-ro:'华灯 MVU'
+application-label-ru:'华灯 MVU'
+application-label-si:'华灯 MVU'
+application-label-sk:'华灯 MVU'
+application-label-sl:'华灯 MVU'
+application-label-sq:'华灯 MVU'
+application-label-sr:'华灯 MVU'
+application-label-sr-Latn:'华灯 MVU'
+application-label-sv:'华灯 MVU'
+application-label-sw:'华灯 MVU'
+application-label-ta:'华灯 MVU'
+application-label-te:'华灯 MVU'
+application-label-th:'华灯 MVU'
+application-label-tl:'华灯 MVU'
+application-label-tr:'华灯 MVU'
+application-label-uk:'华灯 MVU'
+application-label-ur:'华灯 MVU'
+application-label-uz:'华灯 MVU'
+application-label-vi:'华灯 MVU'
+application-label-zh:'华灯 MVU'
+application-label-zh-CN:'华灯 MVU'
+application-label-zh-HK:'华灯 MVU'
+application-label-zh-TW:'华灯 MVU'
+application-label-zu:'华灯 MVU'
+application-icon-120:'res/BW.xml'
+application-icon-160:'res/BW.xml'
+application-icon-240:'res/BW.xml'
+application-icon-320:'res/BW.xml'
+application-icon-480:'res/BW.xml'
+application-icon-640:'res/BW.xml'
+application-icon-65534:'res/BW.xml'
+application-icon-65535:'res/BW.xml'
+application: label='华灯 MVU' icon='res/BW.xml'
+uses-library-not-required:'androidx.window.extensions'
+uses-library-not-required:'androidx.window.sidecar'
+uses-library-not-required:'android.ext.adservices'
+feature-group: label=''
+  uses-feature-not-required: name='android.hardware.camera'
+  uses-feature-not-required: name='android.hardware.camera.autofocus'
+  uses-feature: name='android.hardware.faketouch'
+  uses-implied-feature: name='android.hardware.faketouch' reason='default feature for all apps'
+  uses-feature: name='android.hardware.location'
+  uses-implied-feature: name='android.hardware.location' reason='requested android.permission.ACCESS_COARSE_LOCATION permission, and requested android.permission.ACCESS_FINE_LOCATION permission'
+  uses-feature: name='android.hardware.microphone'
+  uses-implied-feature: name='android.hardware.microphone' reason='requested android.permission.RECORD_AUDIO permission'
+  uses-feature: name='android.hardware.telephony'
+  uses-implied-feature: name='android.hardware.telephony' reason='requested a telephony permission'
+  uses-feature: name='android.hardware.wifi'
+  uses-implied-feature: name='android.hardware.wifi' reason='requested android.permission.ACCESS_WIFI_STATE permission, and requested android.permission.CHANGE_WIFI_MULTICAST_STATE permission'
+provides-component:'accessibility'
+provides-component:'document-provider'
+other-activities
+other-receivers
+other-services
+supports-screens: 'small' 'normal' 'large' 'xlarge'
+supports-any-density: 'true'
+locales: '--_--' 'af' 'am' 'ar' 'as' 'az' 'be' 'bg' 'bn' 'bs' 'ca' 'cs' 'da' 'de' 'el' 'en' 'en-AU' 'en-CA' 'en-GB' 'en-IN' 'en-XC' 'es' 'es-419' 'es-US' 'et' 'eu' 'fa' 'fi' 'fr' 'fr-CA' 'gl' 'gu' 'hi' 'hr' 'hu' 'hy' 'in' 'is' 'it' 'iw' 'ja' 'ka' 'kk' 'km' 'kn' 'ko' 'ko-KR' 'ky' 'lo' 'lt' 'lv' 'mk' 'ml' 'mn' 'mr' 'ms' 'my' 'nb' 'ne' 'nl' 'or' 'pa' 'pl' 'pt' 'pt-BR' 'pt-PT' 'ro' 'ru' 'si' 'sk' 'sl' 'sq' 'sr' 'sr-Latn' 'sv' 'sw' 'ta' 'te' 'th' 'tl' 'tr' 'uk' 'ur' 'uz' 'vi' 'zh' 'zh-CN' 'zh-HK' 'zh-TW' 'zu'
+densities: '120' '160' '240' '320' '480' '640' '65534' '65535'
+native-code: 'arm64-v8a'
+A	.github/workflows/hd-4f-2-2e-r1-release.yml
+M	app/build.gradle.kts
+A	build-tools/hd-p1/dex.py
+A	build-tools/hd-p1/focus.pro
+A	build-tools/hd-p1/identity.py
+A	build-tools/hd-p1/verify.py
+A	gradle/mvu-debug-certificate.sha256
+=== API 35 smoke / Actions 53106588209 ===
+x86_64,arm64-v8a
+x86_64,arm64-v8a
+    versionCode=263 minSdk=26 targetSdk=37
+    appId=10209
+      firstInstallTime=2027-01-01 07:26:55
+Status: ok
+LaunchState: COLD
+TotalTime: 3333
+Status: ok
+    topResumedActivity=ActivityRecord{8de34d u0 me.rerere.rikkahub.huadeng.debug/me.rerere.rikkahub.IconRabbit t8}
+PASS launch 263 pid=3416
+    versionCode=264 minSdk=26 targetSdk=37
+    appId=10209
+      firstInstallTime=2027-01-01 07:26:55
+Status: ok
+LaunchState: COLD
+TotalTime: 1594
+Status: ok
+    topResumedActivity=ActivityRecord{abf24e4 u0 me.rerere.rikkahub.huadeng.debug/me.rerere.rikkahub.IconRabbit t9}
+PASS launch 264 pid=4217
+      firstInstallTime=2027-01-01 07:26:55
+PASS signed 263 to 264 update and foreground launch
+PASS local ELF64 AArch64 header check on all 27 lib/arm64-v8a/*.so

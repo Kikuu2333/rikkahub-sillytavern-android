@@ -1,0 +1,83 @@
+name: Attach verified F14.2AB 264 files to isolated test draft
+on:
+  push:
+    branches: [test/hd-4f-2-2e-r1-release]
+    paths: ['.github/workflows/f14-264-delivery.yml']
+permissions: {}
+env:
+  BUILD: de7cefa90472447df910334eec269b5c796c4c2b
+  APK_SHA: f72a153352c2da2eb3d8705a4452949357fd923782fc3103ff78ea7e0df7c6d8
+  APK: HD-4F.2.2-F14.2AB-release-264.apk
+  TAG: test-hd-4f-2-2e-r1-264
+  RELEASE: '506230275'
+jobs:
+  verify:
+    if: github.repository == 'Kikuu2333/rikkahub-sillytavern-android' && github.ref == 'refs/heads/test/hd-4f-2-2e-r1-release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check build tree and signed archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$BUILD^")" = 2515f134e19eff316558de11870462c8c7c3e30c
+          test "$(git rev-parse HEAD:app/src/main)" = e6e2a0acc2352a574553f20a66a7b782d8ceb796
+          git diff --exit-code "$BUILD" HEAD -- . ':(exclude)diagnostics/f14-264/**' ':(exclude).github/workflows/f14-264-*.yml'
+          base="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$base/artifacts/18386999688" | jq -e '.workflow_run.id==53104248007 and .workflow_run.head_sha==env.BUILD and .expired==false'
+          gh api "$base/artifacts/18386999688/zip" > signed.zip
+          echo 'ff02807aa32ea8dc8cf0ca76bb5f8b8abbf4e4e4a0bddddba56b5198bbce2396  signed.zip' | sha256sum -c -
+          unzip -q signed.zip -d signed
+          (cd signed && sha256sum -c SHA256SUMS)
+          mkdir out
+          cp signed/"$APK" out/
+          cp diagnostics/f14-264/{BUILD.md,TEST.md,SHA256SUMS,verification.txt,diagnostics.zip} out/
+          (cd out && sha256sum -c SHA256SUMS)
+          echo "$APK_SHA  out/$APK" | sha256sum -c -
+          grep -F 'PASS identical JNI library list and both APKs 16 KiB zipalign' signed/apk-verification.log
+          grep -F 'Signer #1 certificate SHA-256 digest: 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774' signed/signer.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-264
+          path: out/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+  stage:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-264
+          path: out
+      - name: Attach only to the empty pinned prerelease draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          api="repos/$GITHUB_REPOSITORY/releases/$RELEASE"
+          gh api "$api" | jq -e '.draft and .prerelease and .tag_name==env.TAG and .target_commitish==env.BUILD and (.assets|length)==0'
+          for asset in "$APK" TEST.md diagnostics.zip BUILD.md verification.txt SHA256SUMS; do
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            curl --fail --silent --show-error -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' --data-binary "@$asset" \
+              "https://uploads.github.com/$api/assets?name=$asset" \
+              | jq -e --arg digest "$digest" '.state=="uploaded" and .digest==("sha256:"+$digest)'
+          done
+          gh api "$api" | jq -e '.draft and (.assets|length)==6'
+          gh api "$api/assets" | jq -r '.[] | [.name,.size,.digest] | @tsv'

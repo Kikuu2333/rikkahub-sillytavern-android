@@ -1,0 +1,17 @@
+# HD-4F.2.2-F14.2AB 优化版 264
+- 业务 2515f134e19eff316558de11870462c8c7c3e30c
+- 上版构建 02a9de60d6348f0b035b1ed11e189013aa4ba36e
+- 构建 test/hd-4f-2-2e-r1-release @ de7cefa90472447df910334eec269b5c796c4c2b
+- https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/53104248007 （第 1 次）
+- 2027-01-01T07:02:50Z，复用并覆盖比对 263 的 52945424941。
+- :app:assembleRelease，R8，proguard-android-optimize.txt、proguard-rules.pro、focus.pro。Web UI 预构建，Firebase 关闭，Chaquopy 裁剪，arm64-v8a。详细命令见该构建提交的工作流。
+- me.rerere.rikkahub.huadeng.debug，3.4.0 (264)，minSdk 26，targetSdk 37，debuggable=false。
+- v2/v3 证书 SHA-256 6247e10e1094084090c4b7f8cd5285cfc3815d602cae9b18266fc6543d113774
+- APK SHA-256 f72a153352c2da2eb3d8705a4452949357fd923782fc3103ff78ea7e0df7c6d8，119387570 字节。
+- 263 业务 e306138b659adfdd5598a195a870f2e01fe468b0，交付 2071d7a2f6b2d3b0b9884d1423bbf5285360118b。公开 263 与 Actions 归档内 APK 逐字节一致，SHA-256 afbbca4a346664c9b68e8dfdb5116848cd22c9167d14ece8240cbc79f7f6165e。
+- 264 构建直接以固定业务提交为父提交。仅工作流、Gradle 测试开关、校验脚本、focus.pro 和证书摘要有差异。后续模拟器与交付提交未参与打包。完整日志摘要见 verification.txt。
+- Manifest 仅 versionCode 变化。27 个 JNI 库名称一致。Room 34 数据库代码及 schema 与 263 一致，生成物校验及 33 个历史起点、8 个上游起点迁移测试通过。
+- R8 mapping 275452072 字节。TavernJsBridge 的 90 个 JS 暴露方法包括 beginPanelRender 和 panelRendered。373 个静态 Web 文件、432 个 ST runtime 文件、4 个内置 webui 文件逐字节匹配。
+- Firebase 沿用 -Prikkahub.enableFirebase=false。两版清单均含 firebaseinitprovider，此开关不表示移除了全部传递依赖。
+- 本地 Node 与 Chromium 夹具通过 66 项生命周期、原生事件和面板测试以及 2 项共享对象测试。合成卡成功记录 READY、PUBLISH、EVENT 和 SHARED_OK。真实设备上的脚本、渲染回调、私人数据保留与性能待按 TEST.md 核验。
+- [API 35 模拟器实测](https://github.com/Kikuu2333/rikkahub-sillytavern-android/actions/runs/53106588209) 通过。Google APIs x86_64，支持 arm64-v8a 转译。首次尝试因 263 系统权限弹窗遮挡中止。仅调整临时模拟器脚本关闭权限提示，重跑相同签名 APK。先启动 263，再 adb install -r 更新至 264。appId 和首次安装时间保持一致，两版均通过进程存活和前台焦点检查。未测试真机数据。
