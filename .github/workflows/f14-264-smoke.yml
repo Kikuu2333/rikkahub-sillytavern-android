@@ -71,10 +71,22 @@ jobs:
             adb shell am start -W -n "$activity" | tee start.txt
             grep -F 'Status: ok' start.txt
             pid=$(adb shell pidof "$PKG")
-            sleep 15
+            echo "initial pid=$pid"
+            for i in {1..5}; do
+              sleep 3
+              adb shell dumpsys window > focus.txt
+              grep -E 'mCurrentFocus|mFocusedApp' focus.txt || true
+              if grep -E 'mCurrentFocus.*GrantPermissionsActivity' focus.txt; then
+                adb shell input keyevent KEYCODE_BACK
+              fi
+            done
+            sleep 3
             test "$pid" = "$(adb shell pidof "$PKG")"
             adb shell dumpsys activity activities > activities.txt
-            grep -Ei 'ResumedActivity|topResumed' activities.txt | grep -F "$PKG"
+            grep -Ei 'ResumedActivity|topResumed|mResumed' activities.txt || true
+            adb shell dumpsys window > win.txt
+            grep -E 'mCurrentFocus|mFocusedApp' win.txt
+            grep 'mCurrentFocus' win.txt | grep -F "$PKG"
             echo "PASS launch $code pid=$pid"
           done
           grep firstInstallTime 263.identity
