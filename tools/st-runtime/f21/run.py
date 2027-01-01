@@ -31,7 +31,7 @@ def part(start, end):
 
 assert 'IconButton(onClick = { showFullscreen = true }' in ui
 dialog = part("if (showFullscreen)", "// Plain fields")
-assert 'fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")' in dialog
+assert ('fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")' if before else 'fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen", source = panelSource)') in dialog
 assert "fullscreenState.release()" in dialog and "Modifier.fillMaxSize()" in dialog
 assert "DetachedPanelWebViewCache.takeContainer(resourceKey)" in ui
 assert "Modifier.matchParentSize()" in ui

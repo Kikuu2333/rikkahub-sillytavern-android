@@ -67,6 +67,7 @@ fun main() {
         val html="fixture"
         val foregroundHex="#ffffff"
         val panelKey="n#m"
+        val panelSource = null
         val updates=JSONArray()
         for (dp in listOf(800,800,360,480,800)) {
             LocalConfiguration.screenHeightDp=dp
@@ -97,7 +98,7 @@ with tempfile.TemporaryDirectory() as work:
         ui = source("HtmlWebViewBlock")
         height = ui[ui.index("    val screenHeight"):ui.index("    val panelTitle =")]
         submit, = [line.strip() for line in ui.splitlines() if "mountState.submit(" in line]
-        assert 'fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")' in ui
+        assert ('fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")' if version == "before" else 'fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen", source = panelSource)') in ui
         pool = source("PanelWebViewPool")
         package = "package " + version + "\n"
         (tmp / (version + ".kt")).write_text(package + driver.replace("HEIGHT", height).replace("SUBMIT", submit)

@@ -4,6 +4,10 @@ import me.rerere.rikkahub.data.st.runtime.*
 import me.rerere.rikkahub.data.model.*
 import me.rerere.ai.ui.UIMessage
 import kotlin.uuid.Uuid
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import me.rerere.ai.core.MessageRole
+import me.rerere.rikkahub.ui.components.richtext.PanelRenderSource
 import org.json.JSONObject
 import android.webkit.WebView
 import me.rerere.rikkahub.ui.components.richtext.PanelMountState
@@ -55,20 +59,27 @@ private object Trial {
         return ok
     }
 
-    class Panel(node:MessageNode = ai, val key:String = "${node.id}#${node.currentMessage.id}#2") {
+    private object LocalPanelRoute { val current get() = Trial }
+    private fun <T> remember(vararg keys:Any?, block:()->T) = block()
+    fun capture(node:MessageNode): PanelRenderSource {
+        // CAPTURE
+        return checkNotNull(panelSource).value
+    }
+
+    class Panel(val node:MessageNode = ai, val key:String = "${node.id}#${node.currentMessage.id}#2") {
         val host = WebView()
         val mount = PanelMountState().apply {
             attach(host)
-            submit("<div>r1</div>", null, key)
+            submit("<div>r1</div>", null, key, source = capture(node))
         }
         val html = PanelBridge(android.os.Handler(android.os.Looper.getMainLooper()), mount) {}
-        val bridge = TavernJsBridge(host,true,chat,key) { mount.renderRequest(host,key) }
-        fun changeHtml(value:String) = mount.submit("<div>$value</div>", null, key)
+        val bridge = TavernJsBridge(host,true,chat,key) { mount.renderSource(host,key,it) }
+        fun changeHtml(value:String) = mount.submit("<div>$value</div>", null, key, source = capture(node))
         init {
             auxWebViews[host] = "panel"
             bridge.panelNavigation(BASE_URL+"panel.html")
         }
-        fun begin() = bridge.beginPanelRender(html.getPendingRenderId().orEmpty())
+        fun begin() = bridge.beginPanelRender(mount.observedId())
         fun done(ticket:String) = bridge.panelRendered(ticket)
         fun park() { host.listener.onViewDetachedFromWindow(host) }
         fun attach() { host.listener.onViewAttachedToWindow(host) }
@@ -186,9 +197,9 @@ private object Trial {
         }
         reset()
         val live = Panel()
-        val originalId = live.html.getPendingRenderId()
+        val originalId = live.mount.observedId()
         live.changeHtml("r1")
-        check(originalId != null && live.html.getPendingRenderId() == originalId)
+        check(originalId.isNotBlank() && live.mount.observedId() == originalId)
         live.mount.onPageReady()
         live.mount.tryMountIfNeeded()
         check(live.host.js.any { it.contains(originalId) && it.contains("__rikkaPanelMount") })
@@ -207,6 +218,62 @@ private object Trial {
         token = box.open()
         check(take() != "null" && take() == "null")
         println("T09/10/12 supersession, genuine new render, startup and single consumption OK")
+        reset()
+        val cold = Panel()
+        fun document(): String {
+            val template = cold.mount.startDocument(cold.host, "<head></head>")
+            check(template.contains("__rikkaPanelDocument="))
+            return template.substringAfter("Startup={id:'").substringBefore("'")
+        }
+        val idA = document()
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            var observed = false
+            cold.mount.barrier = {
+                worker.submit {
+                    check(cold.mount.observedId() == idA)
+                    check(cold.html.getMountHtml(idA) == "<div>r1</div>")
+                    observed = true
+                }.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            cold.changeHtml("r2")
+            check(observed)
+        } finally { worker.shutdownNow() }
+        val idB = cold.mount.observedId()
+        check(idA != idB && cold.html.getMountHtml(idA) == null)
+        check(cold.bridge.beginPanelRender(idA).isEmpty())
+        check(cold.html.getMountHtml(idB) == "<div>r2</div>")
+        check(cold.done(cold.begin()) && take() != "null")
+        cold.mount.onPageReady()
+        check(cold.html.getMountHtml("1") == "<div>r2</div>")
+        val idC = document()
+        check(idB != idC && cold.html.getMountHtml("1") == null && cold.html.getMountHtml(idB) == null)
+        check(cold.bridge.beginPanelRender(idB).isEmpty())
+        check(cold.html.getMountHtml(idC) == "<div>r2</div>")
+        check(cold.done(cold.begin()) && take() != "null")
+        println("R01 atomic publication, cold supersession, same URL and late dispatch OK")
+
+        reset()
+        val edited = Panel()
+        val updated = ai.copy(messages = ai.messages.map { it.copy(parts = UIMessage.assistant("edited").parts) })
+        current = original.copy(messageNodes = listOf(updated,user))
+        check(edited.begin().isEmpty())
+        current = original.copy(messageNodes = listOf(ai.copy(selectIndex = 1-ai.selectIndex),user))
+        check(edited.begin().isEmpty())
+        current = original.copy(messageNodes = listOf(updated,user))
+        val pretty = "<b>display transform</b>"
+        edited.mount.submit(pretty, null, edited.key, source = capture(updated))
+        val id = edited.mount.observedId()
+        val ticket = edited.begin().also { check(it.isNotEmpty()) }
+        val vars = updated.copy(messages = updated.messages.map { it.copy(mvuRevision=7, mvuData="{}") })
+        current = original.copy(messageNodes = listOf(UIMessage.user("prefix").toMessageNode(),vars,user))
+        edited.mount.submit(pretty, "#000", edited.key, 401, capture(vars))
+        edited.mount.bindHeight(Any()) {}
+        check(edited.mount.observedId() == id && edited.done(ticket))
+        val row = JSONObject(take())
+        check(row.getInt("floor") == 1 && row.getString("text") == "edited")
+        check(edited.begin().isEmpty() && take() == "null")
+        println("R02 pre-admission edit and swipe refused, transformed source, insert, revision and rebind OK")
     }
 }
 fun main() = Trial.run()

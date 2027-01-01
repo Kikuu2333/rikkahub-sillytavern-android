@@ -25,6 +25,7 @@ private class Container(val view: WebView = WebView()) : FrameLayout(view) {
 }
 
 private class Host(val panelKey: String, val html: String, val density: Float = 3f, val widthPx: Int = 1080) {
+    val panelSource = null
     val lease = PanelLease(session, panelKey).also { it.enqueue("synthetic") }
     val mountState = cache.getMountState(lease.key) ?: PanelMountState()
     val panelTitle = "fixture"

@@ -30,7 +30,17 @@ with tempfile.TemporaryDirectory() as folder:
     stubs['android.webkit'] = stubs['android.webkit'].replace('class WebView {','class WebView : android.view.View() {')
     for package, body in stubs.items():
         (out/(package+'.kt')).write_text('package '+package+'\n'+body)
-    (out/'PanelMountState.kt').write_text((env['root']/'PanelMountState.kt').read_text())
+    # Pause the writer immediately before the single publication. Observe only
+    # the ID that native dispatch would have issued, without adding a JS getter.
+    mount = (env['root']/'PanelMountState.kt').read_text()
+    mount = mount.replace('    private val pendingHtml get()', """    var barrier: () -> Unit = {}
+    fun observedId() = pending.id
+    private val pendingHtml get()""")
+    (out/'PanelMountState.kt').write_text(mount.replace('        pending = Content(html,', '        barrier()\n        pending = Content(html,'))
+    ui = (env['root'].parent/'message/ChatMessage.kt').read_text()
+    start = ui.index('    val message = node.messages[node.selectIndex]')
+    capture = ui[start:ui.index('    val settings =',start)]
+    source = source.replace('// CAPTURE',capture)
     (out/'Bridge.kt').write_text(source)
     (out/'View.kt').write_text('''package android.view
 open class View {
