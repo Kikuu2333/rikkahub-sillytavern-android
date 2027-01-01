@@ -83,6 +83,9 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.TRANSPARENT_BUBBLE as TRANSPARENT_BUBBLE_SENTINEL
+import me.rerere.rikkahub.ui.components.richtext.LocalPanelRoute
+import me.rerere.rikkahub.ui.components.richtext.LocalPanelSource
+import me.rerere.rikkahub.ui.components.richtext.PanelRenderSource
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
@@ -156,6 +159,14 @@ fun ChatMessage(
     renderCards: Boolean = true,
 ) {
     val message = node.messages[node.selectIndex]
+    val panelChat = LocalPanelRoute.current?.chat
+    val messageKey = "${node.id}#${message.id}"
+    // Only materialize the raw text for messages that actually produce a panel.
+    val panelSource = remember(panelChat, messageKey, node.selectIndex, message.role, message.parts) {
+        panelChat?.takeIf { message.role == MessageRole.USER || message.role == MessageRole.ASSISTANT }?.let { chat ->
+            lazy { PanelRenderSource(chat, messageKey, node.selectIndex, message.role == MessageRole.USER, message.toText()) }
+        }
+    }
     val settings = LocalSettings.current.displaySetting
     val chatFontFamily = LocalChatFontFamily.current ?: rememberChatFontFamily(settings)
     val textStyle = LocalTextStyle.current.copy(
@@ -197,6 +208,7 @@ fun ChatMessage(
         }
         CompositionLocalProvider(
             LocalTextStyle provides textStyle,
+            LocalPanelSource provides panelSource,
             LocalWorkspaceId provides assistant?.workspaceId?.toString(),
         ) {
             MessagePartsBlock(
@@ -214,7 +226,7 @@ fun ChatMessage(
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 renderCards = renderCards,
-                messageKey = "${node.id}#${message.id}",
+                messageKey = messageKey,
             )
 
             message.translation?.let { translation ->

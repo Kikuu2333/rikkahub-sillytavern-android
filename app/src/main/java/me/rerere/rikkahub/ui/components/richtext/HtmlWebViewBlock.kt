@@ -81,11 +81,13 @@ import java.util.Locale
 
 private const val TAG = "HtmlWebViewBlock"
 private const val MAX_RENDERER_CRASH_REBUILDS = 5
+internal val LocalPanelSource = androidx.compose.runtime.compositionLocalOf<Lazy<PanelRenderSource>?> { null }
+
 private val CARD_MIN_HEIGHT = 80.dp
 
 /**
  * 卡片的渲染宿主：一张常驻 panel.html 的 WebView + 面板状态机。
- * 卡片 HTML 只经 RikkaPanel 传递。启动时用 getPendingHtml()，挂载命令用 getMountHtml(id)。
+ * 卡片 HTML 只经 RikkaPanel 传递。启动与挂载命令均用 getMountHtml(id)，getPendingHtml 仅供旧版。
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -144,6 +146,7 @@ private fun BoundPanel(
     }
 
     val variableChat = LocalPanelRoute.current?.chat
+    val panelSource = LocalPanelSource.current?.value
     val lease = remember(panelKey) { PanelLease(session, panelKey) }
     val mountState = remember(panelKey) {
         DetachedPanelWebViewCache.getMountState(lease.key) ?: PanelMountState()
@@ -276,7 +279,7 @@ private fun BoundPanel(
                         update = { container ->
                             mountState.bindHeight(heightOwner, applyHeight)
                             heightOwner.generation = mountState.heightGeneration
-                            mountState.submit(html, foregroundHex, panelKey, screenHeightDp)
+                            mountState.submit(html, foregroundHex, panelKey, screenHeightDp, panelSource)
                             container.observeOwner(heightOwner, density, screenHeightDp)
                         },
                         onRelease = { container ->
@@ -367,7 +370,7 @@ private fun BoundPanel(
                         )
                     },
                     update = { container ->
-                        fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen")
+                        fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen", source = panelSource)
                         container.observeOwner(fullscreenGeometry, density, screenHeightDp)
                     },
                     onRelease = { container ->
@@ -651,7 +654,7 @@ private fun createPanelContainer(
         )
         val tavernBridge = TavernRuntimeManager.TavernJsBridge(
             this, panel = true, variableChat = variableChat, panelMessageKey = key,
-            panelRenderId = { mountState.renderRequest(this, key) },
+            panelRenderSource = { id -> mountState.renderSource(this, key, id) },
         )
         webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
@@ -683,7 +686,18 @@ private fun createPanelContainer(
                 view: WebView,
                 request: WebResourceRequest,
             ): WebResourceResponse? {
-                TavernRuntimeManager.interceptAsset(request.url, request.requestHeaders)?.let { return it }
+                TavernRuntimeManager.interceptAsset(request.url, request.requestHeaders)?.let { response ->
+                    if (request.isForMainFrame && request.url.toString() == TavernRuntimeManager.BASE_URL + "panel.html" &&
+                        response.statusCode == 200
+                    ) {
+                        val template = response.data?.bufferedReader()?.use { it.readText() } ?: return response
+                        val body = mountState.startDocument(view, template).toByteArray()
+                        response.data = body.inputStream()
+                        response.responseHeaders = response.responseHeaders.orEmpty() +
+                            mapOf("Cache-Control" to "no-store", "Content-Length" to body.size.toString())
+                    }
+                    return response
+                }
                 return WebViewLocalAssets.interceptCdn(view.context.applicationContext, request.url)
             }
 

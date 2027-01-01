@@ -12,6 +12,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.Keep
+import me.rerere.rikkahub.ui.components.richtext.PanelRenderSource
 import java.io.File
 import java.io.FileInputStream
 import java.net.SocketTimeoutException
@@ -3124,7 +3125,7 @@ object TavernRuntimeManager {
         private val panel: Boolean = false,
         variableChat: String? = null,
         private val panelMessageKey: String? = null,
-        private val panelRenderId: () -> String? = { null },
+        private val panelRenderSource: (String) -> PanelRenderSource? = { null },
     ) {
         // Parking revokes queued calls and input access. Reattachment always starts a new lease.
         @Volatile private var attachment: Any? = null
@@ -3684,18 +3685,26 @@ object TavernRuntimeManager {
             val inbox = TavernEvents.host ?: return ""
             val main = webView ?: return ""
             if (request.isEmpty() || request == render?.request || inbox.chat != source.chatId) return ""
+            val origin = panelRenderSource(request) ?: return ""
+            if (origin.chat != source.chatId || origin.messageKey != key.split('#').take(2).joinToString("#")) return ""
             val epoch = inbox.captureEpoch()
             fun valid() = document === panelDocument && lease === attachment &&
-                request == panelRenderId() && accepts(source, port) && main === webView &&
+                origin === panelRenderSource(request) && accepts(source, port) && main === webView &&
                 inbox === TavernEvents.host && epoch()
             if (!valid()) return ""
-            // Insertions can move a live message. Pin the content and selected branch,
-            // then return the current native floor at delivery instead of a cached index.
-            val identity = (port.renderedRow(key) ?: return "") - "floor"
-            if (!valid()) return ""
-            val next = PanelRender(request, inbox) {
-                if (!valid()) null else port.renderedRow(key)?.takeIf { it - "floor" == identity && valid() }
+            // renderedRow checks both UUIDs and returns the current floor. Compare
+            // against the pre-regex Compose input, never against a new baseline at begin.
+            fun resolve(): JsonObject? {
+                if (!valid()) return null
+                val row = port.renderedRow(key) ?: return null
+                val event = if (origin.user) "user_message_rendered" else "character_message_rendered"
+                return row.takeIf {
+                    it["name"] == JsonPrimitive(event) && it["swipe"] == JsonPrimitive(origin.swipe) &&
+                        it["text"] == JsonPrimitive(origin.text) && valid()
+                }
             }
+            if (resolve() == null) return ""
+            val next = PanelRender(request, inbox, ::resolve)
             render = next
             return next.ticket
         }

@@ -5612,8 +5612,28 @@ function installPanelMode() {
         }, 200);
     };
     let insertion = 0;
-    window.__rikkaPanelMount = (html, tag, generation, request = window.__rikkaPanelPendingRender) => {
-        window.__rikkaPanelPendingRender = null;
+    // A failed first admission may precede host readiness. Only retry this
+    // insertion, once on completion delay and once on a matching native bind.
+    let receipt;
+    const finish = (item) => {
+        if (!item || item !== receipt || !item.ready || !item.ticket) return;
+        receipt = null;
+        callBridge('panelRendered', item.ticket);
+    };
+    function retry(item) {
+        if (item !== receipt || item.ticket) return;
+        item.ticket = callBridge('beginPanelRender', item.id);
+        finish(item);
+    }
+    window.__rikkaPanelResumeRender = (html, id) => {
+        if (!receipt || receipt.id !== id || receipt.html !== html || receipt.rebound) return;
+        receipt.rebound = true;
+        retry(receipt);
+    };
+    window.__rikkaPanelMount = (html, tag, generation) => {
+        const pair = window.__rikkaPanelPendingMount;
+        window.__rikkaPanelPendingMount = null;
+        if (pair && pair.html !== html) return;
         const t = tag || 'mount';
         if (t === 'mount' && window.__rikkaPanelMountedHtml === html) {
             window.__rikkaPanelBindHeight(generation, false);
@@ -5633,7 +5653,9 @@ function installPanelMode() {
             root.innerHTML = normalizeHtml(html);
             // One native request per content insertion. Height rebinding and the internal
             // variable hydration pass do not represent another message render.
-            const ticket = request && callBridge('beginPanelRender', request);
+            const item = receipt = pair && {
+                id: pair.id, html, ticket: callBridge('beginPanelRender', pair.id),
+            };
             // Commit the source and its reporting generation only after insertion.
             const active = ++insertion;
             window.__rikkaPanelMountedHtml = html;
@@ -5649,7 +5671,11 @@ function installPanelMode() {
                     setTimeout(() => { waitPanelResourcesSettled(); }, 120);
                     probe(t);
                     setTimeout(() => probe(t + '+1500'), 1500);
-                    if (ticket && active === insertion) callBridge('panelRendered', ticket);
+                    if (item && item === receipt) {
+                        item.ready = true;
+                        if (item.ticket) finish(item);
+                        else setTimeout(() => retry(item), 120);
+                    }
                     varsWait(html);
                 })
                 .catch((e) => {
@@ -5785,30 +5811,25 @@ function installPanelMode() {
         };
         console.log(`${LOG_PREFIX} PANEL mode: Mvu stub installed (→ TavernHelper)`);
     }
-    // 处理早于 runtime 就绪的挂载请求：Kotlin 侧在 __rikkaPanelMount 未定义时会暂存 HTML，
-    // 这里在全部环境（含 Mvu stub）就绪后补挂，避免“首次挂载静默丢失”。
-    if (typeof window.__rikkaPanelPendingHtml === 'string' && window.__rikkaPanelPendingHtml) {
-        const pendingHtml = window.__rikkaPanelPendingHtml;
-        const generation = window.__rikkaPanelPendingGeneration;
-        const request = window.__rikkaPanelPendingRender;
-        window.__rikkaPanelPendingRender = null;
-        window.__rikkaPanelPendingHtml = null;
-        window.__rikkaPanelPendingGeneration = null;
-        try { window.__rikkaPanelMount(pendingHtml, 'mount', generation, request); } catch (_e) { /* noop */ }
-    } else if (window.RikkaPanel && typeof window.RikkaPanel.getPendingHtml === 'function') {
-        try {
-            const pendingKey = (typeof window.RikkaPanel.getPendingKey === 'function')
-                ? String(window.RikkaPanel.getPendingKey() || '') : '';
-            if (pendingKey && !window.__rikkaPanelMessageKey) {
-                window.__rikkaPanelMessageKey = pendingKey;
+    // Cold and staged startup read by the ID embedded in this document or
+    // its checked mount command. A superseded request waits for normal dispatch.
+    const startup = window.__rikkaPanelPendingMount || window.__rikkaPanelStartup;
+    window.__rikkaPanelPendingMount = window.__rikkaPanelStartup = null;
+    try {
+        if (startup) {
+            const html = window.RikkaPanel.getMountHtml(startup.dispatch || startup.id);
+            if (html) {
+                window.__rikkaPanelMessageKey = startup.key;
+                window.__rikkaPanelPendingMount = { ...startup, html };
+                window.__rikkaPanelMount(html, 'mount', startup.generation);
             }
-            const request = window.RikkaPanel.getPendingRenderId?.();
-            const pendingHtml = String(window.RikkaPanel.getPendingHtml() || '');
-            if (pendingHtml) {
-                window.__rikkaPanelMount(pendingHtml, 'mount', undefined, request);
-            }
-        } catch (_e) { /* noop */ }
-    }
+        } else if (!window.__rikkaPanelDocument && window.RikkaPanel?.getPendingHtml) {
+            // Unstamped legacy hosts are display-only and cannot obtain tickets.
+            window.__rikkaPanelMessageKey ||= window.RikkaPanel.getPendingKey?.() || '';
+            const html = window.RikkaPanel.getPendingHtml();
+            if (html) window.__rikkaPanelMount(html, 'mount');
+        }
+    } catch (_e) { /* normal dispatch can still mount */ }
         // [批次十三·诊断] 卡脚本在面板里到底向变量系统要了什么、又拿到了什么。
     // 只记前 24 次，避免刷爆日志（tavern-runtime.log 上限 256KB）。
     (function wrapPanelVarApi() {
