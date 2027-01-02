@@ -8,6 +8,17 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.VariableUpdateFilter
 import me.rerere.rikkahub.data.ai.withOrigins
+import me.rerere.rikkahub.data.ai.transformers.MessageRegexes
+import me.rerere.rikkahub.data.ai.transformers.finishTail
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.AssistantRegex
+import me.rerere.rikkahub.data.model.AssistantAffectScope
+import me.rerere.rikkahub.data.model.CustomThoughtSettings
+import me.rerere.rikkahub.data.model.CustomThoughtRule
+import me.rerere.rikkahub.data.st.macro.MacroDefinitions
+import me.rerere.rikkahub.data.st.macro.MacroEngine
+import me.rerere.rikkahub.data.st.macro.MacroEnv
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
@@ -34,7 +45,21 @@ object TavernBrowserFixture {
         val chat = System.getenv("F10_RESTORE")?.let {
             Json.decodeFromString<Conversation>(java.io.File(it).readText())
         } ?: Conversation(assistantId = Uuid.random(), messageNodes = listOf(initial.toMessageNode()))
+        var display = DisplaySetting(
+            allowThoughtVariableUpdates = "thought" !in args,
+            customThought = CustomThoughtSettings(rules = listOf(CustomThoughtRule(startTag = "<cot>", endTag = "</cot>"))),
+        )
+        val env = MacroEnv()
+        MacroDefinitions.registerAll()
         val seeded = if ("thought" in args) {
+            fun rule(from: String, to: String) = AssistantRegex(
+                id = Uuid.random(), findRegex = from, replaceString = to,
+                affectingScope = setOf(AssistantAffectScope.ASSISTANT),
+            )
+            val regex = MessageRegexes(Settings(displaySetting = display), Assistant(regexes = listOf(
+                rule("<cot>x</cot>", ""), rule("prefix", "longer-prefix"),
+            )), emptySet(), chat.id, storage = variables)
+            fun persist(source: String) = regex.finishTail(listOf(UIMessage.assistant(source)), null).single().toMessageNode()
             val image = UIMessagePart.Image("uri")
             fun hidden(value: String) = UIMessagePart.Text(value).withOrigins(listOf(0..5))
             fun row(vararg parts: UIMessagePart) = UIMessage.assistant("").copy(parts = parts.toList()).toMessageNode()
@@ -43,6 +68,12 @@ object TavernBrowserFixture {
                 row(hidden("secretA"), hidden("secretB")),
                 row(hidden("secretX"), image, hidden("secretY")),
                 row(UIMessagePart.Text("secretX"), image, UIMessagePart.Text("ordinary")),
+                persist("""prefix_.set<cot>x</cot>("hp",0);"""),
+                row(UIMessagePart.Text("""longer-prefix_.set("hp",0);""")),
+                persist("""<cot>x</cot><cot>_.set("hp",3);</cot>"""),
+                row(hidden("secret"), UIMessagePart.Text("body")),
+                row(UIMessagePart.Text("secret")),
+                row(UIMessagePart.Text("<cot>A"), UIMessagePart.Text("B</cot>"), UIMessagePart.Text("<cot>C</cot>")),
             ))
         } else chat
         val session = ConversationSession(chat.id, seeded, this, {})
@@ -52,7 +83,6 @@ object TavernBrowserFixture {
         var attached = true
         if ("page" in args) TavernEvents.page = inbox else TavernEvents.host = inbox
         var observeReceipts = false
-        val display = DisplaySetting(allowThoughtVariableUpdates = "thought" !in args)
         val port = TavernMessagePort(
             inbox.chat, { state.value.messageRows(null, it) },
             VariableUpdateFilter({ state.value }, { display }),
@@ -108,6 +138,13 @@ object TavernBrowserFixture {
             val payload = request[1].jsonPrimitive.content
             val result = when (request[0].jsonPrimitive.content) {
                 "chat" -> inbox.chat
+                "segments" -> {
+                    val (text, address) = Json.decodeFromString<List<String>>(payload)
+                    port.variableFilter!!.segments(text, address, "1") ?: "null"
+                }
+                "allow" -> { display = display.copy(allowThoughtVariableUpdates = payload == "true"); "ok" }
+                "expand" -> Json.encodeToString(MacroEngine.evaluate(payload, env))
+                "local" -> Json.encodeToString(env.variables.local.get(payload))
                 "parts" -> port.variableFilter!!.parts(payload) ?: "null"
                 "text" -> Json.encodeToString(port.variableFilter!!.text(payload))
                 "version" -> variables.mutationVersion.toString()

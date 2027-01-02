@@ -96,6 +96,7 @@ async function open(t, scripts, mode = '') {
         }).observe(document, { childList: true, subtree: true });
         const json = JSON.stringify;
         window.RikkaBridge = {
+            variableUpdateSegments(text) { return JSON.stringify([this.filterVariableUpdateText(text)]); },
             filterVariableUpdateText(text) {
                 if (mode === 'thought') (f.filters ??= []).push(text);
                 return text;
@@ -910,6 +911,8 @@ if (!beta) test('HD-4F.4 M08/M09 request copies, Pi makeLast and concurrent nati
         w.RikkaBridge = { filterVariableUpdateText(text) {
             if (this !== w.RikkaBridge) throw Error('detached bridge');
             return allow ? text : text.replace(/<cot>[\s\S]+?<\/cot>/, '');
+        }, variableUpdateSegments(text) {
+            return JSON.stringify([this.filterVariableUpdateText(text)]);
         }, filterVariableUpdateParts(json) {
             return JSON.stringify(JSON.parse(json).map(text => text === null ? null : this.filterVariableUpdateText(text)));
         } };

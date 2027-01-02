@@ -22,6 +22,12 @@ function projection(row, includeSwipes) {
         result.data = deepClone(values[selected]);
         origins.set(result.data, row);
     }
+    // Preserve the read receipt across the parent/iframe boundary, but never
+    // serialize it into ST messages, prompt copies or provider requests.
+    Object.defineProperty(result, Symbol.for('rikka.mvuRow'), { value: {
+        chat: row.chat, token: row.token, floor: raw.message_id, node: raw.id,
+        selected: raw.swipe_id, ids: raw.swipe_ids,
+    } });
     origins.set(result, row);
     origins.set(values, row);
     return result;

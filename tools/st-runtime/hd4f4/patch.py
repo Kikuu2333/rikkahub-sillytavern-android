@@ -7,14 +7,16 @@ BUNDLE = Path(__file__).resolve().parents[3] / 'app/src/main/assets/st-runtime/m
 INPUT = '14e34d03df13567b8d1f5a4fb80c0ebb6cac5fe2fab057b5164912b598407df3'
 PATCHES = [
     ("import{GoogleGenAI as e}", "import*as thoughtGuard from'./thought-guard.js';import{GoogleGenAI as e}"),
-    # All update paths, including parseMessage, use this shared parser. Preserve user writes.
-    ('async function $t(e,t){const n=', 'async function $t(e,t,ai=true){e=thoughtGuard.updateText(e,ai);const n='),
-    ('await $t(n,o);const a=getChatMessages', "await $t(n,o,t.role!=='user');const a=getChatMessages"),
-    ('await $t(n.mes,a)', 'await $t(n.mes,a,!n.is_user)'),
-    ('await $t(l,c)', 'await $t(l,c,!SillyTavern.chat[e].is_user)'),
-    # Initialization has an independent macro-expanding InitVar reader.
-    ('i=n.matchAll(/<(initvar)', "i=thoughtGuard.updateText(n,t.role!=='user').matchAll(/<(initvar)"),
-    ('await $t(n,a),console.log', "await $t(n,a,t.role!=='user'),console.log"),
+    # Collect before the single original update, with independent macro and Ft inputs.
+    ('async function $t(e,t){const n=', 'async function $t(e,t,row,swipe){const chunks=thoughtGuard.segments(e,row,swipe);e=chunks.join("\\n");const n='),
+    ('a=Ft(substitudeMacros(e));let i,s;', 'a=chunks.map(chunk=>substitudeMacros(chunk)).flatMap(chunk=>Ft(chunk));let i,s;'),
+    ('await $t(n,o);const a=getChatMessages', 'await $t(n,o,t);const a=getChatMessages'),
+    ('await $t(n.mes,a)', 'await $t(n.mes,a,n)'),
+    ('l=SillyTavern.chat[e].mes,await $t(l,c)', 'l=SillyTavern.chat[e],await $t(l.mes,c,l)'),
+    # The independent InitVar macro reader must not span two body slices either.
+    ('i=n.matchAll(/<(initvar)', 'i=thoughtGuard.segments(n,t,o).flatMap(chunk=>[...chunk.matchAll(/<(initvar)'),
+    (r'<\/\1>/gim);let s=!1;const l={};for(const e of i)', r'<\/\1>/gim)]);let s=!1;const l={};for(const e of i)'),
+    ('await $t(n,a),console.log', 'await $t(n,a,t,o),console.log'),
     # dr is the regular SETTINGS_READY listener. Pi clones at its own makeLast boundary.
     ('function dr({messages:e}){const t=(0,yt.D)(),n=e.filter',
      'function dr(event){const t=(0,yt.D)(),e=thoughtGuard.extraMessages(event,t.runtimes.is_during_extra_analysis),n=e.filter'),

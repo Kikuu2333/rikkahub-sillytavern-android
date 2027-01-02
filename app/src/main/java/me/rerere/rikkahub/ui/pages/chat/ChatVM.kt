@@ -329,6 +329,7 @@ class ChatVM(
         variableFilter = VariableUpdateFilter(
             conversation = { conversation.value },
             settings = { settingsStore.settingsFlow.value.displaySetting },
+            greetings = { latestSettingsSnapshot().getAssistantById(it.assistantId)?.tavernData?.alternateGreetings.orEmpty() },
         ),
         commit = { payload, valid ->
             chatService.commitMessageData(

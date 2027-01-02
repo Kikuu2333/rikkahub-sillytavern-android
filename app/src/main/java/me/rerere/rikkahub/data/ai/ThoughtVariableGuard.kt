@@ -18,7 +18,7 @@ internal fun DisplaySetting.variableThought(text: String): IntRange? {
     return match.start until match.endExclusive
 }
 
-// Only needed when a persistent regex changes the delimiters or moves protected data.
+// The presence of this field records ownership even after a deletion.
 // Store offsets, never a second copy of the reasoning.
 private const val ORIGINS = "rikkaThoughtOrigins"
 
@@ -29,17 +29,31 @@ internal fun UIMessagePart.Text.withOrigins(ranges: List<IntRange>): UIMessagePa
     return copy(metadata = fields.takeIf { it.isNotEmpty() }?.let(::JsonObject))
 }
 
+internal fun UIMessagePart.Text.hasThoughtOrigin() = metadata?.containsKey(ORIGINS) == true
+
+// [start, start) is a durable execution boundary. A malformed claim must never
+// silently select a later tag pair or authorize the damaged part.
+internal fun UIMessagePart.Text.localOrigins(): List<IntRange> {
+    if (!hasThoughtOrigin()) return emptyList()
+    val invalid = listOf(0 until text.length)
+    val values = metadata?.get(ORIGINS) as? JsonArray ?: return invalid
+    if (values.isEmpty() || values.size % 2 != 0) return invalid
+    return buildList {
+        for (i in values.indices step 2) {
+            val start = (values[i] as? JsonPrimitive)?.intOrNull ?: return invalid
+            val end = (values[i + 1] as? JsonPrimitive)?.intOrNull ?: return invalid
+            if (start !in 0..end || end > text.length || (isNotEmpty() && start <= last().last)) return invalid
+            add(start until end)
+        }
+    }
+}
+
 internal fun UIMessage.thoughtOrigins(): List<IntRange> = buildList {
     if (role != MessageRole.ASSISTANT) return@buildList
     var offset = 0
     for (part in parts) {
         if (part is UIMessagePart.Text) {
-            val values = part.metadata?.get(ORIGINS) as? JsonArray
-            if (values != null) for (i in 1 until values.size step 2) {
-                val start = (values[i - 1] as? JsonPrimitive)?.intOrNull ?: continue
-                val end = (values[i] as? JsonPrimitive)?.intOrNull ?: continue
-                if (start in 0 until end && end <= part.text.length) add(offset + start until offset + end)
-            }
+            for (range in part.localOrigins()) add(offset + range.first..offset + range.last)
             offset += part.text.length
         }
         offset++ // UIMessage.toText joins all parts, including empty projections, with LF.
@@ -48,7 +62,7 @@ internal fun UIMessage.thoughtOrigins(): List<IntRange> = buildList {
 
 internal fun DisplaySetting.filterVariableUpdateText(text: String, origins: List<IntRange> = emptyList()): String {
     if (allowThoughtVariableUpdates) return text
-    val thought = variableThought(text)
+    val thought = if (origins.isEmpty()) variableThought(text) else null
     if (thought == null && origins.isEmpty()) return text
     return text.withoutOrigins(origins + listOfNotNull(thought), 0)
 }
@@ -69,9 +83,23 @@ internal fun String.withoutOrigins(ranges: Collection<IntRange>, offset: Int): S
             if (start < 0) break
             append(text, cursor, start)
             cursor = mask.nextClearBit(start)
-            // Don't join two previously separate fragments into a new macro or command.
+            // Presentation only. The execution path consumes separate segments.
             if (start > 0 && cursor < text.length) append('\n')
         }
         append(text, cursor, text.length)
+    }
+}
+
+// Never pass a concatenation of these slices to a macro or command parser.
+internal fun String.executionSegments(origins: List<IntRange>): List<String> {
+    if (origins.isEmpty()) return listOf(this)
+    val text = this
+    return buildList {
+        var cursor = 0
+        for (range in origins.sortedBy { it.first }) {
+            if (range.first > cursor) add(text.substring(cursor, range.first))
+            cursor = maxOf(cursor, range.last + 1)
+        }
+        if (cursor < text.length) add(text.substring(cursor))
     }
 }

@@ -4039,6 +4039,15 @@ object TavernRuntimeManager {
         }
 
         @JavascriptInterface
+        fun variableUpdateSegments(text: String, address: String): String? {
+            val port = messagePort ?: return null
+            val source = binding
+            if (!accepts(source, port)) return null
+            return port.variableFilter?.segments(text, address, source.generation.toString())
+                ?.takeIf { accepts(source, port) }
+        }
+
+        @JavascriptInterface
         fun filterVariableUpdateText(text: String): String? {
             val port = messagePort ?: return null
             val source = binding

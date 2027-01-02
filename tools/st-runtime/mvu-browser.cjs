@@ -32,7 +32,7 @@ async function run(page, jvm) {
         if (thought && url.pathname === '/st-runtime/mvu/bundle.js') {
             const asset = fs.readFileSync(path.join(root, 'mvu/bundle.js'), 'utf8');
             return route.fulfill({ contentType: 'application/javascript', body: asset +
-                '\nwindow.probe = { begin: xo, end: No, pi: no };' });
+                '\nwindow.probe = { begin: xo, end: No, pi: no, update: $t, floor: Yt };' });
         }
         if (url.pathname === '/version') return route.fulfill({ json: { pkgVersion: '1.19.0' } });
         if (surface) {
@@ -55,6 +55,8 @@ async function run(page, jvm) {
         };
         const chat = rpc('chat');
         window.RikkaBridge = {
+            variableUpdateSegments: (text, id) => rpc('segments', JSON.stringify([text, id])),
+            substituteParams: text => JSON.parse(rpc('expand', text)),
             filterVariableUpdateText: text => JSON.parse(rpc('text', text)),
             filterVariableUpdateParts: slots => rpc('parts', slots),
             getActiveConversationId: () => chat,
@@ -89,7 +91,10 @@ async function run(page, jvm) {
     await page.goto(origin + '/st-runtime/index.html');
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));
-    if (thought) return require('./hd4f4/origins.cjs')(page);
+    if (thought) {
+        await require('./hd4f4/origins.cjs')(page);
+        return require('./hd4f4/boundaries.cjs')(page);
+    }
     if (process.argv.includes('--f07')) return require('./f07/browser.cjs')(page, false);
     if (process.argv.includes('--buttons')) return require('./hd4e/buttons.cjs')(page);
     if (process.argv.includes('--f10')) return require('./f10/floors.cjs')(page);

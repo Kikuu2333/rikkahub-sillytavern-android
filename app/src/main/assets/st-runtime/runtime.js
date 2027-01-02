@@ -1042,6 +1042,8 @@ function pullChat(force, owner, readCommitted) {
     const same = previous && previous.chat === rawSource?.chat && previous.token === rawSource.token;
     const prior = same ? new Map(state.chat.map(raw => [raw.id, raw])) : null;
     const fingerprints = chat.map(fresh => {
+        // Replay and recovery use raw ST rows instead of getChatMessages().
+        Object.defineProperty(fresh, Symbol.for('rikka.mvuRow'), { value: rawSource });
         const raw = prior?.get(fresh.id);
         prior?.delete(fresh.id);
         return raw && variableSnapshots.has(raw) ? mergeFreshRow(raw, fresh) : chatFingerprintPart(fresh);

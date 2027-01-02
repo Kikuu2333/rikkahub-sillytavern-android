@@ -9,25 +9,64 @@ export function updateText(text, assistant = true) {
     return result;
 }
 
-export function extraResponse(reply) {
-    if (typeof reply === 'string') return updateText(reply);
-    if (typeof reply?.content !== 'string') return reply;
-    const content = updateText(reply.content);
-    return content === reply.content ? reply : { ...reply, content };
+// Known rows must never fall back to a different floor with the same content.
+// A missing receipt on a known row produces an invalid address, not an anonymous one.
+function address(row, swipe) {
+    if (!row) return '';
+    const source = row[Symbol.for('rikka.mvuRow')];
+    if (!source) return '{}';
+    const selected = source.selected ?? row.swipe_id;
+    const ids = source.ids ?? row.swipe_ids;
+    const branch = swipe ?? selected;
+    return JSON.stringify({
+        chat: source.chat, token: source.token, node: source.node ?? row.id,
+        floor: source.floor ?? row.message_id, selected, selectedId: ids?.[selected],
+        swipe: branch, branch: ids?.[branch],
+    });
 }
 
-// Pi's makeLast handler can also run without the normal filter. Do not remove
-// a second tag pair when both listeners see the same already-filtered content.
+export function segments(text, row, swipe) {
+    const local = window.RikkaBridge;
+    const bridge = typeof local?.variableUpdateSegments === 'function' ? local : window.parent.RikkaBridge;
+    const raw = bridge?.variableUpdateSegments(text, address(row, swipe));
+    const parts = typeof raw === 'string' && JSON.parse(raw);
+    if (!Array.isArray(parts) || parts.some(part => typeof part !== 'string')) {
+        throw Error('Invalid or stale MVU variable source');
+    }
+    return parts;
+}
+
+export function extraResponse(reply) {
+    const text = typeof reply === 'string' ? reply : reply?.content;
+    if (typeof text !== 'string') return reply;
+    const slices = segments(text);
+    if (slices.length === 1 && slices[0] === text) return reply;
+    const parts = slices.filter(part => part.trim());
+    // So accepts an unterminated last UpdateVariable. Giving it the prefix
+    // of a split envelope could commit just its first command. Only forward
+    // an intact last envelope when multiple nonblank slices remain.
+    let content = parts[0] ?? '';
+    if (parts.length > 1) {
+        content = '';
+        for (const part of parts) {
+            for (const match of part.matchAll(/<(update(?:variable)?|variableupdate)>/gi)) {
+                content = part.indexOf(`</${match[1]}>`, match.index + match[0].length) < 0 ? '' : part;
+            }
+        }
+    }
+    return typeof reply === 'string' ? content : { ...reply, content };
+}
+
+// dr mutates status placeholders before Pi's makeLast listener. Scope the receipt
+// to this event and its copied rows, independent of the subsequent text cleanup.
 const filtered = new WeakMap();
 
-function assistantCopy(row) {
-    if (row?.role !== 'assistant') return row;
+function assistantCopy(row, seen) {
+    if (row?.role !== 'assistant' || seen.has(row)) return row;
     const content = row.content;
-    const previous = filtered.get(row);
     if (typeof content === 'string') {
-        if (previous === content) return row;
         const copy = { ...row, content: updateText(content) };
-        if (copy.content !== content) filtered.set(copy, copy.content);
+        seen.add(copy);
         return copy;
     }
     if (!Array.isArray(content)) return row;
@@ -37,7 +76,6 @@ function assistantCopy(row) {
         part?.type === 'text' && typeof part.text === 'string' ? part.text : null);
     if (!slots.some(text => text !== null)) return row;
     const input = JSON.stringify(slots);
-    if (previous === input) return row;
     const local = window.RikkaBridge;
     const bridge = typeof local?.filterVariableUpdateParts === 'function' ? local : window.parent.RikkaBridge;
     const raw = bridge?.filterVariableUpdateParts(input);
@@ -49,7 +87,7 @@ function assistantCopy(row) {
     }
     const parts = content.map((part, i) => slots[i] === result[i] ? part : { ...part, text: result[i] });
     const copy = { ...row, content: parts };
-    if (parts.some((part, i) => part !== content[i])) filtered.set(copy, JSON.stringify(result));
+    seen.add(copy);
     return copy;
 }
 
@@ -57,7 +95,9 @@ export function extraMessages(event, active) {
     // Native requests can overlap a non-blocking extra analysis on the same event bus.
     if (!active || event[Symbol.for('rikka.nativeGeneration')]) return event.messages;
     try {
-        const messages = event.messages.map(assistantCopy);
+        const seen = filtered.get(event) ?? new WeakSet();
+        filtered.set(event, seen);
+        const messages = event.messages.map(row => assistantCopy(row, seen));
         event.messages = messages;
         return messages;
     } catch (error) {

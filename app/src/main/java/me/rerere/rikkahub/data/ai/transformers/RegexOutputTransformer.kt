@@ -4,6 +4,8 @@ import android.content.Context
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.hasThoughtOrigin
+import me.rerere.rikkahub.data.ai.localOrigins
 import me.rerere.rikkahub.data.ai.variableThought
 import me.rerere.rikkahub.data.ai.withOrigins
 import me.rerere.rikkahub.data.datastore.Settings
@@ -125,14 +127,19 @@ internal class MessageRegexes(
 
         // Like ChatMessageCot and CustomThoughtRequest, claim one pair per assistant row.
         var claimedThought = false
+        var storedPart: UIMessagePart.Text? = null
 
         private fun origins(
             text: String, placement: Int, prefix: String = "",
             reader: (String, (String) -> String) -> String = ::readOnly,
         ): RegexOrigins? {
             if (stage != RegexStage.PERSIST || placement != RegexPlacement.AI_OUTPUT ||
-                display.allowThoughtVariableUpdates || claimedThought
+                display.allowThoughtVariableUpdates
             ) return null
+            // Reprocessing a stored part must start from its old coordinates, even
+            // when the only remaining evidence is a zero-width boundary.
+            if (prefix.isEmpty()) storedPart?.let { return RegexOrigins(it.localOrigins(), reader) }
+            if (claimedThought) return null
             val range = display.variableThought(prefix + text) ?: return null
             claimedThought = true
             if (range.last < prefix.length) return null
@@ -198,7 +205,7 @@ internal class MessageRegexes(
                         body != null -> body.render(raw, start, eval)
                         else -> eval(raw) { it }
                     })
-                    if (protected && length > offset) ranges.add(offset until length)
+                    if (protected) ranges.add(offset until length)
                 }
                 var cursor = 0
                 for (range in guard.ranges()) {
@@ -259,17 +266,29 @@ internal class MessageRegexes(
                 if (value == old || !value.startsWith(old)) return value
                 return old + applyRules(value.substring(old.length), target, depth, edit, old, save)
             }
+            if (stage == RegexStage.PERSIST && placement == RegexPlacement.AI_OUTPUT && !display.allowThoughtVariableUpdates) {
+                claimedThought = parts.any { it is UIMessagePart.Text && it.hasThoughtOrigin() }
+            }
             parts.mapIndexed { index, part ->
                 val old = previous.getOrNull(index)
                 when (part) {
                     is UIMessagePart.Text -> {
+                        storedPart = part.takeIf { it.hasThoughtOrigin() }
+                        val prior = old as? UIMessagePart.Text
+                        val retained = prior?.takeIf {
+                            stage == RegexStage.PERSIST && !display.allowThoughtVariableUpdates &&
+                                placement == RegexPlacement.AI_OUTPUT && it.hasThoughtOrigin() &&
+                                (part.text == it.text || (!edit && part.text.startsWith(it.text)))
+                        }
+                        if (retained != null) claimedThought = true
                         var ranges: List<IntRange>? = null
                         val result = rewrite(part.text, (old as? UIMessagePart.Text)?.text, placement) { ranges = it }
                         val updated = part.copy(text = result)
-                        val protected = ranges
-                        if (protected != null && protected != listOfNotNull(display.variableThought(result))) {
-                            updated.withOrigins(protected)
-                        } else updated
+                        when {
+                            retained != null -> updated.withOrigins(retained.localOrigins())
+                            ranges != null -> updated.withOrigins(checkNotNull(ranges))
+                            else -> updated
+                        }
                     }
                     is UIMessagePart.Reasoning -> part.copy(reasoning = rewrite(
                         part.reasoning, (old as? UIMessagePart.Reasoning)?.reasoning, RegexPlacement.REASONING,

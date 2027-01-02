@@ -12,25 +12,32 @@ class RegexOrigins internal constructor(
 ) {
     private var input = BitSet().apply { ranges.forEach { set(it.first, it.last + 1) } }
     private var output = BitSet()
+    // A deleted span survives as a cut between characters, including at either end.
+    private var cuts = BitSet().apply { ranges.filter { it.isEmpty() }.forEach { set(it.first) } }
+    private var nextCuts = BitSet()
     private var cursor = 0
     private var delta = 0
 
     private fun touches(start: Int, end: Int): Boolean {
-        if (start == end) return input[start] || (start > 0 && input[start - 1])
+        if (start == end) return cuts[start] || input[start] || (start > 0 && input[start - 1])
         // Bound the scan to this match. nextSetBit alone could scan the entire
         // remaining plain prefix for every single-character match.
-        for (i in start until end) if (input[i]) return true
+        for (i in start until end) if (input[i] || (i > start && cuts[i])) return true
         return false
     }
 
     private fun copyUntil(end: Int) {
         for (i in cursor until end) if (input[i]) output.set(i + delta)
+        for (i in cursor..end) if (cuts[i]) nextCuts.set(i + delta)
         cursor = end
     }
 
     private fun record(start: Int, end: Int, length: Int, protected: Boolean) {
         copyUntil(start)
-        if (protected) output.set(start + delta, start + delta + length)
+        if (protected) {
+            if (length == 0) nextCuts.set(start + delta)
+            else output.set(start + delta, start + delta + length)
+        }
         cursor = end
         delta += length - (end - start)
     }
@@ -50,7 +57,9 @@ class RegexOrigins internal constructor(
     }
 
     internal fun finish() {
-        copyUntil(maxOf(cursor, input.length()))
+        copyUntil(maxOf(cursor, input.length(), cuts.length() - 1))
+        cuts = nextCuts
+        nextCuts = BitSet()
         input = output
         output = BitSet()
         cursor = 0
@@ -58,11 +67,16 @@ class RegexOrigins internal constructor(
     }
 
     internal fun ranges(): List<IntRange> = buildList {
+        var cut = cuts.nextSetBit(0)
+        while (cut >= 0) {
+            if (!input[cut] && (cut == 0 || !input[cut - 1])) add(cut until cut)
+            cut = cuts.nextSetBit(cut + 1)
+        }
         var start = input.nextSetBit(0)
         while (start >= 0) {
             val end = input.nextClearBit(start)
             add(start until end)
             start = input.nextSetBit(end)
         }
-    }
+    }.sortedBy { it.first }
 }

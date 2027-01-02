@@ -57,7 +57,8 @@ class VariableUpdateFilterTest {
         assertEquals(listOf("😀\n\na", null, "b"), parts("😀X\na", null, "Yb"))
         assertEquals(listOf("😀\n\na", "b"), parts("😀X\na", "Yb"))
         assertEquals("😀\n\na\n\n\nb", filter.text("😀X\na\n\nYb"))
-        assertEquals(listOf("p", null, "q"), parts("p<cot>x", null, "y</cot>q"))
+        // T07: LF projection is a lookup key, not a license to join partial tags.
+        assertEquals(listOf("p<cot>x", null, "y</cot>q"), parts("p<cot>x", null, "y</cot>q"))
     }
 
     @Test fun A06_unionAcrossSwipesAndRebuild() {
@@ -142,5 +143,73 @@ class VariableUpdateFilterTest {
             assertEquals(n, reads)
             println("rows=$n baseline=$oldReads indexed=$reads")
         }
+    }
+
+    private fun address(floor: Int, swipe: Int = 0): UpdateAddress {
+        val node = chat.messageNodes[floor]
+        return UpdateAddress(chat.id.toString(), "9", floor, node.id.toString(), node.selectIndex,
+            node.currentMessage.id.toString(), swipe, node.messages[swipe].id.toString())
+    }
+
+    private fun segments(value: String, id: UpdateAddress) =
+        filter.segments(value, Json.encodeToString(id), "9")?.let { Json.decodeFromString<List<String>>(it) }
+
+    @Test fun I01I02I04I08_identityAndSameFloorUnion() {
+        val plain = row(text("repeat"))
+        val hidden = row(text("repeat", 0..5))
+        chat = chat.copy(messageNodes = listOf(MessageNode(messages = listOf(hidden, plain)), MessageNode.of(plain)))
+        repeat(100) {
+            assertEquals(emptyList<String>(), segments("repeat", address(0, 1)))
+            assertEquals(listOf("repeat"), segments("repeat", address(1)))
+        }
+        assertEquals(3, reads)
+        assertEquals("", filter.text("repeat"))
+    }
+
+    @Test fun I03I07_compactAndFullAreBothCandidates() {
+        replace(row(text("😀A", 2..2), image), row(text("😀A")))
+        assertEquals("😀", filter.text("😀A"))
+        assertEquals(listOf("😀"), parts("😀A"))
+        assertEquals(listOf("😀", null), parts("😀A", null))
+        assertEquals(listOf("😀A"), segments("😀A", address(1)))
+    }
+
+    @Test fun I05I06_staleReceiptNeverFallsBack() {
+        replace(row(text("body")))
+        val id = address(0)
+        assertNull(segments("changed", id))
+        assertNull(segments("body", id.copy(token = "10")))
+        assertNull(segments("body", id.copy(branch = "other")))
+        assertNull(segments("body", id.copy(floor = 2)))
+        assertNull(segments("body", id.copy(selectedId = "changed")))
+        assertNull(filter.segments("body", "{}", "9"))
+        chat = chat.copy(id = Uuid.random())
+        assertNull(segments("body", id))
+        replace(row(text("body")))
+        assertNull(segments("body", id.copy(chat = chat.id.toString())))
+    }
+
+    @Test fun T01T02T09_storedClaimWinsEvenWhenEmpty() {
+        val next = "<cot>body</cot>"
+        replace(row(text("old$next", 0..2)), row(text("L$next", 1 until 1)))
+        assertEquals(next, filter.text("old$next"))
+        assertEquals(listOf("L", next), segments("L$next", address(1)))
+        assertEquals(listOf("L$next"), parts("L$next"))
+        val bad = text("oops", 0..30)
+        replace(row(bad, text(next)))
+        assertEquals(listOf("", next), parts("oops", next))
+    }
+
+    @Test fun T07T08T10_matchWithinTheFirstEligibleTextPart() {
+        val a = "<cot>A"
+        val b = "B</cot>"
+        val c = "<cot>C</cot>"
+        val d = "<Analysis>ok</Analysis>"
+        val expected = listOf(a, b, "", d)
+        assertEquals(expected, parts(a, b, c, d))
+        replace(row(text(a), text(b), text(c), text(d)))
+        assertEquals(expected, parts(a, b, c, d))
+        assertEquals(listOf("$a\n$b\n", "\n$d"), segments("$a\n$b\n$c\n$d", address(0)))
+        assertEquals(d, filter.text(d))
     }
 }

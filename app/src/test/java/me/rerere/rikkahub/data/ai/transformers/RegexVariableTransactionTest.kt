@@ -528,4 +528,32 @@ class RegexVariableTransactionTest {
         assertTrue(store.flushNow())
         assertEquals(1, writes)
     }
+
+    @Test fun B05B06T02_cutMovesAndCrossingReplacementStaysReadOnly() {
+        val remove = rule("<cot>x</cot>", "").copy(stSourceId = null)
+        val shift = rule("/P/", "longer")
+        val source = UIMessage.assistant("P_.set<cot>x</cot>(1);<cot>body</cot>")
+        val shifted = guardedRules(remove, shift).finishTail(listOf(source), null).single()
+        assertEquals("longer_.set(1);<cot>body</cot>", shifted.toText())
+        assertEquals(11, shifted.thoughtOrigins().single().first)
+        assertTrue(shifted.thoughtOrigins().single().isEmpty())
+        val again = guardedRules(rule("/longer/", "Q")).finishTail(listOf(shifted), null).single()
+        assertEquals(6, again.thoughtOrigins().single().first)
+        assertTrue(again.thoughtOrigins().single().isEmpty())
+        val cross = rule("/set\\(/", "set({{incvar::bad}}")
+        val replaced = guardedRules(remove, shift, cross).finishTail(listOf(source), null).single()
+        assertEquals(shifted.toText(), replaced.toText())
+        assertEquals(listOf(8..11), replaced.thoughtOrigins())
+        assertNull(store.macroGet(key, "bad"))
+    }
+
+    @Test fun T01T03_copyFirstClaimOnly() {
+        val source = UIMessage.assistant("<cot>X</cot><cot>body</cot>")
+        val first = rule("<cot>(X)</cot>", "$1").copy(stSourceId = null)
+        val copy = rule("/(X)/", "[$1$1]")
+        val result = guardedRules(first, copy).finishTail(listOf(source), null).single()
+        val snapshot = Conversation(assistantId = Uuid.random(), messageNodes = listOf(MessageNode.of(result)))
+        assertEquals("[XX]<cot>body</cot>", result.toText())
+        assertEquals("<cot>body</cot>", VariableUpdateFilter({ snapshot }, { guarded }).text(result.toText()))
+    }
 }

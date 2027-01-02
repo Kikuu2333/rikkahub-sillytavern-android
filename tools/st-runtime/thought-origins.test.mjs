@@ -50,3 +50,53 @@ test('unavailable, stale and malformed part replies clear the request even when 
         assert.equal(original[0].content[0].text, 'A');
     }
 });
+
+test('T04-T06 status cleanup is idempotent only within the current event', () => {
+    let calls = 0;
+    globalThis.window = { RikkaBridge: { filterVariableUpdateText(text) {
+        calls++;
+        return text.replace(/<cot>.*?<\/cot>/, '');
+    } } };
+    const event = { messages: [{ role: 'assistant', content: '<cot>A</cot><cot>B</cot>\n<StatusPlaceHolderImpl/>' }] };
+    extraMessages(event, true);
+    event.messages[0].content = event.messages[0].content.replace('\n<StatusPlaceHolderImpl/>', '');
+    assert.equal(extraMessages(event, true)[0].content, '<cot>B</cot>');
+    assert.equal(calls, 1);
+    const independent = { messages: event.messages };
+    assert.equal(extraMessages(independent, true)[0].content, '');
+    assert.equal(calls, 2);
+});
+
+test('I04-I06 receipt selects an explicit initialization swipe and fails closed if lost', async () => {
+    const { segments } = await import('../../app/src/main/assets/st-runtime/mvu/thought-guard.js');
+    const { createMessageApi } = await import('../../app/src/main/assets/st-runtime/shims/message-data.js');
+    const raw = { id: 'node', message_id: 5, swipes: ['same', 'same'], swipe_ids: ['a','b'],
+        swipe_id: 1, variables: [null,null] };
+    const bridge = {
+        readMessageRows: () => JSON.stringify({token:'7', snapshot:{chat:'C',rows:[raw],offset:5}}),
+        variableUpdateSegments(text, address) {
+            if (address === '{}') return null;
+            assert.deepEqual(JSON.parse(address), {
+                chat:'C', token:'7', node:'node', floor:5, selected:1, selectedId:'b', swipe:0, branch:'a',
+            });
+            return JSON.stringify([text]);
+        },
+    };
+    globalThis.window = { parent: { RikkaBridge:bridge } };
+    const [message] = createMessageApi(bridge).getChatMessages(0, {include_swipes:true});
+    assert.deepEqual(segments('same', message, 0), ['same']);
+    assert.equal(message.message_id, 0);
+    assert.throws(() => segments('same', JSON.parse(JSON.stringify(message)), 0), /stale/);
+});
+
+test('B01-B02 extra replies never join structured JSON or script fragments', async () => {
+    const { extraResponse } = await import('../../app/src/main/assets/st-runtime/mvu/thought-guard.js');
+    globalThis.window = { RikkaBridge: { variableUpdateSegments: s => JSON.stringify(s.split('<cot>x</cot>')) } };
+    const body = '<UpdateVariable>_.set("hp",1);</UpdateVariable>';
+    assert.equal(extraResponse(body + '<cot>x</cot>'), body);
+    assert.equal(extraResponse('{"patch":[<cot>x</cot>]}'), '');
+    const reply = extraResponse({content:'<UpdateVariable>_.set("hp",<cot>x</cot>0);</UpdateVariable>'});
+    assert.equal(reply.content, '');
+    assert.equal(extraResponse('<UpdateVariable>_.set("x",1);<cot>x</cot>_.set("y",2);</UpdateVariable>'), '');
+    assert.equal(extraResponse('prefix<cot>x</cot>' + body), body);
+});
