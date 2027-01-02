@@ -14,6 +14,8 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.thoughtOrigins
+import me.rerere.rikkahub.data.ai.withOrigins
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -358,7 +360,13 @@ private fun UIMessage.withUpdatedFields(
     newName: String?,
 ): UIMessage {
     var updated = if (newText != null) {
-        copy(parts = replaceTextParts(parts, newText))
+        val replaced = replaceTextParts(parts, newText)
+        val origins = thoughtOrigins()
+        // MVU may append its placeholder or extra-model output to the existing message.
+        if (origins.isNotEmpty() && newText.startsWith(toText().trimEnd())) {
+            val first = (replaced.first() as UIMessagePart.Text).withOrigins(origins)
+            copy(parts = listOf(first) + replaced.drop(1))
+        } else copy(parts = replaced)
     } else {
         this
     }

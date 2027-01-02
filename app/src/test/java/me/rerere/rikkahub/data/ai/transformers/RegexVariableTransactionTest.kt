@@ -11,6 +11,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.filterVariableUpdateText
+import me.rerere.rikkahub.data.ai.thoughtOrigins
+import me.rerere.rikkahub.data.datastore.DisplaySetting
+import me.rerere.rikkahub.data.model.CustomThoughtRule
+import me.rerere.rikkahub.data.model.CustomThoughtSettings
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.toRegexScript
 import me.rerere.rikkahub.data.model.Assistant
@@ -61,6 +66,135 @@ class RegexVariableTransactionTest {
 
     private val increment = rule("/A/g", "{{incvar::partial}}")
     private val overflow = rule("/B/g", "{{addglobalvar::overflow::1e308}}")
+    @Test fun macroBridgeFiltersBeforeTavernEvaluation() {
+        val env = me.rerere.rikkahub.data.st.macro.MacroEnv()
+        me.rerere.rikkahub.data.st.macro.MacroDefinitions.registerAll()
+        val commands = "{{setvar::x::5}}{{incvar::x}}{{decvar::x}}{{addvar::x::2}}" +
+            "{{setglobalvar::g::1}}{{incglobalvar::g}}"
+        val text = "<cot>$commands</cot>" + commands.replace("::x", "::y").replace("::g", "::z")
+        me.rerere.rikkahub.data.st.macro.MacroEngine.evaluate(guarded.filterVariableUpdateText(text), env)
+        assertNull(env.variables.local.get("x"))
+        assertNull(env.variables.global.get("g"))
+        assertEquals("7", env.variables.local.get("y"))
+        assertEquals("2", env.variables.global.get("z"))
+    }
+
+    @Test fun guardPreservesBudgetRollback() {
+        val scripts = guardedRules(increment)
+        assertThrows(RegexExecutionBudgetExceededException::class.java) {
+            scripts.persist("A<cot>A</cot>" + budgetInput())
+        }
+        assertNull(store.macroGet(key, "partial"))
+    }
+
+    @Test fun firstMatchedTextPartOwnsTheThought() {
+        val results = guardedRules(increment).parts(
+            listOf(UIMessagePart.Text("<cot>A</cot>"), UIMessagePart.Text("<cot>A</cot>")),
+            MessageRole.ASSISTANT, RegexStage.PERSIST,
+        )
+        assertEquals("<cot></cot>", (results.first() as UIMessagePart.Text).text)
+        assertEquals("<cot>1</cot>", (results.last() as UIMessagePart.Text).text)
+    }
+
+    private val guarded = DisplaySetting(
+        allowThoughtVariableUpdates = false,
+        customThought = CustomThoughtSettings(
+            enabled = false, excludeFromRequests = false,
+            rules = listOf(CustomThoughtRule(startTag = "<cot>", endTag = "</cot>")),
+        ),
+    )
+
+    private fun guardedRules(vararg scripts: AssistantRegex, display: DisplaySetting = guarded) =
+        MessageRegexes(Settings(displaySetting = display), Assistant(regexes = scripts.toList()), emptySet(), chat, storage = store)
+
+    @Test fun K01to04_reasoningReadsPendingValuesWithoutMutations() {
+        val scripts = guardedRules(
+            rule("/B/", "{{setvar::n::7}}{{setglobalvar::g::9}}"),
+            rule("/A/", "{{setvar::new::x}}{{incvar::n}}{{decvar::n}}{{addvar::n::8}}{{deletevar::n}}" +
+                "{{setglobalvar::g::1}}{{incglobalvar::g}}{{flushglobalvar::g}}{{.n+=3}}:{{getvar::n}}/{{getglobalvar::g}}"),
+        )
+        val parts = scripts.parts(
+            listOf(UIMessagePart.Text("B"), UIMessagePart.Reasoning("A")), MessageRole.ASSISTANT, RegexStage.PERSIST,
+        )
+        assertTrue((parts.last() as UIMessagePart.Reasoning).reasoning.endsWith(":7/9"))
+        assertNull(store.macroGet(key, "new"))
+        assertEquals("7", store.macroGet(key, "n"))
+        assertEquals("9", store.macroGet(null, "g"))
+    }
+
+    @Test fun K05K06K10_fullInputCapturesAndTrim() {
+        val script = rule("/(?<word>[AB]x)/g", "$1/$<word>/{{match}}:{{incvar::n}}").copy(trimStrings = listOf("x"))
+        assertEquals("<cot>A/A/A:</cot>B/B/B:1", guardedRules(script).persist("<cot>Ax</cot>Bx"))
+        assertEquals("1", store.macroGet(key, "n"))
+    }
+
+    @Test fun K07_matchAndLookaroundCaptureAreReadOnly() {
+        val cross = rule("/L<cot>(A)<\\/cot>R/", "[$1]{{incvar::cross}}")
+        assertEquals("[A]", guardedRules(cross).persist("L<cot>A</cot>R"))
+        val lookahead = rule("/L(?=<cot>(A))/", "$1{{incvar::cross}}")
+        assertEquals("A<cot>A</cot>", guardedRules(lookahead).persist("L<cot>A</cot>"))
+        assertNull(store.macroGet(key, "cross"))
+    }
+
+    @Test fun K08K09_nativeAndJsKeepOriginsThroughTagRemovalAndExpansion() {
+        val remove = rule("</?cot>", "").copy(stSourceId = null)
+        val copy = rule("(?<word>A)", "\${word}{{match}}{{incvar::leak}}").copy(stSourceId = null)
+        val scripts = guardedRules(remove, copy, rule("/A/g", "$1{{incvar::leak}}Z"), increment.copy(findRegex = "/B/"))
+        val result = scripts.finishTail(listOf(UIMessage.assistant("<cot>A</cot>B")), null).single()
+        assertEquals("ZZ1", result.toText())
+        assertNull(store.macroGet(key, "leak"))
+        assertEquals("1", store.macroGet(key, "partial"))
+        assertEquals("1", guarded.filterVariableUpdateText(result.toText(), result.thoughtOrigins()))
+    }
+
+    @Test fun K11_displayAndRequestAreReadOnly() {
+        val scripts = guardedRules(increment.copy(visualOnly = true, promptOnly = true))
+        for (stage in listOf(RegexStage.DISPLAY, RegexStage.REQUEST)) {
+            scripts.parts(listOf(UIMessagePart.Reasoning("A"), UIMessagePart.Text("<cot>A</cot>A")), MessageRole.ASSISTANT, stage)
+        }
+        assertNull(store.macroGet(key, "partial"))
+    }
+
+    @Test fun K12_oldSettingsAndUserInputStayWritable() {
+        val old = kotlinx.serialization.json.Json.decodeFromString<DisplaySetting>("{}")
+        assertTrue(old.allowThoughtVariableUpdates)
+        val on = guarded.copy(allowThoughtVariableUpdates = true)
+        guardedRules(increment, display = on).parts(
+            listOf(UIMessagePart.Reasoning("A"), UIMessagePart.Text("<cot>A</cot>")), MessageRole.ASSISTANT, RegexStage.PERSIST,
+        )
+        guardedRules(increment).parts(listOf(UIMessagePart.Text("<cot>A</cot>")), MessageRole.USER, RegexStage.PERSIST)
+        assertEquals("3", store.macroGet(key, "partial"))
+        assertEquals("<cot>A</cot>", on.filterVariableUpdateText("<cot>A</cot>"))
+    }
+
+    @Test fun shieldNormalizationAndContinuationKeepOffsets() {
+        val scripts = guardedRules(increment)
+        assertEquals("<think>T</think>\n<cot></cot>1", scripts.persist("<think>T</think>\r\n<cot>A</cot>A"))
+        val result = scripts.parts(
+            listOf(UIMessagePart.Text("<cot>A</cot>A")), MessageRole.ASSISTANT, RegexStage.PERSIST,
+            previous = listOf(UIMessagePart.Text("<cot>")),
+        )
+        assertEquals("<cot>1</cot>2", (result.single() as UIMessagePart.Text).text)
+        assertEquals("2", store.macroGet(key, "partial"))
+    }
+
+    @Test fun editedAssistantBodyCanWriteOnlyOutsideThought() {
+        val result = guardedRules(increment.copy(runOnEdit = true)).parts(
+            listOf(UIMessagePart.Text("<cot>A{{incvar::n}}</cot>A{{incvar::n}}")),
+            MessageRole.ASSISTANT, RegexStage.PERSIST, edit = true,
+        )
+        assertEquals("<cot></cot>11", (result.single() as UIMessagePart.Text).text)
+        assertEquals("1", store.macroGet(key, "partial"))
+        assertEquals("1", store.macroGet(key, "n"))
+    }
+
+    @Test fun filterUsesOnlyFirstConfiguredCompletePair() {
+        val input = "<analysis>body</analysis><cot> </cot><cot>secret</cot><cot>later</cot>"
+        assertEquals("<analysis>body</analysis><cot> </cot>\n<cot>later</cot>", guarded.filterVariableUpdateText(input))
+        assertEquals("<cot>x", guarded.filterVariableUpdateText("<cot>x"))
+        assertEquals("<COT>x</COT>", guarded.filterVariableUpdateText("<COT>x</COT>"))
+    }
+
 
     @Test fun missingNamedCapture() {
         assertEquals("LR", rules(rule("/(?<ok>A)/", "L$<missing>R")).persist("A"))

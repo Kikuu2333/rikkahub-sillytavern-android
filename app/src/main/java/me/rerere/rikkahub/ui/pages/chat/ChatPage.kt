@@ -1,7 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import me.rerere.rikkahub.data.ai.transformers.MessageRegexes
-import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexStage
 
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import android.net.Uri
@@ -320,14 +320,15 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 val swipe = node?.messages?.getOrNull(index)
                 scope.launch {
                     // 开场白里的宏（{{user}} 等）在此替换，避免界面显示原文
+                    val message = UIMessage.assistant(greeting)
                     val processed = assistant?.let {
                         MessageRegexes(setting, it, conversation.modeInjectionIds, conversation.id)
-                            .greeting(context, greeting, RegexPlacement.AI_OUTPUT)
-                    } ?: greeting
+                            .parts(message.parts, message.role, RegexStage.PERSIST, greetingContext = context)
+                    } ?: message.parts
                     if (node != null && swipe != null) {
                         vm.selectGreeting(node.id, swipe.id, processed)
                     } else if (node == null && conversation.messageNodes.isEmpty()) {
-                        vm.updateConversation(conversation.updateCurrentMessages(listOf(UIMessage.assistant(processed))))
+                        vm.updateConversation(conversation.updateCurrentMessages(listOf(message.copy(parts = processed))))
                     }
                 }
                 greetingPicked = true

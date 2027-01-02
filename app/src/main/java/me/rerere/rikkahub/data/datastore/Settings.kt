@@ -413,6 +413,7 @@ data class DisplaySetting(
     val showTokenUsage: Boolean = true,
     val showThinkingContent: Boolean = true,
     val hideNativeReasoning: Boolean = false,
+    val allowThoughtVariableUpdates: Boolean = true,
     val customThought: me.rerere.rikkahub.data.model.CustomThoughtSettings = me.rerere.rikkahub.data.model.CustomThoughtSettings(),
     val autoCloseThinking: Boolean = true,
     val updateCheckDisabledUntilEpochMillis: Long = 0L,

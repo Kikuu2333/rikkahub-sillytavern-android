@@ -294,6 +294,7 @@ internal fun replaceWithRegex(
     regex: AssistantRegex,
     storedReplacement: ((String, (String) -> String) -> String)? = null,
     onReplace: ((Int, Int, String) -> Unit)? = null,
+    origins: me.rerere.rikkahub.data.st.regex.RegexOrigins? = null,
 ): String {
     val compiled = compileRegexCached(regex.findRegex)
     val replacement = resolveReplacement(regex.replaceString)
@@ -315,14 +316,17 @@ internal fun replaceWithRegex(
             matched
         }.getOrDefault(false)
     }
-    val render = storedReplacement?.takeIf { onReplace != null || "{{" in template }?.let { consume ->
+    val render = storedReplacement?.takeIf { origins != null || onReplace != null || "{{" in template }?.let { consume ->
         { match: MatchResult, offset: Int ->
-            val result = consume(template) { part ->
+            val capture = { part: String ->
                 val tokens = if (template === replacement) part else namedSlot.replace(part) {
                     "\${" + it.groupValues[1] + "}"
                 }
                 VariableLookbehind.applyReplacement(match, tokens, nativeEscapes)
             }
+            val result = origins?.replace(match, offset) { protected ->
+                (if (protected) origins.readOnly else consume)(template, capture)
+            } ?: consume(template, capture)
             onReplace?.invoke(offset, match.value.length, result)
             result
         }

@@ -4,7 +4,10 @@ import android.content.Context
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.variableThought
+import me.rerere.rikkahub.data.ai.withOrigins
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.st.regex.RegexOrigins
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.GenerationType
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
@@ -46,13 +49,14 @@ private class SubmittedText(original: String) {
         source.replace(offset, offset + removed, "\u0000".repeat(value.length))
     }
 
-    fun render(text: String, evaluate: (String, (String) -> String) -> String): String {
+    fun render(text: String, offset: Int? = null, evaluate: (String, (String) -> String) -> String): String {
         if ("{{" !in text) return text
         // A skipped/aborted rule or a think-block shield may change offsets.
         // In an ambiguous part retain the text without authorizing body writes.
-        if (!valid || source.length != text.length ||
-            source.indices.any { source[it] != '\u0000' && source[it] != text[it] }
-        ) return text
+        val start = offset ?: 0
+        if (!valid || start + text.length > source.length || (offset == null && source.length != text.length)) return text
+        val source: CharSequence = if (offset == null) this.source else this.source.substring(start, start + text.length)
+        if (source.indices.any { source[it] != '\u0000' && source[it] != text[it] }) return text
         if ('\u0000' !in source) return evaluate(text) { it }
         val prefix = "\u0001${Uuid.random()}:"
         val values = mutableListOf<String>()
@@ -78,6 +82,7 @@ internal class MessageRegexes(
     private val consumeVariables: Boolean = true,
     private val storage: VariableStorage = TavernVariableStore,
 ) {
+    private val display = settings.displaySetting
     private val scripts = mergeActiveRegexScripts(settings, assistant, modeIds)
     val requestFingerprint = scripts.filter { it.promptOnly }.hashCode()
     private val user = settings.personas.firstOrNull { it.id == settings.activePersonaId }?.name
@@ -113,35 +118,98 @@ internal class MessageRegexes(
                 settings, assistant, checkNotNull(conversationId), template, captures, ::substitute, vars,
             )
 
-        fun applyRules(text: String, placement: Int, depth: Int?, edit: Boolean) =
-            RegexScriptEngine.getRegexedString(
-                text, scripts, placement, stage, edit, depth, ::substitute,
-                storedReplacement = if (consumeVariables && stage == RegexStage.PERSIST && conversationId != null) {
-                    ::storedReplacement
-                } else null,
+        private fun readOnly(template: String, captures: (String) -> String): String =
+            PlaceholderTransformer.substituteStoredVariables(
+                settings, assistant, checkNotNull(conversationId), template, captures, ::substitute, DynamicReads(vars),
             )
+
+        // Like ChatMessageCot and CustomThoughtRequest, claim one pair per assistant row.
+        var claimedThought = false
+
+        private fun origins(
+            text: String, placement: Int, prefix: String = "",
+            reader: (String, (String) -> String) -> String = ::readOnly,
+        ): RegexOrigins? {
+            if (stage != RegexStage.PERSIST || placement != RegexPlacement.AI_OUTPUT ||
+                display.allowThoughtVariableUpdates || claimedThought
+            ) return null
+            val range = display.variableThought(prefix + text) ?: return null
+            claimedThought = true
+            if (range.last < prefix.length) return null
+            return RegexOrigins(listOf(maxOf(0, range.first - prefix.length)..(range.last - prefix.length)), reader)
+        }
+
+        fun applyRules(
+            text: String, placement: Int, depth: Int?, edit: Boolean, prefix: String = "",
+            save: ((List<IntRange>) -> Unit)? = null,
+        ): String {
+            val persist = consumeVariables && stage == RegexStage.PERSIST && conversationId != null
+            val guard = if (persist) origins(text, placement, prefix) else null
+            val result = RegexScriptEngine.getRegexedString(
+                text, scripts, placement, stage, edit, depth, ::substitute,
+                storedReplacement = when {
+                    !persist -> null
+                    !display.allowThoughtVariableUpdates && placement == RegexPlacement.REASONING -> ::readOnly
+                    else -> ::storedReplacement
+                },
+                origins = guard,
+            )
+            if (guard != null) save?.invoke(guard.ranges().map { it.first + prefix.length..it.last + prefix.length })
+            return result
+        }
 
         fun submitted(
             text: String, placement: Int, depth: Int?, edit: Boolean,
-            greeting: Context? = null,
+            greeting: Context? = null, save: ((List<IntRange>) -> Unit)? = null,
         ): String {
-            fun evaluate(template: String, capture: (String) -> String) = if (greeting != null) {
+            fun evaluateWith(access: MacroVars, template: String, capture: (String) -> String) = if (greeting != null) {
                 PlaceholderTransformer.evaluateGreeting(
-                    greeting, settings, assistant, template, conversationId, capture, vars,
+                    greeting, settings, assistant, template, conversationId, capture, access,
                 )
             } else {
                 PlaceholderTransformer.substituteStoredVariables(
-                    settings, assistant, checkNotNull(conversationId), template, capture, vars = vars,
+                    settings, assistant, checkNotNull(conversationId), template, capture, vars = access,
                 )
             }
+            fun evaluate(template: String, capture: (String) -> String) = evaluateWith(vars, template, capture)
+            fun read(template: String, capture: (String) -> String) = evaluateWith(DynamicReads(vars), template, capture)
+            val guard = origins(text, placement, reader = if (greeting != null) ::read else ::readOnly)
             val body = if ("{{" in text && scripts.isNotEmpty()) SubmittedText(text) else null
             val filtered = RegexScriptEngine.getRegexedString(
                 text, scripts, placement, RegexStage.PERSIST, edit, depth, ::substitute,
                 if (greeting != null) ::evaluate else ::storedReplacement,
                 onReplace = body?.let { it::replaced },
+                origins = guard,
             )
-            if ("{{" !in text) return filtered
-            return body?.render(filtered, ::evaluate) ?: evaluate(filtered) { it }
+            if (guard == null) {
+                if ("{{" !in text) return filtered
+                return body?.render(filtered, evaluate = ::evaluate) ?: evaluate(filtered) { it }
+            }
+            // Regexes already ran on the whole part. Only the separate edit/greeting
+            // macro pass needs to distinguish remaining submitted text from captures.
+            val ranges = mutableListOf<IntRange>()
+            val result = buildString {
+                fun render(start: Int, end: Int, protected: Boolean) {
+                    val raw = filtered.substring(start, end)
+                    val eval = if (protected) ::read else ::evaluate
+                    val offset = length
+                    append(when {
+                        "{{" !in text -> raw
+                        body != null -> body.render(raw, start, eval)
+                        else -> eval(raw) { it }
+                    })
+                    if (protected && length > offset) ranges.add(offset until length)
+                }
+                var cursor = 0
+                for (range in guard.ranges()) {
+                    render(cursor, range.first, false)
+                    cursor = range.last + 1
+                    render(range.first, cursor, true)
+                }
+                render(cursor, filtered.length, false)
+            }
+            save?.invoke(ranges)
+            return result
         }
     }
 
@@ -173,23 +241,36 @@ internal class MessageRegexes(
         return evaluate(stage) {
             // Streaming appends parts. Non-streaming providers can coalesce the first
             // delta into the last Text, including a continuation's existing prefill.
-            fun rewrite(value: String, old: String?, target: Int): String {
-                if (edit && old == value) return value
+            fun rewrite(value: String, old: String?, target: Int, save: ((List<IntRange>) -> Unit)? = null): String {
+                if (old == value && (edit || (!consume && greetingContext == null))) {
+                    if (target == RegexPlacement.AI_OUTPUT && !claimedThought && stage == RegexStage.PERSIST) {
+                        claimedThought = display.variableThought(value) != null
+                    }
+                    return value
+                }
                 if (stage == RegexStage.PERSIST && greetingContext != null && target != RegexPlacement.REASONING) {
-                    return submitted(value, target, null, false, greetingContext)
+                    return submitted(value, target, null, false, greetingContext, save)
                 }
                 if (consume && conversationId != null && target != RegexPlacement.REASONING) {
                     // ST runs input/edit rules first. Removed text has no authority to write.
-                    return submitted(value, target, depth, edit)
+                    return submitted(value, target, depth, edit, save = save)
                 }
-                if (old == null || edit) return applyRules(value, target, depth, edit)
+                if (old == null || edit) return applyRules(value, target, depth, edit, save = save)
                 if (value == old || !value.startsWith(old)) return value
-                return old + applyRules(value.substring(old.length), target, depth, edit)
+                return old + applyRules(value.substring(old.length), target, depth, edit, old, save)
             }
             parts.mapIndexed { index, part ->
                 val old = previous.getOrNull(index)
                 when (part) {
-                    is UIMessagePart.Text -> part.copy(text = rewrite(part.text, (old as? UIMessagePart.Text)?.text, placement))
+                    is UIMessagePart.Text -> {
+                        var ranges: List<IntRange>? = null
+                        val result = rewrite(part.text, (old as? UIMessagePart.Text)?.text, placement) { ranges = it }
+                        val updated = part.copy(text = result)
+                        val protected = ranges
+                        if (protected != null && protected != listOfNotNull(display.variableThought(result))) {
+                            updated.withOrigins(protected)
+                        } else updated
+                    }
                     is UIMessagePart.Reasoning -> part.copy(reasoning = rewrite(
                         part.reasoning, (old as? UIMessagePart.Reasoning)?.reasoning, RegexPlacement.REASONING,
                     ))

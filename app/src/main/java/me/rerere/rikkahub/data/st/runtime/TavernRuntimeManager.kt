@@ -4038,6 +4038,14 @@ object TavernRuntimeManager {
             cancelJsImageGeneration(reqId)
         }
 
+        @JavascriptInterface
+        fun filterVariableUpdateText(text: String): String? {
+            val port = messagePort ?: return null
+            val source = binding
+            if (!accepts(source, port)) return null
+            return port.filterVariableUpdateText(text).takeIf { accepts(source, port) }
+        }
+
         /**
          * [ST 1.19 P0] JS `substituteParams` / `substituteParamsExtended` 同步宏桥：
          * 直接调用 Kotlin 原生 `MacroEngine.evaluate`，支持全部 82+ 具名宏与 `TavernVariableStore` 读写。

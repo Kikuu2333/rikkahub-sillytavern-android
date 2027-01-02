@@ -55,6 +55,19 @@ fun CustomThoughtSettingsEditor(
                 })
             },
         )
+        item(
+            headlineContent = { Text("允许思考内容参与变量更新") },
+            supportingContent = {
+                Text("开启时，思考内容中的变量宏和更新命令保持现有行为。关闭时，原生 Reasoning 和已配置的自定义思考链均不能写入变量，但正常正文不受影响。")
+            },
+            trailingContent = {
+                Switch(
+                    modifier = Modifier.testTag("allow-thought-variable-updates"),
+                    checked = display.allowThoughtVariableUpdates,
+                    onCheckedChange = { checked -> onUpdate { it.copy(allowThoughtVariableUpdates = checked) } },
+                )
+            },
+        )
         display.customThought.rules.forEach { rule ->
             formItem {
                 key(rule.id) {

@@ -49,6 +49,7 @@ async function run(page, jvm) {
         };
         const chat = rpc('chat');
         window.RikkaBridge = {
+            filterVariableUpdateText: text => text,
             getActiveConversationId: () => chat,
             generationListeners(key, active) { window.hooks = { key, active }; },
             getRuntimeGeneration: () => '1',

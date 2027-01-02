@@ -43,6 +43,12 @@ async function open(t, scripts, mode = '') {
             return route.fulfill({path: file, contentType: 'application/javascript', headers: {'Access-Control-Allow-Origin': '*'}});
         }
         if (url.origin !== origin) return route.abort();
+        // Test-only access to the pinned module's private request and Pi capture functions.
+        if (mode === 'thought' && url.href === cardUrl) {
+            const bundle = fs.readFileSync(path.join(root, 'mvu/bundle.js'), 'utf8');
+            return route.fulfill({ contentType: 'application/javascript', body: bundle +
+                '\nwindow.probe = { request: So, begin: xo, end: No, settings: () => yt.D(), pi: no };' });
+        }
         if (url.pathname === '/gate.js') {
             // Hold dynamic import until discovery expires or the host reports an active evaluation.
             await page.waitForFunction(() => fixture.logs.some(s => s.includes('mvu_module_pending')) ||
@@ -90,6 +96,7 @@ async function open(t, scripts, mode = '') {
         }).observe(document, { childList: true, subtree: true });
         const json = JSON.stringify;
         window.RikkaBridge = {
+            filterVariableUpdateText: text => text,
             getRuntimeGeneration: () => f.generation,
             openTavernEvents: () => f.generation, takeTavernEvent: () => "", saveThirdPartySettings: () => true,
             getActiveConversationId: () => f.chat,
@@ -825,4 +832,126 @@ test('F14.2B main document resolves panel receipts to live numeric floors', asyn
         return f.rendered;
     });
     assert.deepEqual(seen, [['character_message_rendered', 1], ['user_message_rendered', 0]]);
+});
+
+if (!beta) for (const card of [false, true]) {
+    test('HD-4F.4 M01-M07 M10 before real MVU macros ' + (card ? 'card' : 'standalone'), async t => {
+        const page = await open(t, card ? [loader] : []);
+        const result = await page.evaluate(async () => {
+            const events = [];
+            const frame = document.querySelector('iframe');
+            const input = [
+                '<cot>{{setvar::hidden::1}}{{incvar::hidden}}{{decvar::hidden}}{{addvar::hidden::2}}',
+                '{{setglobalvar::hidden::1}}{{incglobalvar::hidden}}',
+                '<UpdateVariable>_.set("inner", 8);</UpdateVariable>',
+                '<JSONPatch>[{"op":"replace","path":"/secret","value":7}]</JSONPatch>',
+                '_.set("hidden", 9);</cot>',
+                '{{setvar::body::1}}{{incvar::body}}',
+                '<UpdateVariable>_.set("outer", 5);</UpdateVariable>',
+                '<JSONPatch>[{"op":"replace","path":"/visible","value":6}]</JSONPatch>',
+                '_.set("body", 4);',
+            ].join('\n');
+            fixture.row.mes = fixture.row.swipes[fixture.row.swipe_id] = input;
+            const raw = JSON.stringify(fixture.row);
+            const message = frame.contentWindow.getChatMessages(0)[0];
+            if (message.message !== input) throw Error('Missing assistant projection');
+            const data = { stat_data: { inner:0, secret:0, hidden:0, outer:0, visible:0, body:0 }, schema:{} };
+            let allow = false;
+            RikkaBridge.filterVariableUpdateText = function(text) {
+                events.push(['filter', this === RikkaBridge]);
+                return allow ? text : text.replace(/<cot>[\s\S]+?<\/cot>/, '');
+            };
+            RikkaBridge.substituteParams = text => {
+                events.push(['expand', text]);
+                return text.replace(/{{[^}]+}}/g, '');
+            };
+            const off = await Mvu.parseMessage(message.message, data);
+            allow = true;
+            const on = await Mvu.parseMessage(message.message, data);
+            delete RikkaBridge.filterVariableUpdateText;
+            const denied = await Mvu.parseMessage(message.message, data).then(() => false, () => true);
+            return { denied, off: off.stat_data, on: on.stat_data, events, input, same: raw === JSON.stringify(fixture.row),
+                blob: frame.src.startsWith('blob:'), localBridge: !!frame.contentWindow.RikkaBridge };
+        });
+        assert.equal(result.blob, true);
+        assert.equal(result.localBridge, false);
+        assert.equal(result.denied, true);
+        assert.equal(result.same, true);
+        assert.deepEqual(result.events, [['filter', true], ['expand', result.input.split('</cot>')[1]],
+            ['filter', true], ['expand', result.input]]);
+        assert.deepEqual(result.off, { inner:0, secret:0, hidden:0, outer:5, visible:6, body:4 });
+        assert.deepEqual(result.on, { ...result.off, inner:8, secret:7, hidden:9 });
+    });
+}
+
+if (!beta) test('HD-4F.4 M08/M09 request copies, Pi makeLast and concurrent native generation', async t => {
+    const page = await open(t, [], 'thought');
+    const result = await page.evaluate(async () => {
+        const w = document.getElementById('mvu-runtime-iframe').contentWindow;
+        const probe = w.probe;
+        const raw = [
+            { role: 'assistant', content: '<cot>secret</cot>body', tool_calls: [{ id: 'call' }] },
+            { role: 'user', content: '<cot>user</cot>' },
+            { role: 'system', content: '<cot>system</cot>' },
+            { role: 'assistant', content: [
+                { type: 'image_url', image_url: { url: 'test' } },
+                { type: 'text', text: '<cot>secret</cot>ok' },
+                { type: 'tool_result', text: '<cot>tool</cot>' },
+            ] },
+        ];
+        const original = JSON.stringify(raw);
+        const bus = SillyTavern.getContext().eventSource;
+        const seen = [];
+        const response = '<UpdateVariable>_.set("n", 1);</UpdateVariable>';
+        let allow = false;
+        w.RikkaBridge = { filterVariableUpdateText(text) {
+            if (this !== w.RikkaBridge) throw Error('detached bridge');
+            return allow ? text : text.replace(/<cot>[\s\S]+?<\/cot>/, '');
+        } };
+        w.getPreset = () => ({ prompts: [{ id: 'chatHistory' }] });
+        w.stopGenerationById = () => true;
+        const send = kind => async config => {
+            const data = { messages: raw, model: config.custom_api?.model };
+            await bus.emit('chat_completion_settings_ready', data);
+            seen.push([kind, !!config.custom_api, data.messages]);
+            return response + '<cot><UpdateVariable>_.set("n", 9);</UpdateVariable></cot>';
+        };
+        w.generate = send('current');
+        w.generateRaw = send('raw');
+        const config = probe.settings().settings.额外模型解析配置;
+        const replies = [];
+        const captures = [];
+        await probe.begin();
+        try {
+            for (const [preset, source] of [['使用当前预设', '与插头相同'], ['使用其他预设', '与插头相同'], ['使用当前预设', '自定义']]) {
+                replies.push(await probe.request(undefined, undefined, undefined,
+                    { ...config, 破限方案: preset, 模型来源: source, 其他预设名称:'probe', 应答格式:'普通' }));
+            }
+            for (const capture of [probe.pi.gH, probe.pi._P]) {
+                await capture({}, { onCaptured: ({messages}) => { captures.push(messages); return response; } });
+            }
+            RikkaBridge.readGenerationHook = () => JSON.stringify({
+                messages: [{ role: 'assistant', _rikkaId:'a', content:'<cot>main</cot>ok' }],
+                sampling:{}, model:'native', type:'normal',
+            });
+            await window.__rikkaRunGenerationHooks('overlap');
+            allow = true;
+            await w.generate({});
+        } finally {
+            await probe.end();
+        }
+        allow = false;
+        await w.generate({});
+        return { seen, captures, replies, response, main:fixture.prompt, same:JSON.stringify(raw) === original, raw };
+    });
+    assert.equal(result.same, true);
+    assert.equal(result.main, '<cot>main</cot>ok');
+    assert.deepEqual(result.replies, Array(3).fill(result.response));
+    assert.deepEqual(result.seen.slice(0, 3).map(x => x.slice(0, 2)), [['current',false],['raw',false],['current',true]]);
+    const clean = structuredClone(result.raw);
+    clean[0].content = 'body';
+    clean[3].content[1].text = 'ok';
+    assert.equal(result.captures.length, 2);
+    for (const messages of [...result.seen.slice(0, 5).map(x => x[2]), ...result.captures]) assert.deepEqual(messages, clean);
+    for (const [, , messages] of result.seen.slice(5)) assert.deepEqual(messages, result.raw);
 });

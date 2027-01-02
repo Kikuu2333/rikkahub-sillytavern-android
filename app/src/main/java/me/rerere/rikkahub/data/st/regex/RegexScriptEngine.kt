@@ -571,6 +571,7 @@ object RegexScriptEngine {
         substitute: (String) -> String = { it },
         storedReplacement: ((String, (String) -> String) -> String)? = null,
         onReplace: ((Int, Int, String) -> Unit)? = null,
+        origins: RegexOrigins? = null,
     ): String {
         if (script.disabled) return rawString
         if (script.findRegex.isEmpty()) return rawString
@@ -581,6 +582,12 @@ object RegexScriptEngine {
             rawString
         }
 
+        fun normalizeOrigins() {
+            if (origins != null && normalizedRaw !== rawString) {
+                Regex("\r\n").findAll(rawString).forEach { origins.remap(it.range, 1) }
+                origins.finish()
+            }
+        }
         val pattern = when (script.substituteRegex) {
             SubstituteRegex.RAW -> substitute(script.findRegex)
             SubstituteRegex.ESCAPED -> Regex("\\{\\{[^{}]*\\}\\}").replace(script.findRegex) { m ->
@@ -592,6 +599,7 @@ object RegexScriptEngine {
             val msg = "[regex] skipped potentially catastrophic regex on input (${normalizedRaw.length} chars): pattern=$pattern"
             warn(msg)
             onCompileDegraded?.invoke(msg)
+            normalizeOrigins()
             return normalizedRaw
         }
         // [P0 根治 2026-10-28] 变长后顾 + 全文扫描量词 = 隐性 ReDoS。
@@ -599,10 +607,12 @@ object RegexScriptEngine {
             val msg = "[regex] skipped variable-lookbehind ReDoS risk (${normalizedRaw.length} chars): pattern=$pattern"
             warn(msg)
             onCompileDegraded?.invoke(msg)
+            normalizeOrigins()
             return normalizedRaw
         }
         val scriptOptionsKey = "${script.substituteRegex}:${script.markdownOnly}:${script.promptOnly}"
         val regex = compileRegex(pattern, flags = "", scriptOptions = scriptOptionsKey) ?: return rawString
+        normalizeOrigins()
         val global = isGlobalPattern(pattern)
 
         // 若该脚本并非专门处理 <think>/<thinking>/<thought> 标签，但输入文本中含有未剥离的思维链块，
@@ -610,29 +620,47 @@ object RegexScriptEngine {
             pattern.contains("thought", ignoreCase = true) ||
             (RegexPlacement.REASONING in script.placement && script.placement.size == 1)
         val shieldedBlocks = mutableListOf<String>()
+        // A short rule (even /A/g) can accidentally match inside RIKKA itself.
+        // Internal placeholder fragments must never authorize a replacement.
+        val shieldInterior = origins?.let { java.util.BitSet() }
+        var shieldDelta = 0
         val workingInput = if (!scriptTargetsThinking &&
             (normalizedRaw.contains("<think", ignoreCase = true) || normalizedRaw.contains("<thought", ignoreCase = true))
         ) {
             THINK_BLOCK_SHIELD_REGEX.replace(normalizedRaw) { m ->
                 val idx = shieldedBlocks.size
                 shieldedBlocks.add(m.value)
-                "\u0000__RIKKA_THINK_SHIELD_${idx}__\u0000"
+                "\u0000__RIKKA_THINK_SHIELD_${idx}__\u0000".also { token ->
+                    if (origins != null) {
+                        val start = m.range.first + shieldDelta
+                        shieldInterior?.set(start + 1, start + token.length)
+                        shieldDelta += token.length - m.value.length
+                        origins.remap(m.range, token.length)
+                    }
+                }
             }
         } else {
             normalizedRaw
         }
 
+        if (shieldedBlocks.isNotEmpty()) origins?.finish()
         val sb = StringBuilder()
         var cursor = 0
         var matched = false
         fun appendReplacement(match: MatchResult) {
-            val value = buildReplacement(script, match, substitute, storedReplacement)
+            val value = if (origins == null) buildReplacement(script, match, substitute, storedReplacement)
+            else origins.replace(match, sb.length) { protected ->
+                buildReplacement(script, match, substitute, if (protected) origins.readOnly else storedReplacement)
+            }
             onReplace?.invoke(sb.length, match.value.length, value)
             sb.append(value)
         }
         try {
             val boundedInput = BoundedRegexCharSequence(workingInput)
             for (match in regex.findAll(boundedInput)) {
+                if (shieldInterior != null &&
+                    (shieldInterior[match.range.first] || shieldInterior[match.range.last + 1])
+                ) continue
                 sb.append(workingInput, cursor, match.range.first)
                 val mVal = match.value
                 // 防御 1：若 match 跨过了思维链保护占位符（\u0000__RIKKA_THINK_SHIELD_N__\u0000），重锚定到最后一个占位符之后
@@ -689,15 +717,25 @@ object RegexScriptEngine {
             if (stage == RegexStage.PERSIST) throw budgetErr
             return normalizedRaw
         }
-        if (!matched) return normalizedRaw
+        origins?.finish()
+        if (!matched && (origins == null || shieldedBlocks.isEmpty())) return normalizedRaw
         sb.append(workingInput, cursor, workingInput.length)
         var out = sb.toString()
         if (shieldedBlocks.isNotEmpty()) {
             shieldedBlocks.forEachIndexed { idx, originalBlock ->
-                out = out.replace("\u0000__RIKKA_THINK_SHIELD_${idx}__\u0000", originalBlock)
+                val token = "\u0000__RIKKA_THINK_SHIELD_${idx}__\u0000"
+                if (origins != null) {
+                    var start = out.indexOf(token)
+                    while (start >= 0) {
+                        origins.remap(start until start + token.length, originalBlock.length)
+                        start = out.indexOf(token, start + token.length)
+                    }
+                    origins.finish()
+                }
+                out = out.replace(token, originalBlock)
             }
         }
-        return out
+        return if (matched) out else normalizedRaw
     }
 
     /** 组装单个匹配的替换文本（对齐 ST replace 回调 + filterString + 末尾宏替换） */
@@ -749,6 +787,7 @@ object RegexScriptEngine {
         substitute: (String) -> String = { it },
         storedReplacement: ((String, (String) -> String) -> String)? = null,
         onReplace: ((Int, Int, String) -> Unit)? = null,
+        origins: RegexOrigins? = null,
     ): String {
         if (rawString.isEmpty()) return rawString
         var finalString = rawString
@@ -765,11 +804,12 @@ object RegexScriptEngine {
             val native = script.nativeRule
             finalString = if (native != null) {
                 val replaced = me.rerere.rikkahub.data.model.replaceWithRegex(
-                    finalString, native, storedReplacement, onReplace,
+                    finalString, native, storedReplacement, onReplace, origins,
                 )
+                origins?.finish()
                 if (stage == RegexStage.DISPLAY && replaced != finalString) substitute(replaced) else replaced
             } else {
-                runRegexScript(script, finalString, stage, substitute, storedReplacement, onReplace)
+                runRegexScript(script, finalString, stage, substitute, storedReplacement, onReplace, origins)
             }
         }
         return finalString

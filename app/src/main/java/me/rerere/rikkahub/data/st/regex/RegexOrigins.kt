@@ -1,0 +1,68 @@
+package me.rerere.rikkahub.data.st.regex
+
+import java.util.BitSet
+
+/**
+ * Source offsets stay immutable during one findAll, even for lookbehind captures
+ * of text already replaced. Only the following rule sees the new coordinates.
+ */
+class RegexOrigins internal constructor(
+    ranges: List<IntRange>,
+    internal val readOnly: (String, (String) -> String) -> String,
+) {
+    private var input = BitSet().apply { ranges.forEach { set(it.first, it.last + 1) } }
+    private var output = BitSet()
+    private var cursor = 0
+    private var delta = 0
+
+    private fun touches(start: Int, end: Int): Boolean {
+        if (start == end) return input[start] || (start > 0 && input[start - 1])
+        // Bound the scan to this match. nextSetBit alone could scan the entire
+        // remaining plain prefix for every single-character match.
+        for (i in start until end) if (input[i]) return true
+        return false
+    }
+
+    private fun copyUntil(end: Int) {
+        for (i in cursor until end) if (input[i]) output.set(i + delta)
+        cursor = end
+    }
+
+    private fun record(start: Int, end: Int, length: Int, protected: Boolean) {
+        copyUntil(start)
+        if (protected) output.set(start + delta, start + delta + length)
+        cursor = end
+        delta += length - (end - start)
+    }
+
+    internal fun replace(match: MatchResult, offset: Int, render: (Boolean) -> String): String {
+        // Some shield and backtick matches run on a substring.
+        val start = offset - delta
+        val base = start - match.range.first
+        val protected = match.groups.any { group ->
+            group != null && touches(base + group.range.first, base + group.range.last + 1)
+        }
+        return render(protected).also { record(start, start + match.value.length, it.length, protected) }
+    }
+
+    internal fun remap(range: IntRange, length: Int) {
+        record(range.first, range.last + 1, length, touches(range.first, range.last + 1))
+    }
+
+    internal fun finish() {
+        copyUntil(maxOf(cursor, input.length()))
+        input = output
+        output = BitSet()
+        cursor = 0
+        delta = 0
+    }
+
+    internal fun ranges(): List<IntRange> = buildList {
+        var start = input.nextSetBit(0)
+        while (start >= 0) {
+            val end = input.nextClearBit(start)
+            add(start until end)
+            start = input.nextSetBit(end)
+        }
+    }
+}

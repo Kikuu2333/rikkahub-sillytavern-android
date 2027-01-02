@@ -90,6 +90,7 @@ export function installGenerationHooks(bus, types, bridge, getRun, current, prep
                     : name === after ? { prompt: messages }
                         : { messages, model: input.model, stream: input.stream, type: input.type, ...sampling };
                 Object.defineProperty(data, 'abort', { value: abort });
+                Object.defineProperty(data, Symbol.for('rikka.nativeGeneration'), { value: true });
                 for (const fn of [...(bus.events[name] || [])]) {
                     if (!valid()) return finish('STALE');
                     if (!normalize(data[field])) return finish('INVALID');

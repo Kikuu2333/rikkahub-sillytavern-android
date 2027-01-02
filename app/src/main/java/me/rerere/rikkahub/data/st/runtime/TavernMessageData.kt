@@ -378,8 +378,13 @@ internal fun Conversation.preserveMessageData(latest: Conversation, touched: Mut
 class TavernMessagePort internal constructor(
     internal val chat: String,
     private val read: (String) -> String,
+    internal val filterVariableUpdateText: (String) -> String,
     private val commit: (JsonObject, () -> Boolean) -> Boolean,
 ) {
+    internal constructor(
+        chat: String, read: (String) -> String, commit: (JsonObject, () -> Boolean) -> Boolean,
+    ) : this(chat, read, { error("No variable filter bound") }, commit)
+
     // One immutable conversation projection, one store snapshot, no write
     // stamps. The document and port must still belong to the original binding.
     internal fun allVariables(
