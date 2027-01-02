@@ -11,6 +11,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.VariableUpdateFilter
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.ai.filterVariableUpdateText
 import me.rerere.rikkahub.data.ai.thoughtOrigins
 import me.rerere.rikkahub.data.datastore.DisplaySetting
@@ -145,6 +148,22 @@ class RegexVariableTransactionTest {
         assertNull(store.macroGet(key, "leak"))
         assertEquals("1", store.macroGet(key, "partial"))
         assertEquals("1", guarded.filterVariableUpdateText(result.toText(), result.thoughtOrigins()))
+    }
+
+    @Test fun A04A05_persistedNamedCapturesSurviveMultipartBridge() {
+        val scripts = guardedRules(
+            rule("</?cot>", "").copy(stSourceId = null),
+            rule("(?<word>A)", "\${word}{{match}}{{incvar::leak}}").copy(stSourceId = null),
+        )
+        val source = UIMessage.assistant("").copy(parts = listOf(
+            UIMessagePart.Text("intro"), UIMessagePart.Image("uri"), UIMessagePart.Text("<cot>A</cot>B"),
+        ))
+        val result = scripts.finishTail(listOf(source), null).single()
+        assertEquals("intro\n\nAAB", result.toText())
+        val snapshot = Conversation(assistantId = Uuid.random(), messageNodes = listOf(MessageNode.of(result)))
+        val filter = VariableUpdateFilter({ snapshot }, { guarded })
+        assertEquals("""["intro",null,"B"]""", filter.parts("""["intro",null,"AAB"]"""))
+        assertNull(store.macroGet(key, "leak"))
     }
 
     @Test fun K11_displayAndRequestAreReadOnly() {

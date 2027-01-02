@@ -31,21 +31,26 @@ function assistantCopy(row) {
         return copy;
     }
     if (!Array.isArray(content)) return row;
-    let found = false;
-    const parts = content.map(part => {
-        if (found || part?.type !== 'text' || typeof part.text !== 'string') return part;
-        if (filtered.get(part) === part.text) {
-            found = true;
-            return part;
-        }
-        const text = updateText(part.text);
-        if (text === part.text) return part;
-        found = true;
-        const copy = { ...part, text };
-        filtered.set(copy, text);
-        return copy;
-    });
-    return { ...row, content: parts };
+    // One row per bridge call. Null slots preserve UIMessage.toText() offsets
+    // without sending images, tool payloads or other provider data to Kotlin.
+    const slots = content.map(part =>
+        part?.type === 'text' && typeof part.text === 'string' ? part.text : null);
+    if (!slots.some(text => text !== null)) return row;
+    const input = JSON.stringify(slots);
+    if (previous === input) return row;
+    const local = window.RikkaBridge;
+    const bridge = typeof local?.filterVariableUpdateParts === 'function' ? local : window.parent.RikkaBridge;
+    const raw = bridge?.filterVariableUpdateParts(input);
+    if (typeof raw !== 'string') throw Error('MVU variable part filter unavailable');
+    const result = JSON.parse(raw);
+    if (!Array.isArray(result) || result.length !== slots.length ||
+        slots.some((slot, i) => slot === null ? result[i] !== null : typeof result[i] !== 'string')) {
+        throw Error('Invalid MVU variable part projection');
+    }
+    const parts = content.map((part, i) => slots[i] === result[i] ? part : { ...part, text: result[i] });
+    const copy = { ...row, content: parts };
+    if (parts.some((part, i) => part !== content[i])) filtered.set(copy, JSON.stringify(result));
+    return copy;
 }
 
 export function extraMessages(event, active) {

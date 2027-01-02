@@ -6,6 +6,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.VariableUpdateFilter
+import me.rerere.rikkahub.data.ai.withOrigins
+import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.ConversationSession
@@ -31,14 +34,29 @@ object TavernBrowserFixture {
         val chat = System.getenv("F10_RESTORE")?.let {
             Json.decodeFromString<Conversation>(java.io.File(it).readText())
         } ?: Conversation(assistantId = Uuid.random(), messageNodes = listOf(initial.toMessageNode()))
-        val session = ConversationSession(chat.id, chat, this, {})
+        val seeded = if ("thought" in args) {
+            val image = UIMessagePart.Image("uri")
+            fun hidden(value: String) = UIMessagePart.Text(value).withOrigins(listOf(0..5))
+            fun row(vararg parts: UIMessagePart) = UIMessage.assistant("").copy(parts = parts.toList()).toMessageNode()
+            chat.copy(messageNodes = chat.messageNodes + listOf(
+                row(hidden("secret"), image),
+                row(hidden("secretA"), hidden("secretB")),
+                row(hidden("secretX"), image, hidden("secretY")),
+                row(UIMessagePart.Text("secretX"), image, UIMessagePart.Text("ordinary")),
+            ))
+        } else chat
+        val session = ConversationSession(chat.id, seeded, this, {})
         val state = session.state
         var wake = false
         val inbox = TavernInbox(chat.id.toString()) { wake = true }
         var attached = true
         if ("page" in args) TavernEvents.page = inbox else TavernEvents.host = inbox
         var observeReceipts = false
-        val port = TavernMessagePort(inbox.chat, { state.value.messageRows(null, it) }) { payload, valid ->
+        val display = DisplaySetting(allowThoughtVariableUpdates = "thought" !in args)
+        val port = TavernMessagePort(
+            inbox.chat, { state.value.messageRows(null, it) },
+            VariableUpdateFilter({ state.value }, { display }),
+        ) { payload, valid ->
             check(valid())
             val change = state.value.patchMessages(payload, emptyList())
             if (observeReceipts) session.eventReceipts.stage(state.value, change)
@@ -90,6 +108,8 @@ object TavernBrowserFixture {
             val payload = request[1].jsonPrimitive.content
             val result = when (request[0].jsonPrimitive.content) {
                 "chat" -> inbox.chat
+                "parts" -> port.variableFilter!!.parts(payload) ?: "null"
+                "text" -> Json.encodeToString(port.variableFilter!!.text(payload))
                 "version" -> variables.mutationVersion.toString()
                 "aggregate" -> {
                     val parts = Json.parseToJsonElement(payload).jsonArray.map { it.jsonPrimitive.content }

@@ -54,8 +54,7 @@ import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import me.rerere.rikkahub.data.st.runtime.applyLorebookDisablePatch
 import me.rerere.rikkahub.data.st.runtime.applyLorebookUpsertPatch
 import me.rerere.rikkahub.data.st.runtime.MessageChange
-import me.rerere.rikkahub.data.ai.filterVariableUpdateText
-import me.rerere.rikkahub.data.ai.thoughtOrigins
+import me.rerere.rikkahub.data.ai.VariableUpdateFilter
 import me.rerere.rikkahub.data.st.runtime.TavernMessagePort
 import me.rerere.rikkahub.data.st.runtime.importLegacyMessages
 import me.rerere.rikkahub.data.st.runtime.messageRows
@@ -327,19 +326,10 @@ class ChatVM(
             val offset = if (visibleOnly) current.messageNodes.compressedPrefixSize() else 0
             current.messageRows(latestSettingsSnapshot(), request, offset)
         },
-        filterVariableUpdateText = { text ->
-            val display = settingsStore.settingsFlow.value.displaySetting
-            if (display.allowThoughtVariableUpdates) text else {
-                // Include origins from tag-removing regexes. Only match exact immutable
-                // projections. Identical assistant swipes use the union conservatively.
-                val ranges = conversation.value.messageNodes.asSequence()
-                    .flatMap { it.messages.asSequence() }
-                    .mapNotNull { message ->
-                        message.thoughtOrigins().takeIf { it.isNotEmpty() && message.toText() == text }
-                    }.flatten().toList()
-                display.filterVariableUpdateText(text, ranges)
-            }
-        },
+        variableFilter = VariableUpdateFilter(
+            conversation = { conversation.value },
+            settings = { settingsStore.settingsFlow.value.displaySetting },
+        ),
         commit = { payload, valid ->
             chatService.commitMessageData(
                 _conversationId,

@@ -12,6 +12,7 @@ const lab = process.argv.includes('--lab');
 const surface = process.argv.includes('--f07-page');
 const reason = process.argv.includes('--reason');
 const before = process.argv.includes('--before');
+const thought = process.argv.includes('--thought');
 
 async function run(page, jvm) {
     const lines = createInterface({ input: jvm.stdout })[Symbol.asyncIterator]();
@@ -28,6 +29,11 @@ async function run(page, jvm) {
             if (line.done) throw Error('JVM fixture stopped');
             return route.fulfill({ body: line.value, contentType: 'text/plain' });
         }
+        if (thought && url.pathname === '/st-runtime/mvu/bundle.js') {
+            const asset = fs.readFileSync(path.join(root, 'mvu/bundle.js'), 'utf8');
+            return route.fulfill({ contentType: 'application/javascript', body: asset +
+                '\nwindow.probe = { begin: xo, end: No, pi: no };' });
+        }
         if (url.pathname === '/version') return route.fulfill({ json: { pkgVersion: '1.19.0' } });
         if (surface) {
             const base = path.dirname(root);
@@ -39,17 +45,18 @@ async function run(page, jvm) {
         if (!file.startsWith(root + '/') || !fs.existsSync(file)) return route.abort();
         return route.fulfill({ path: file, contentType: file.endsWith('+esm') ? 'application/javascript' : undefined });
     });
-    await page.addInitScript(({before,card}) => {
+    await page.addInitScript(({before,card,origin}) => {
         if (card && window !== window.top) return;
         window.rpc = (method, payload = '') => {
             const req = new XMLHttpRequest();
-            req.open('POST', '/fixture', false);
+            req.open('POST', origin + '/fixture', false);
             req.send(JSON.stringify([method, payload]));
             return req.responseText;
         };
         const chat = rpc('chat');
         window.RikkaBridge = {
-            filterVariableUpdateText: text => text,
+            filterVariableUpdateText: text => JSON.parse(rpc('text', text)),
+            filterVariableUpdateParts: slots => rpc('parts', slots),
             getActiveConversationId: () => chat,
             generationListeners(key, active) { window.hooks = { key, active }; },
             getRuntimeGeneration: () => '1',
@@ -74,7 +81,7 @@ async function run(page, jvm) {
                 if (generation) window.commands = JSON.parse(rpc('buttons', JSON.stringify([json,generation])));
             };
         }
-    }, {before, card:process.argv.includes('--buttons') ? require('./hd4e/button-card.json') : null});
+    }, {before, origin, card:process.argv.includes('--buttons') ? require('./hd4e/button-card.json') : null});
     if (process.argv.includes('--f07-settings')) return require('./f07/browser.cjs').settings(page);
     if (surface) return require('./f07/browser.cjs')(page, true);
     if (process.argv.includes('--f07-panel')) return require('./f07/browser.cjs').panel(page);
@@ -82,6 +89,7 @@ async function run(page, jvm) {
     await page.goto(origin + '/st-runtime/index.html');
     await page.waitForFunction(() => window.boot, null, { timeout: 15000 });
     assert.ok(await page.evaluate(() => boot.mvuReady));
+    if (thought) return require('./hd4f4/origins.cjs')(page);
     if (process.argv.includes('--f07')) return require('./f07/browser.cjs')(page, false);
     if (process.argv.includes('--buttons')) return require('./hd4e/buttons.cjs')(page);
     if (process.argv.includes('--f10')) return require('./f10/floors.cjs')(page);
@@ -243,7 +251,7 @@ async function checkConflicts(page) {
     assert.ok(process.env.MVU_TEST_CP, 'Set MVU_TEST_CP to the compiled JVM test classpath');
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium' });
     const jvm = spawn('java', ['-cp', process.env.MVU_TEST_CP, 'me.rerere.rikkahub.data.st.runtime.TavernBrowserFixture',
-        ...(surface ? ['page'] : []), ...(lab ? ['lab'] : []), ...(reason ? ['reason'] : [])],
+        ...(thought ? ['thought'] : []), ...(surface ? ['page'] : []), ...(lab ? ['lab'] : []), ...(reason ? ['reason'] : [])],
         { stdio: ['pipe', 'pipe', 'inherit'] });
     try {
         await run(await browser.newPage(), jvm);

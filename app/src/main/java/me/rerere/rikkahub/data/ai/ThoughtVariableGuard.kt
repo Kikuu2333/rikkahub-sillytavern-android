@@ -50,8 +50,18 @@ internal fun DisplaySetting.filterVariableUpdateText(text: String, origins: List
     if (allowThoughtVariableUpdates) return text
     val thought = variableThought(text)
     if (thought == null && origins.isEmpty()) return text
+    return text.withoutOrigins(origins + listOfNotNull(thought), 0)
+}
+
+internal fun String.withoutOrigins(ranges: Collection<IntRange>, offset: Int): String {
+    val text = this
     val mask = BitSet()
-    for (range in origins + listOfNotNull(thought)) mask.set(range.first, range.last + 1)
+    for (range in ranges) {
+        val start = maxOf(0, range.first - offset)
+        val end = minOf(length, range.last + 1 - offset)
+        if (start < end) mask.set(start, end)
+    }
+    if (mask.isEmpty) return text
     return buildString {
         var cursor = 0
         while (true) {

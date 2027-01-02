@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.VariableUpdateFilter
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Conversation
@@ -378,12 +379,12 @@ internal fun Conversation.preserveMessageData(latest: Conversation, touched: Mut
 class TavernMessagePort internal constructor(
     internal val chat: String,
     private val read: (String) -> String,
-    internal val filterVariableUpdateText: (String) -> String,
+    internal val variableFilter: VariableUpdateFilter?,
     private val commit: (JsonObject, () -> Boolean) -> Boolean,
 ) {
     internal constructor(
         chat: String, read: (String) -> String, commit: (JsonObject, () -> Boolean) -> Boolean,
-    ) : this(chat, read, { error("No variable filter bound") }, commit)
+    ) : this(chat, read, null, commit)
 
     // One immutable conversation projection, one store snapshot, no write
     // stamps. The document and port must still belong to the original binding.

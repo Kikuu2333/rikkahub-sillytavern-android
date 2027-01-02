@@ -4043,7 +4043,15 @@ object TavernRuntimeManager {
             val port = messagePort ?: return null
             val source = binding
             if (!accepts(source, port)) return null
-            return port.filterVariableUpdateText(text).takeIf { accepts(source, port) }
+            return port.variableFilter?.text(text)?.takeIf { accepts(source, port) }
+        }
+
+        @JavascriptInterface
+        fun filterVariableUpdateParts(json: String): String? {
+            val port = messagePort ?: return null
+            val source = binding
+            if (!accepts(source, port)) return null
+            return port.variableFilter?.parts(json)?.takeIf { accepts(source, port) }
         }
 
         /**

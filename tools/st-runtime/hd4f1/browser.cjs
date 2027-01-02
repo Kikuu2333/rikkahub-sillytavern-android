@@ -96,7 +96,10 @@ async function open(t, scripts, mode = '') {
         }).observe(document, { childList: true, subtree: true });
         const json = JSON.stringify;
         window.RikkaBridge = {
-            filterVariableUpdateText: text => text,
+            filterVariableUpdateText(text) {
+                if (mode === 'thought') (f.filters ??= []).push(text);
+                return text;
+            },
             getRuntimeGeneration: () => f.generation,
             openTavernEvents: () => f.generation, takeTavernEvent: () => "", saveThirdPartySettings: () => true,
             getActiveConversationId: () => f.chat,
@@ -907,6 +910,8 @@ if (!beta) test('HD-4F.4 M08/M09 request copies, Pi makeLast and concurrent nati
         w.RikkaBridge = { filterVariableUpdateText(text) {
             if (this !== w.RikkaBridge) throw Error('detached bridge');
             return allow ? text : text.replace(/<cot>[\s\S]+?<\/cot>/, '');
+        }, filterVariableUpdateParts(json) {
+            return JSON.stringify(JSON.parse(json).map(text => text === null ? null : this.filterVariableUpdateText(text)));
         } };
         w.getPreset = () => ({ prompts: [{ id: 'chatHistory' }] });
         w.stopGenerationById = () => true;
@@ -954,4 +959,34 @@ if (!beta) test('HD-4F.4 M08/M09 request copies, Pi makeLast and concurrent nati
     assert.equal(result.captures.length, 2);
     for (const messages of [...result.seen.slice(0, 5).map(x => x[2]), ...result.captures]) assert.deepEqual(messages, clean);
     for (const [, , messages] of result.seen.slice(5)) assert.deepEqual(messages, result.raw);
+});
+
+if (!beta) test('HD-4F.4-R1 initialization and per-event filtering counts', async t => {
+    const page = await open(t, [], 'thought');
+    const counts = await page.evaluate(async () => {
+        const { probe } = document.getElementById('mvu-runtime-iframe').contentWindow;
+        const init = fixture.filters.slice();
+        const events = [];
+        let calls = 0;
+        RikkaBridge.filterVariableUpdateParts = json => { calls++; return json; };
+        await probe.begin();
+        try {
+            for (const n of [100, 500, 1000, 2000]) {
+                calls = 0;
+                const messages = Array.from({ length: n }, (_, i) => ({
+                    role: 'assistant', content: [
+                        { type: 'text', text: 'A' + i }, { type: 'image_url' }, { type: 'text', text: 'B' + i },
+                    ],
+                }));
+                const data = { messages };
+                await SillyTavern.getContext().eventSource.emit('chat_completion_settings_ready', data);
+                events.push([data.messages.length, calls]);
+            }
+        } finally {
+            await probe.end();
+        }
+        return { init, events };
+    });
+    assert.deepEqual(counts.init.sort(), ['one', 'one', 'two', 'two']);
+    assert.deepEqual(counts.events, [[100, 100], [500, 500], [1000, 1000], [2000, 2000]]);
 });
